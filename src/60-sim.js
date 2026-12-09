@@ -1182,21 +1182,39 @@ function updateProduction(team, dt) {
   // Support Power cooldowns
   for (const k in team.powCd) if (team.powCd[k] > 0) team.powCd[k] = Math.max(0, team.powCd[k] - dt * spd);
 
+  let anyStalled = false;
+  const stepPaid = (q) => {
+    const stepProg = (dt * spd) / q.time;
+    const remCost = Math.max(0, q.cost - q.paid);
+    const needCost = Math.min(remCost, q.cost * stepProg);
+    if (remCost <= 0.5 || team.credits >= needCost) {
+      team.credits = Math.max(0, team.credits - needCost);
+      q.paid += needCost;
+      q.prog = sat(q.prog + stepProg);
+      q.stalled = false;
+      return true;
+    }
+    if (team.credits > 0.01 && needCost > 0) {
+      const frac = team.credits / needCost;
+      q.paid += team.credits;
+      team.credits = 0;
+      q.prog = sat(q.prog + stepProg * frac);
+      q.stalled = q.prog < 1;
+      if (q.stalled) anyStalled = true;
+      return true;
+    }
+    q.stalled = true;
+    anyStalled = true;
+    return false;
+  };
+
   // Building & Defense slots
   for (const slot of ['qBldg', 'qDef']) {
     const q = team[slot]; if (!q || q.ready) continue;
-    const stepProg = (dt * spd) / q.time;
-    const needCost = q.cost * stepProg;
-    if (team.credits >= needCost || q.paid >= q.cost - 1) {
-      const pay = Math.min(q.cost - q.paid, needCost);
-      team.credits = Math.max(0, team.credits - pay);
-      q.paid += pay;
-      q.prog = sat(q.prog + stepProg);
-      if (q.prog >= 1) {
-        q.ready = true;
-        if (team.id === G.myTeam) {
-          evaAlert((BDEF[q.type][team.faction] || BDEF[q.type].gdi).name + ' ready — place in base', '#56f088', 'ready', 'Construction complete.');
-        }
+    if (stepPaid(q) && q.prog >= 1) {
+      q.ready = true; q.stalled = false;
+      if (team.id === G.myTeam) {
+        evaAlert((BDEF[q.type][team.faction] || BDEF[q.type].gdi).name + ' ready — place in base', '#56f088', 'ready', 'Construction complete.');
       }
     }
   }
@@ -1204,17 +1222,9 @@ function updateProduction(team, dt) {
   // Tech Upgrade Research
   if (team.qUpg && hasBuilding(team.id, 'tech')) {
     const uq = team.qUpg;
-    const stepProg = (dt * spd) / uq.time;
-    const needCost = uq.cost * stepProg;
-    if (team.credits >= needCost || uq.paid >= uq.cost - 1) {
-      const pay = Math.min(uq.cost - uq.paid, needCost);
-      team.credits = Math.max(0, team.credits - pay);
-      uq.paid += pay;
-      uq.prog = sat(uq.prog + stepProg);
-      if (uq.prog >= 1) {
-        const doneId = uq.id; team.qUpg = null;
-        applyUpgradeComplete(team, doneId);
-      }
+    if (stepPaid(uq) && uq.prog >= 1) {
+      const doneId = uq.id; team.qUpg = null;
+      applyUpgradeComplete(team, doneId);
     }
   }
 
@@ -1229,7 +1239,7 @@ function updateProduction(team, dt) {
     const usedIds = new Set();
     for (const it of q) {
       if (it.prodId && validIds.has(it.prodId) && !usedIds.has(it.prodId)) usedIds.add(it.prodId);
-      else it.prodId = null;
+      else { it.prodId = null; it.stalled = false; }
     }
     // Assign idle producers (starting with PRIMARY!) to unassigned items in queue
     for (const p of producers) {
@@ -1246,45 +1256,64 @@ function updateProduction(team, dt) {
       if (!item.prodId) continue;
       const prod = producers.find(p => p.id === item.prodId);
       if (!prod) { item.prodId = null; continue; }
-      const stepProg = (dt * spd) / item.time;
-      const needCost = item.cost * stepProg;
-      if (team.credits >= needCost || item.paid >= item.cost - 1) {
-        const pay = Math.min(item.cost - item.paid, needCost);
-        team.credits = Math.max(0, team.credits - pay);
-        item.paid += pay;
-        item.prog = sat(item.prog + stepProg);
-        if (item.prog >= 1) {
-          q.splice(i, 1);
-          const dU = UDEF[item.type];
-          const uRad = dU ? dU.rad : 0.8;
-          const dirX = prod.rallyX - prod.x, dirZ = prod.rallyZ - prod.z;
-          const dl = Math.hypot(dirX, dirZ) || 1;
-          const exitDist = prod.rad + Math.max(1.35, uRad + 0.65);
-          const prefX = clamp(prod.x + (dirX / dl) * exitDist, -MAP_H + 2, MAP_H - 2);
-          const prefZ = clamp(prod.z + (dirZ / dl) * exitDist, -MAP_H + 2, MAP_H - 2);
-          const [sx, sz] = (!dU || !dU.air) && G.M.findFreeSpot ? G.M.findFreeSpot(prefX, prefZ, 8, G.units, uRad) : [prefX, prefZ];
-          const u = spawnUnit(team.id, item.type, sx, sz);
-          if (u && !u.def.harv) {
-            const rawRx = prod.rallyX + rr(-1.5, 1.5), rawRz = prod.rallyZ + rr(-1.5, 1.5);
-            const [gx, gz] = !u.def.air && G.M.findFreeSpot ? G.M.findFreeSpot(rawRx, rawRz, 6, G.units, uRad) : [rawRx, rawRz];
-            issueMove([u], gx, gz, true);
-          }
-          if (team.id === G.myTeam) {
-            const dU = UDEF[item.type];
-            if (dU.epic) evaAlert(dU.name.toUpperCase() + ' EPIC UNIT ONLINE!', factionHex(team.faction), 'super', 'Epic unit deployed.');
-            else if (dU.hero) evaAlert(dU.name + ' deployed!', '#ffd84a', 'upgrade', 'Commando ready.');
-            else evaAlert(dU.name + ' ready', '#74e0ff', 'ready');
-            if (item.type === 'gdi_mammoth' || item.type === 'gdi_marv') AU.bark('gdi', 'mammoth');
-            else if (item.type === 'gdi_jugg') AU.bark('gdi', 'jugg');
-            else if (item.type === 'gdi_zone' || item.type === 'gdi_commando') AU.bark('gdi', 'zone');
-            else if (item.type === 'nod_avatar' || item.type === 'nod_redeemer') AU.bark('nod', 'avatar');
-            else if (item.type === 'nod_stealth' || item.type === 'nod_commando') AU.bark('nod', 'stealth');
-            else if (item.type === 'scrin_tripod' || item.type === 'scrin_hexapod') AU.bark('scrin', 'tripod');
-            else if (!dU.epic && !dU.hero) AU.speak('Unit ready.', 'unit_ready', 4.5);
-          }
+      if (stepPaid(item) && item.prog >= 1) {
+        q.splice(i, 1);
+        const dU = UDEF[item.type];
+        const uRad = dU ? dU.rad : 0.8;
+        const dirX = prod.rallyX - prod.x, dirZ = prod.rallyZ - prod.z;
+        const dl = Math.hypot(dirX, dirZ) || 1;
+        const exitDist = prod.rad + Math.max(1.35, uRad + 0.65);
+        const prefX = clamp(prod.x + (dirX / dl) * exitDist, -MAP_H + 2, MAP_H - 2);
+        const prefZ = clamp(prod.z + (dirZ / dl) * exitDist, -MAP_H + 2, MAP_H - 2);
+        const [sx, sz] = (!dU || !dU.air) && G.M.findFreeSpot ? G.M.findFreeSpot(prefX, prefZ, 8, G.units, uRad) : [prefX, prefZ];
+        const u = spawnUnit(team.id, item.type, sx, sz);
+        if (u && !u.def.harv) {
+          const rawRx = prod.rallyX + rr(-1.5, 1.5), rawRz = prod.rallyZ + rr(-1.5, 1.5);
+          const [gx, gz] = !u.def.air && G.M.findFreeSpot ? G.M.findFreeSpot(rawRx, rawRz, 6, G.units, uRad) : [rawRx, rawRz];
+          issueMove([u], gx, gz, true);
+        }
+        if (team.id === G.myTeam) {
+          if (dU.epic) evaAlert(dU.name.toUpperCase() + ' EPIC UNIT ONLINE!', factionHex(team.faction), 'super', 'Epic unit deployed.');
+          else if (dU.hero) evaAlert(dU.name + ' deployed!', '#ffd84a', 'upgrade', 'Commando ready.');
+          else evaAlert(dU.name + ' ready', '#74e0ff', 'ready');
+          if (item.type === 'gdi_mammoth' || item.type === 'gdi_marv') AU.bark('gdi', 'mammoth');
+          else if (item.type === 'gdi_jugg') AU.bark('gdi', 'jugg');
+          else if (item.type === 'gdi_zone' || item.type === 'gdi_commando') AU.bark('gdi', 'zone');
+          else if (item.type === 'nod_avatar' || item.type === 'nod_redeemer') AU.bark('nod', 'avatar');
+          else if (item.type === 'nod_stealth' || item.type === 'nod_commando') AU.bark('nod', 'stealth');
+          else if (item.type === 'scrin_tripod' || item.type === 'scrin_hexapod') AU.bark('scrin', 'tripod');
+          else if (!dU.epic && !dU.hero) AU.speak('Unit ready.', 'unit_ready', 4.5);
         }
       }
     }
+  }
+
+  // Helpful EVA alert when production pauses at $0 credits (rate-limited so it never spams!)
+  if (anyStalled && team.id === G.myTeam && G.phase === 'play') {
+    if (!team._lowFundsT || G.t - team._lowFundsT > 14) {
+      team._lowFundsT = G.t;
+      evaAlert('INSUFFICIENT FUNDS · Waiting for Tiberium', '#ff6454', 'alert', 'Insufficient funds.');
+    }
+  }
+
+  // Classic C&C anti-softlock: if a team has a Refinery, 0 Harvesters, and <$1100, deploy a free emergency Harvester after 10s!
+  const ref = G.buildings.find(b => !b.dead && b.team === team.id && b.type === 'refinery' && b.unfold >= 0.95);
+  const harvCount = G.units.filter(u => !u.dead && u.team === team.id && u.def.harv).length;
+  const harvQueued = team.qVeh.some(it => UDEF[it.type] && UDEF[it.type].harv);
+  if (ref && harvCount === 0 && !harvQueued && team.credits < 1100) {
+    team.freeHarvT = (team.freeHarvT || 0) + dt;
+    if (team.freeHarvT >= 10) {
+      team.freeHarvT = 0;
+      const hType = team.faction + '_harv';
+      const rawHx = clamp(ref.x + (ref.x < 0 ? 3.2 : -3.2), -MAP_H + 2, MAP_H - 2);
+      const rawHz = clamp(ref.z + (ref.z > 0 ? -3.2 : 3.2), -MAP_H + 2, MAP_H - 2);
+      const [hx, hz] = G.M.findFreeSpot ? G.M.findFreeSpot(rawHx, rawHz, 6, G.units, 0.85) : [rawHx, rawHz];
+      const harv = spawnUnit(team.id, hType, hx, hz);
+      if (harv) harv.harvState = 'seek';
+      if (team.id === G.myTeam && G.phase === 'play') evaAlert('Emergency Harvester deployed!', '#56ff88', 'ready', 'Harvester deployed.');
+    }
+  } else {
+    team.freeHarvT = 0;
   }
 
   // Superweapon charging
@@ -1513,6 +1542,13 @@ function updateHarvester(u, dt) {
     return best;
   };
 
+  if (u.harvState === 'hold') {
+    if (!u.path.length) {
+      u._holdT = (u._holdT || 0) + dt;
+      if (u._holdT >= 4.5) { u._holdT = 0; u.harvState = 'seek'; }
+    } else u._holdT = 0;
+    return;
+  }
   if (u.harvState === 'seek' || (!u.harvState && u.order === 'idle')) {
     if (u.cargo >= u.def.cap * 0.85) {
       const ref = findRef();

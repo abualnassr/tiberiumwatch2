@@ -240,6 +240,11 @@ const STR_AR = {
   'Pipeline Problems': 'مشكلة الأنابيب',
   'Barstow Badlands': 'براري بارستو',
 
+  // Production & Economy status
+  'NO $': 'لا رصيد',
+  'INSUFFICIENT FUNDS · Waiting for Tiberium': 'لا يوجد رصيد كافٍ · بانتظار التايبيريوم',
+  'Emergency Harvester deployed!': 'تم إرسال حصّادة طوارئ مجانية!',
+
   // Bottom hint
   'Right-click: Move/Attack · V: Reverse · J: Jumpjet · F: Fog · Q/E: Orbit': 'زر أيمن: تحرك/هجوم · V: تراجع · J: قفز · F: ضباب · Q/E: تدوير',
 };

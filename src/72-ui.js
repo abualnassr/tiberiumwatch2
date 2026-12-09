@@ -1284,22 +1284,24 @@ function drawUI() {
     box(rx, topY, mW, barH, panelBg, 'rgba(130,170,150,0.45)');
     txt('MENU', rx + mW * 0.5, topY + barH * 0.5, 10, '#dce8e0', 'center');
     addBtn(rx, topY, mW, barH, () => { UI.menuOpen = !UI.menuOpen; sfx('click', CAM.x, CAM.z, 0.5); });
-    const rBtns = [
-      { label: AU.muted ? 'MUTE' : 'SFX', w: 38 * d, fn: () => { AU.setMuted(!AU.muted); } },
-      { label: G.paused ? 'PLAY' : 'II', w: 30 * d, fn: () => { G.paused = !G.paused; sfx('click', CAM.x, CAM.z, 0.5); } },
-      { label: G.speed + 'x', w: 28 * d, fn: () => { G.speed = G.speed === 1 ? 2 : 1; sfx('click', CAM.x, CAM.z, 0.5); } },
-      { label: G.fogEnabled ? 'FOG' : 'MAP', w: 34 * d, fn: () => { G.fogEnabled = !G.fogEnabled; updateFog(1); sfx('click', CAM.x, CAM.z, 0.5); } },
-      { label: R.hdMode ? 'HD' : 'RET', w: 32 * d, fn: () => { setVisualMode(!R.hdMode); sfx('click', CAM.x, CAM.z, 0.5); } },
-      { label: isAr() ? 'EN' : 'عربي', w: 36 * d, fn: () => { setLang(isAr() ? 'en' : 'ar'); sfx('click', CAM.x, CAM.z, 0.5); } },
-    ];
-    let bx = W - sR - pad;
-    const by = H - sB - pad - 34 * d;
-    for (const rb of rBtns) {
-      bx -= rb.w;
-      box(bx, by, rb.w, 34 * d, panelBg, 'rgba(130,170,150,0.45)');
-      txt(rb.label, bx + rb.w * 0.5, by + 17 * d, 8.8, '#dce8e0', 'center');
-      addBtn(bx, by, rb.w, 34 * d, rb.fn);
-      bx -= 4 * d;
+    if (!UI.sidebarOpen) {
+      const rBtns = [
+        { label: AU.muted ? 'MUTE' : 'SFX', w: 38 * d, fn: () => { AU.setMuted(!AU.muted); } },
+        { label: G.paused ? 'PLAY' : 'II', w: 30 * d, fn: () => { G.paused = !G.paused; sfx('click', CAM.x, CAM.z, 0.5); } },
+        { label: G.speed + 'x', w: 28 * d, fn: () => { G.speed = G.speed === 1 ? 2 : 1; sfx('click', CAM.x, CAM.z, 0.5); } },
+        { label: G.fogEnabled ? 'FOG' : 'MAP', w: 34 * d, fn: () => { G.fogEnabled = !G.fogEnabled; updateFog(1); sfx('click', CAM.x, CAM.z, 0.5); } },
+        { label: R.hdMode ? 'HD' : 'RET', w: 32 * d, fn: () => { setVisualMode(!R.hdMode); sfx('click', CAM.x, CAM.z, 0.5); } },
+        { label: isAr() ? 'EN' : 'عربي', w: 36 * d, fn: () => { setLang(isAr() ? 'en' : 'ar'); sfx('click', CAM.x, CAM.z, 0.5); } },
+      ];
+      let bx = W - sR - pad;
+      const by = H - sB - pad - 34 * d;
+      for (const rb of rBtns) {
+        bx -= rb.w;
+        box(bx, by, rb.w, 34 * d, panelBg, 'rgba(130,170,150,0.45)');
+        txt(rb.label, bx + rb.w * 0.5, by + 17 * d, 8.8, '#dce8e0', 'center');
+        addBtn(bx, by, rb.w, 34 * d, rb.fn);
+        bx -= 4 * d;
+      }
     }
   } else {
     const qBtns = [
@@ -1545,25 +1547,26 @@ function drawUI() {
       const it = items[i], col = i % cols, row = Math.floor(i / cols);
       const cx = sx + 7 * d + col * (cellW + 5 * d), cy = gridY + row * (cellH + 4 * d);
       if (cy + cellH > sy + sh - 2 * d) break;
-      let prog = 0, ready = false, count = 0;
+      let prog = 0, ready = false, count = 0, stalled = false;
       const uDef = it.kind === 'unit' ? UDEF[it.id] : null;
       const atMax = it.kind === 'unit' && isUnitAtLimit(team, it.id);
       const isSpecial = !!(uDef && (uDef.epic || uDef.hero));
       if (it.kind === 'bldg') {
         const slot = UI.tab === 1 ? 'qDef' : 'qBldg';
         const q = team[slot];
-        if (q && q.type === it.id) { prog = q.prog; ready = q.ready; }
+        if (q && q.type === it.id) { prog = q.prog; ready = q.ready; stalled = !!q.stalled; }
       } else if (it.kind === 'unit') {
         const q = UI.tab === 2 ? team.qInf : team.qVeh;
-        for (let k = 0; k < q.length; k++) if (q[k].type === it.id) { count++; if (q[k].prog > prog) prog = q[k].prog; }
+        for (let k = 0; k < q.length; k++) if (q[k].type === it.id) { count++; if (q[k].prog > prog) prog = q[k].prog; if (q[k].stalled) stalled = true; }
       } else if (it.kind === 'upg') {
-        if (team.qUpg && team.qUpg.id === it.id) prog = team.qUpg.prog;
+        if (team.qUpg && team.qUpg.id === it.id) { prog = team.qUpg.prog; stalled = !!team.qUpg.stalled; }
       }
+      const hasQueue = count > 0 || (it.kind === 'bldg' && (prog > 0 || ready)) || (it.kind === 'upg' && prog > 0);
       const placingThis = G.placing === it.id;
       const hiCard = tutHi && tutHi.item === it.id && it.avail;
       const specCol = uDef && uDef.epic ? '#ffbe44' : '#74e8ff';
-      const border = it.done ? '#58e4ff' : (placingThis || ready) ? '#48ff78' : hiCard ? '#ffd84a' : (it.avail ? (isSpecial ? specCol : accent) : 'rgba(90,105,98,0.3)');
-      box(cx, cy, cellW, cellH, it.done ? 'rgba(20,56,64,0.85)' : it.avail ? 'rgba(18,26,23,0.92)' : 'rgba(10,13,12,0.65)', border, hiCard ? (2.0 + tutPulse * 1.4) * d : (placingThis || ready || it.done || (isSpecial && it.avail)) ? 1.7 * d : 1 * d);
+      const border = it.done ? '#58e4ff' : (placingThis || ready) ? '#48ff78' : stalled ? '#ff4848' : hiCard ? '#ffd84a' : (it.avail ? (isSpecial ? specCol : accent) : 'rgba(90,105,98,0.3)');
+      box(cx, cy, cellW, cellH, it.done ? 'rgba(20,56,64,0.85)' : it.avail ? 'rgba(18,26,23,0.92)' : 'rgba(10,13,12,0.65)', border, hiCard ? (2.0 + tutPulse * 1.4) * d : (placingThis || ready || stalled || it.done || (isSpecial && it.avail)) ? 1.7 * d : 1 * d);
 
       if (it.kind === 'upg') {
         if (prog > 0 && !ready && !it.done) {
@@ -1573,7 +1576,7 @@ function drawUI() {
         drawItemIcon(ctx, cx + 22 * d, cy + cellH * 0.5, 22 * d, it.id, fac, it.done ? '#58e4ff' : it.avail ? accent : '#485850');
         txt(it.name, cx + 42 * d, cy + 16 * d, 9.5, it.done ? '#58f0ff' : it.avail ? '#fff' : '#687870', 'left');
         txt(it.desc, cx + 42 * d, cy + 33 * d, 7.6, it.avail || it.done ? '#b0cec0' : '#4c5c54', 'left', false);
-        txt(it.done ? 'RESEARCHED ✓' : (prog > 0 ? Math.round(prog * 100) + '%' : ('$' + it.cost + (isAr() ? ' · يتطلب قيادة' : ' · Req Tech'))), cx + 42 * d, cy + cellH - 12 * d, 8.2, it.done ? '#56ff88' : it.avail ? '#96e8aa' : '#586860', 'left');
+        txt(it.done ? 'RESEARCHED ✓' : (stalled ? T('NO $') : prog > 0 ? Math.round(prog * 100) + '%' : ('$' + it.cost + (isAr() ? ' · يتطلب قيادة' : ' · Req Tech'))), cx + 42 * d, cy + cellH - 12 * d, 8.2, it.done ? '#56ff88' : stalled ? '#ff5858' : it.avail ? '#96e8aa' : '#586860', 'left');
       } else {
         const pKey = it.kind === 'bldg' ? (fac + ':' + it.id) : it.id;
         if (typeof PORTRAIT_DIRTY !== 'undefined' && PORTRAIT_DIRTY[pKey]) {
@@ -1603,30 +1606,44 @@ function drawUI() {
           drawItemIcon(ctx, cx + cellW * 0.5, iconY, Math.min(20 * d, cellH * 0.36), it.id, fac, it.avail ? (ready ? '#56ff88' : accent) : '#3e4c45');
         }
         if (prog > 0 && !ready) {
-          ctx.fillStyle = isGdi ? 'rgba(240,184,68,0.34)' : isScrin ? 'rgba(168,108,255,0.38)' : 'rgba(255,58,68,0.34)';
+          ctx.fillStyle = stalled ? 'rgba(255,60,55,0.28)' : isGdi ? 'rgba(240,184,68,0.34)' : isScrin ? 'rgba(168,108,255,0.38)' : 'rgba(255,58,68,0.34)';
           ctx.fillRect(cx + 1, cy + cellH * (1 - prog), cellW - 2, cellH * prog - 1);
-          ctx.fillStyle = '#ffffff';
+          ctx.fillStyle = stalled ? '#ff5858' : '#ffffff';
           ctx.fillRect(cx + 1, cy + cellH * (1 - prog), cellW - 2, 1.5 * d);
         }
         if (ready) { ctx.fillStyle = 'rgba(56,240,116,0.24)'; ctx.fillRect(cx + 1, cy + 1, cellW - 2, cellH - 2); }
-        if (isSpecial) {
+        if (isSpecial && !hasQueue) {
           txt(uDef.epic ? '★' : '◆', cx + 8 * d, cy + 9 * d, 9.0, specCol, 'center');
         }
         const shortName = isAr() ? it.name : it.name.replace('Tiberium ', '').replace('Operations', 'Ops').replace('Control', 'Ctrl').replace('Turret', '').replace('Squad', '').trim();
         txt(shortName.slice(0, isAr() ? 18 : 14), cx + cellW * 0.5, cy + cellH - 18.5 * d, 8.2, (it.avail || count > 0) ? '#f6fff8' : '#687870', 'center');
-        const subLbl = ready ? 'PLACE' : (atMax && count === 0 ? 'MAX 1' : ('$' + it.cost));
-        const subC = ready ? '#56ff88' : (atMax && count === 0 ? '#ffd84a' : (it.avail ? '#96f0b0' : '#4e5e56'));
+        const stallPulse = 0.6 + 0.4 * Math.sin(G.t * 8);
+        const subLbl = ready ? 'PLACE' : (stalled ? T('NO $') : (atMax && count === 0 ? 'MAX 1' : ('$' + it.cost)));
+        const subC = ready ? '#56ff88' : (stalled ? ('rgba(255,88,78,' + stallPulse.toFixed(2) + ')') : (atMax && count === 0 ? '#ffd84a' : (it.avail ? '#96f0b0' : '#4e5e56')));
         txt(subLbl, cx + cellW * 0.5, cy + cellH - 8 * d, 8.4, subC, 'center');
         if (count > 0) {
-          ctx.fillStyle = accent; ctx.fillRect(cx + cellW - 17 * d, cy + 2 * d, 15 * d, 13 * d);
-          txt(String(count), cx + cellW - 9.5 * d, cy + 8.5 * d, 8.5, '#080c0a', 'center');
+          ctx.fillStyle = stalled ? '#ff4848' : accent; ctx.fillRect(cx + cellW - 17 * d, cy + 2 * d, 15 * d, 13 * d);
+          txt(String(count), cx + cellW - 9.5 * d, cy + 8.5 * d, 8.5, stalled ? '#fff' : '#080c0a', 'center');
         }
         if (hiCard && !ready) {
           ctx.fillStyle = 'rgba(255,216,74,' + (0.14 + 0.14 * tutPulse) + ')';
           ctx.fillRect(cx + 1, cy + 1, cellW - 2, cellH - 2);
         }
       }
-      if (it.avail || count > 0 || (it.kind === 'upg' && prog > 0)) {
+      const doCancel = () => {
+        if (it.kind === 'bldg') {
+          const slot = UI.tab === 1 ? 'qDef' : 'qBldg';
+          if (NET.isGuest) NET.sendCmd({ a: 'cBldg', slot });
+          else cancelBuilding(team, slot);
+        } else if (it.kind === 'unit') {
+          if (NET.isGuest) NET.sendCmd({ a: 'cUnit', type: it.id });
+          else cancelUnit(team, it.id);
+        } else if (it.kind === 'upg') {
+          if (NET.isGuest) NET.sendCmd({ a: 'cUpg' });
+          else cancelUpgrade(team);
+        }
+      };
+      if (it.avail || hasQueue) {
         addBtn(cx, cy, cellW, cellH,
           () => {
             if (it.kind === 'bldg') {
@@ -1645,20 +1662,17 @@ function drawUI() {
               else queueUpgrade(team, it.id);
             }
           },
-          () => {
-            if (it.kind === 'bldg') {
-              const slot = UI.tab === 1 ? 'qDef' : 'qBldg';
-              if (NET.isGuest) NET.sendCmd({ a: 'cBldg', slot });
-              else cancelBuilding(team, slot);
-            } else if (it.kind === 'unit') {
-              if (NET.isGuest) NET.sendCmd({ a: 'cUnit', type: it.id });
-              else cancelUnit(team, it.id);
-            } else if (it.kind === 'upg') {
-              if (NET.isGuest) NET.sendCmd({ a: 'cUpg' });
-              else cancelUpgrade(team);
-            }
-          }
+          doCancel
         );
+        // Dedicated touch & desktop cancel/refund button (top-left of any queued card!)
+        if (hasQueue) {
+          const cbW = (UI.touch ? 20 : 16) * d, cbH = (UI.touch ? 18 : 14) * d;
+          const cbX = cx + 2 * d, cbY = cy + 2 * d;
+          ctx.fillStyle = 'rgba(180,32,32,0.92)'; ctx.fillRect(cbX, cbY, cbW, cbH);
+          ctx.strokeStyle = '#ff8078'; ctx.lineWidth = 0.9 * d; ctx.strokeRect(cbX, cbY, cbW, cbH);
+          txt('✕', cbX + cbW * 0.5, cbY + cbH * 0.5 + 0.3 * d, UI.touch ? 9.5 : 8.2, '#ffffff', 'center', false);
+          addBtn(cbX - 2 * d, cbY - 2 * d, cbW + 5 * d, cbH + 5 * d, doCancel, doCancel);
+        }
       }
     }
   }

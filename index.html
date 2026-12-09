@@ -556,6 +556,11 @@ const STR_AR = {
   'Pipeline Problems': 'مشكلة الأنابيب',
   'Barstow Badlands': 'براري بارستو',
 
+  // Production & Economy status
+  'NO $': 'لا رصيد',
+  'INSUFFICIENT FUNDS · Waiting for Tiberium': 'لا يوجد رصيد كافٍ · بانتظار التايبيريوم',
+  'Emergency Harvester deployed!': 'تم إرسال حصّادة طوارئ مجانية!',
+
   // Bottom hint
   'Right-click: Move/Attack · V: Reverse · J: Jumpjet · F: Fog · Q/E: Orbit': 'زر أيمن: تحرك/هجوم · V: تراجع · J: قفز · F: ضباب · Q/E: تدوير',
 };
@@ -6292,21 +6297,39 @@ function updateProduction(team, dt) {
   // Support Power cooldowns
   for (const k in team.powCd) if (team.powCd[k] > 0) team.powCd[k] = Math.max(0, team.powCd[k] - dt * spd);
 
+  let anyStalled = false;
+  const stepPaid = (q) => {
+    const stepProg = (dt * spd) / q.time;
+    const remCost = Math.max(0, q.cost - q.paid);
+    const needCost = Math.min(remCost, q.cost * stepProg);
+    if (remCost <= 0.5 || team.credits >= needCost) {
+      team.credits = Math.max(0, team.credits - needCost);
+      q.paid += needCost;
+      q.prog = sat(q.prog + stepProg);
+      q.stalled = false;
+      return true;
+    }
+    if (team.credits > 0.01 && needCost > 0) {
+      const frac = team.credits / needCost;
+      q.paid += team.credits;
+      team.credits = 0;
+      q.prog = sat(q.prog + stepProg * frac);
+      q.stalled = q.prog < 1;
+      if (q.stalled) anyStalled = true;
+      return true;
+    }
+    q.stalled = true;
+    anyStalled = true;
+    return false;
+  };
+
   // Building & Defense slots
   for (const slot of ['qBldg', 'qDef']) {
     const q = team[slot]; if (!q || q.ready) continue;
-    const stepProg = (dt * spd) / q.time;
-    const needCost = q.cost * stepProg;
-    if (team.credits >= needCost || q.paid >= q.cost - 1) {
-      const pay = Math.min(q.cost - q.paid, needCost);
-      team.credits = Math.max(0, team.credits - pay);
-      q.paid += pay;
-      q.prog = sat(q.prog + stepProg);
-      if (q.prog >= 1) {
-        q.ready = true;
-        if (team.id === G.myTeam) {
-          evaAlert((BDEF[q.type][team.faction] || BDEF[q.type].gdi).name + ' ready — place in base', '#56f088', 'ready', 'Construction complete.');
-        }
+    if (stepPaid(q) && q.prog >= 1) {
+      q.ready = true; q.stalled = false;
+      if (team.id === G.myTeam) {
+        evaAlert((BDEF[q.type][team.faction] || BDEF[q.type].gdi).name + ' ready — place in base', '#56f088', 'ready', 'Construction complete.');
       }
     }
   }
@@ -6314,17 +6337,9 @@ function updateProduction(team, dt) {
   // Tech Upgrade Research
   if (team.qUpg && hasBuilding(team.id, 'tech')) {
     const uq = team.qUpg;
-    const stepProg = (dt * spd) / uq.time;
-    const needCost = uq.cost * stepProg;
-    if (team.credits >= needCost || uq.paid >= uq.cost - 1) {
-      const pay = Math.min(uq.cost - uq.paid, needCost);
-      team.credits = Math.max(0, team.credits - pay);
-      uq.paid += pay;
-      uq.prog = sat(uq.prog + stepProg);
-      if (uq.prog >= 1) {
-        const doneId = uq.id; team.qUpg = null;
-        applyUpgradeComplete(team, doneId);
-      }
+    if (stepPaid(uq) && uq.prog >= 1) {
+      const doneId = uq.id; team.qUpg = null;
+      applyUpgradeComplete(team, doneId);
     }
   }
 
@@ -6339,7 +6354,7 @@ function updateProduction(team, dt) {
     const usedIds = new Set();
     for (const it of q) {
       if (it.prodId && validIds.has(it.prodId) && !usedIds.has(it.prodId)) usedIds.add(it.prodId);
-      else it.prodId = null;
+      else { it.prodId = null; it.stalled = false; }
     }
     // Assign idle producers (starting with PRIMARY!) to unassigned items in queue
     for (const p of producers) {
@@ -6356,45 +6371,64 @@ function updateProduction(team, dt) {
       if (!item.prodId) continue;
       const prod = producers.find(p => p.id === item.prodId);
       if (!prod) { item.prodId = null; continue; }
-      const stepProg = (dt * spd) / item.time;
-      const needCost = item.cost * stepProg;
-      if (team.credits >= needCost || item.paid >= item.cost - 1) {
-        const pay = Math.min(item.cost - item.paid, needCost);
-        team.credits = Math.max(0, team.credits - pay);
-        item.paid += pay;
-        item.prog = sat(item.prog + stepProg);
-        if (item.prog >= 1) {
-          q.splice(i, 1);
-          const dU = UDEF[item.type];
-          const uRad = dU ? dU.rad : 0.8;
-          const dirX = prod.rallyX - prod.x, dirZ = prod.rallyZ - prod.z;
-          const dl = Math.hypot(dirX, dirZ) || 1;
-          const exitDist = prod.rad + Math.max(1.35, uRad + 0.65);
-          const prefX = clamp(prod.x + (dirX / dl) * exitDist, -MAP_H + 2, MAP_H - 2);
-          const prefZ = clamp(prod.z + (dirZ / dl) * exitDist, -MAP_H + 2, MAP_H - 2);
-          const [sx, sz] = (!dU || !dU.air) && G.M.findFreeSpot ? G.M.findFreeSpot(prefX, prefZ, 8, G.units, uRad) : [prefX, prefZ];
-          const u = spawnUnit(team.id, item.type, sx, sz);
-          if (u && !u.def.harv) {
-            const rawRx = prod.rallyX + rr(-1.5, 1.5), rawRz = prod.rallyZ + rr(-1.5, 1.5);
-            const [gx, gz] = !u.def.air && G.M.findFreeSpot ? G.M.findFreeSpot(rawRx, rawRz, 6, G.units, uRad) : [rawRx, rawRz];
-            issueMove([u], gx, gz, true);
-          }
-          if (team.id === G.myTeam) {
-            const dU = UDEF[item.type];
-            if (dU.epic) evaAlert(dU.name.toUpperCase() + ' EPIC UNIT ONLINE!', factionHex(team.faction), 'super', 'Epic unit deployed.');
-            else if (dU.hero) evaAlert(dU.name + ' deployed!', '#ffd84a', 'upgrade', 'Commando ready.');
-            else evaAlert(dU.name + ' ready', '#74e0ff', 'ready');
-            if (item.type === 'gdi_mammoth' || item.type === 'gdi_marv') AU.bark('gdi', 'mammoth');
-            else if (item.type === 'gdi_jugg') AU.bark('gdi', 'jugg');
-            else if (item.type === 'gdi_zone' || item.type === 'gdi_commando') AU.bark('gdi', 'zone');
-            else if (item.type === 'nod_avatar' || item.type === 'nod_redeemer') AU.bark('nod', 'avatar');
-            else if (item.type === 'nod_stealth' || item.type === 'nod_commando') AU.bark('nod', 'stealth');
-            else if (item.type === 'scrin_tripod' || item.type === 'scrin_hexapod') AU.bark('scrin', 'tripod');
-            else if (!dU.epic && !dU.hero) AU.speak('Unit ready.', 'unit_ready', 4.5);
-          }
+      if (stepPaid(item) && item.prog >= 1) {
+        q.splice(i, 1);
+        const dU = UDEF[item.type];
+        const uRad = dU ? dU.rad : 0.8;
+        const dirX = prod.rallyX - prod.x, dirZ = prod.rallyZ - prod.z;
+        const dl = Math.hypot(dirX, dirZ) || 1;
+        const exitDist = prod.rad + Math.max(1.35, uRad + 0.65);
+        const prefX = clamp(prod.x + (dirX / dl) * exitDist, -MAP_H + 2, MAP_H - 2);
+        const prefZ = clamp(prod.z + (dirZ / dl) * exitDist, -MAP_H + 2, MAP_H - 2);
+        const [sx, sz] = (!dU || !dU.air) && G.M.findFreeSpot ? G.M.findFreeSpot(prefX, prefZ, 8, G.units, uRad) : [prefX, prefZ];
+        const u = spawnUnit(team.id, item.type, sx, sz);
+        if (u && !u.def.harv) {
+          const rawRx = prod.rallyX + rr(-1.5, 1.5), rawRz = prod.rallyZ + rr(-1.5, 1.5);
+          const [gx, gz] = !u.def.air && G.M.findFreeSpot ? G.M.findFreeSpot(rawRx, rawRz, 6, G.units, uRad) : [rawRx, rawRz];
+          issueMove([u], gx, gz, true);
+        }
+        if (team.id === G.myTeam) {
+          if (dU.epic) evaAlert(dU.name.toUpperCase() + ' EPIC UNIT ONLINE!', factionHex(team.faction), 'super', 'Epic unit deployed.');
+          else if (dU.hero) evaAlert(dU.name + ' deployed!', '#ffd84a', 'upgrade', 'Commando ready.');
+          else evaAlert(dU.name + ' ready', '#74e0ff', 'ready');
+          if (item.type === 'gdi_mammoth' || item.type === 'gdi_marv') AU.bark('gdi', 'mammoth');
+          else if (item.type === 'gdi_jugg') AU.bark('gdi', 'jugg');
+          else if (item.type === 'gdi_zone' || item.type === 'gdi_commando') AU.bark('gdi', 'zone');
+          else if (item.type === 'nod_avatar' || item.type === 'nod_redeemer') AU.bark('nod', 'avatar');
+          else if (item.type === 'nod_stealth' || item.type === 'nod_commando') AU.bark('nod', 'stealth');
+          else if (item.type === 'scrin_tripod' || item.type === 'scrin_hexapod') AU.bark('scrin', 'tripod');
+          else if (!dU.epic && !dU.hero) AU.speak('Unit ready.', 'unit_ready', 4.5);
         }
       }
     }
+  }
+
+  // Helpful EVA alert when production pauses at $0 credits (rate-limited so it never spams!)
+  if (anyStalled && team.id === G.myTeam && G.phase === 'play') {
+    if (!team._lowFundsT || G.t - team._lowFundsT > 14) {
+      team._lowFundsT = G.t;
+      evaAlert('INSUFFICIENT FUNDS · Waiting for Tiberium', '#ff6454', 'alert', 'Insufficient funds.');
+    }
+  }
+
+  // Classic C&C anti-softlock: if a team has a Refinery, 0 Harvesters, and <$1100, deploy a free emergency Harvester after 10s!
+  const ref = G.buildings.find(b => !b.dead && b.team === team.id && b.type === 'refinery' && b.unfold >= 0.95);
+  const harvCount = G.units.filter(u => !u.dead && u.team === team.id && u.def.harv).length;
+  const harvQueued = team.qVeh.some(it => UDEF[it.type] && UDEF[it.type].harv);
+  if (ref && harvCount === 0 && !harvQueued && team.credits < 1100) {
+    team.freeHarvT = (team.freeHarvT || 0) + dt;
+    if (team.freeHarvT >= 10) {
+      team.freeHarvT = 0;
+      const hType = team.faction + '_harv';
+      const rawHx = clamp(ref.x + (ref.x < 0 ? 3.2 : -3.2), -MAP_H + 2, MAP_H - 2);
+      const rawHz = clamp(ref.z + (ref.z > 0 ? -3.2 : 3.2), -MAP_H + 2, MAP_H - 2);
+      const [hx, hz] = G.M.findFreeSpot ? G.M.findFreeSpot(rawHx, rawHz, 6, G.units, 0.85) : [rawHx, rawHz];
+      const harv = spawnUnit(team.id, hType, hx, hz);
+      if (harv) harv.harvState = 'seek';
+      if (team.id === G.myTeam && G.phase === 'play') evaAlert('Emergency Harvester deployed!', '#56ff88', 'ready', 'Harvester deployed.');
+    }
+  } else {
+    team.freeHarvT = 0;
   }
 
   // Superweapon charging
@@ -6623,6 +6657,13 @@ function updateHarvester(u, dt) {
     return best;
   };
 
+  if (u.harvState === 'hold') {
+    if (!u.path.length) {
+      u._holdT = (u._holdT || 0) + dt;
+      if (u._holdT >= 4.5) { u._holdT = 0; u.harvState = 'seek'; }
+    } else u._holdT = 0;
+    return;
+  }
   if (u.harvState === 'seek' || (!u.harvState && u.order === 'idle')) {
     if (u.cargo >= u.def.cap * 0.85) {
       const ref = findRef();
@@ -9900,22 +9941,24 @@ function drawUI() {
     box(rx, topY, mW, barH, panelBg, 'rgba(130,170,150,0.45)');
     txt('MENU', rx + mW * 0.5, topY + barH * 0.5, 10, '#dce8e0', 'center');
     addBtn(rx, topY, mW, barH, () => { UI.menuOpen = !UI.menuOpen; sfx('click', CAM.x, CAM.z, 0.5); });
-    const rBtns = [
-      { label: AU.muted ? 'MUTE' : 'SFX', w: 38 * d, fn: () => { AU.setMuted(!AU.muted); } },
-      { label: G.paused ? 'PLAY' : 'II', w: 30 * d, fn: () => { G.paused = !G.paused; sfx('click', CAM.x, CAM.z, 0.5); } },
-      { label: G.speed + 'x', w: 28 * d, fn: () => { G.speed = G.speed === 1 ? 2 : 1; sfx('click', CAM.x, CAM.z, 0.5); } },
-      { label: G.fogEnabled ? 'FOG' : 'MAP', w: 34 * d, fn: () => { G.fogEnabled = !G.fogEnabled; updateFog(1); sfx('click', CAM.x, CAM.z, 0.5); } },
-      { label: R.hdMode ? 'HD' : 'RET', w: 32 * d, fn: () => { setVisualMode(!R.hdMode); sfx('click', CAM.x, CAM.z, 0.5); } },
-      { label: isAr() ? 'EN' : 'عربي', w: 36 * d, fn: () => { setLang(isAr() ? 'en' : 'ar'); sfx('click', CAM.x, CAM.z, 0.5); } },
-    ];
-    let bx = W - sR - pad;
-    const by = H - sB - pad - 34 * d;
-    for (const rb of rBtns) {
-      bx -= rb.w;
-      box(bx, by, rb.w, 34 * d, panelBg, 'rgba(130,170,150,0.45)');
-      txt(rb.label, bx + rb.w * 0.5, by + 17 * d, 8.8, '#dce8e0', 'center');
-      addBtn(bx, by, rb.w, 34 * d, rb.fn);
-      bx -= 4 * d;
+    if (!UI.sidebarOpen) {
+      const rBtns = [
+        { label: AU.muted ? 'MUTE' : 'SFX', w: 38 * d, fn: () => { AU.setMuted(!AU.muted); } },
+        { label: G.paused ? 'PLAY' : 'II', w: 30 * d, fn: () => { G.paused = !G.paused; sfx('click', CAM.x, CAM.z, 0.5); } },
+        { label: G.speed + 'x', w: 28 * d, fn: () => { G.speed = G.speed === 1 ? 2 : 1; sfx('click', CAM.x, CAM.z, 0.5); } },
+        { label: G.fogEnabled ? 'FOG' : 'MAP', w: 34 * d, fn: () => { G.fogEnabled = !G.fogEnabled; updateFog(1); sfx('click', CAM.x, CAM.z, 0.5); } },
+        { label: R.hdMode ? 'HD' : 'RET', w: 32 * d, fn: () => { setVisualMode(!R.hdMode); sfx('click', CAM.x, CAM.z, 0.5); } },
+        { label: isAr() ? 'EN' : 'عربي', w: 36 * d, fn: () => { setLang(isAr() ? 'en' : 'ar'); sfx('click', CAM.x, CAM.z, 0.5); } },
+      ];
+      let bx = W - sR - pad;
+      const by = H - sB - pad - 34 * d;
+      for (const rb of rBtns) {
+        bx -= rb.w;
+        box(bx, by, rb.w, 34 * d, panelBg, 'rgba(130,170,150,0.45)');
+        txt(rb.label, bx + rb.w * 0.5, by + 17 * d, 8.8, '#dce8e0', 'center');
+        addBtn(bx, by, rb.w, 34 * d, rb.fn);
+        bx -= 4 * d;
+      }
     }
   } else {
     const qBtns = [
@@ -10161,25 +10204,26 @@ function drawUI() {
       const it = items[i], col = i % cols, row = Math.floor(i / cols);
       const cx = sx + 7 * d + col * (cellW + 5 * d), cy = gridY + row * (cellH + 4 * d);
       if (cy + cellH > sy + sh - 2 * d) break;
-      let prog = 0, ready = false, count = 0;
+      let prog = 0, ready = false, count = 0, stalled = false;
       const uDef = it.kind === 'unit' ? UDEF[it.id] : null;
       const atMax = it.kind === 'unit' && isUnitAtLimit(team, it.id);
       const isSpecial = !!(uDef && (uDef.epic || uDef.hero));
       if (it.kind === 'bldg') {
         const slot = UI.tab === 1 ? 'qDef' : 'qBldg';
         const q = team[slot];
-        if (q && q.type === it.id) { prog = q.prog; ready = q.ready; }
+        if (q && q.type === it.id) { prog = q.prog; ready = q.ready; stalled = !!q.stalled; }
       } else if (it.kind === 'unit') {
         const q = UI.tab === 2 ? team.qInf : team.qVeh;
-        for (let k = 0; k < q.length; k++) if (q[k].type === it.id) { count++; if (q[k].prog > prog) prog = q[k].prog; }
+        for (let k = 0; k < q.length; k++) if (q[k].type === it.id) { count++; if (q[k].prog > prog) prog = q[k].prog; if (q[k].stalled) stalled = true; }
       } else if (it.kind === 'upg') {
-        if (team.qUpg && team.qUpg.id === it.id) prog = team.qUpg.prog;
+        if (team.qUpg && team.qUpg.id === it.id) { prog = team.qUpg.prog; stalled = !!team.qUpg.stalled; }
       }
+      const hasQueue = count > 0 || (it.kind === 'bldg' && (prog > 0 || ready)) || (it.kind === 'upg' && prog > 0);
       const placingThis = G.placing === it.id;
       const hiCard = tutHi && tutHi.item === it.id && it.avail;
       const specCol = uDef && uDef.epic ? '#ffbe44' : '#74e8ff';
-      const border = it.done ? '#58e4ff' : (placingThis || ready) ? '#48ff78' : hiCard ? '#ffd84a' : (it.avail ? (isSpecial ? specCol : accent) : 'rgba(90,105,98,0.3)');
-      box(cx, cy, cellW, cellH, it.done ? 'rgba(20,56,64,0.85)' : it.avail ? 'rgba(18,26,23,0.92)' : 'rgba(10,13,12,0.65)', border, hiCard ? (2.0 + tutPulse * 1.4) * d : (placingThis || ready || it.done || (isSpecial && it.avail)) ? 1.7 * d : 1 * d);
+      const border = it.done ? '#58e4ff' : (placingThis || ready) ? '#48ff78' : stalled ? '#ff4848' : hiCard ? '#ffd84a' : (it.avail ? (isSpecial ? specCol : accent) : 'rgba(90,105,98,0.3)');
+      box(cx, cy, cellW, cellH, it.done ? 'rgba(20,56,64,0.85)' : it.avail ? 'rgba(18,26,23,0.92)' : 'rgba(10,13,12,0.65)', border, hiCard ? (2.0 + tutPulse * 1.4) * d : (placingThis || ready || stalled || it.done || (isSpecial && it.avail)) ? 1.7 * d : 1 * d);
 
       if (it.kind === 'upg') {
         if (prog > 0 && !ready && !it.done) {
@@ -10189,7 +10233,7 @@ function drawUI() {
         drawItemIcon(ctx, cx + 22 * d, cy + cellH * 0.5, 22 * d, it.id, fac, it.done ? '#58e4ff' : it.avail ? accent : '#485850');
         txt(it.name, cx + 42 * d, cy + 16 * d, 9.5, it.done ? '#58f0ff' : it.avail ? '#fff' : '#687870', 'left');
         txt(it.desc, cx + 42 * d, cy + 33 * d, 7.6, it.avail || it.done ? '#b0cec0' : '#4c5c54', 'left', false);
-        txt(it.done ? 'RESEARCHED ✓' : (prog > 0 ? Math.round(prog * 100) + '%' : ('$' + it.cost + (isAr() ? ' · يتطلب قيادة' : ' · Req Tech'))), cx + 42 * d, cy + cellH - 12 * d, 8.2, it.done ? '#56ff88' : it.avail ? '#96e8aa' : '#586860', 'left');
+        txt(it.done ? 'RESEARCHED ✓' : (stalled ? T('NO $') : prog > 0 ? Math.round(prog * 100) + '%' : ('$' + it.cost + (isAr() ? ' · يتطلب قيادة' : ' · Req Tech'))), cx + 42 * d, cy + cellH - 12 * d, 8.2, it.done ? '#56ff88' : stalled ? '#ff5858' : it.avail ? '#96e8aa' : '#586860', 'left');
       } else {
         const pKey = it.kind === 'bldg' ? (fac + ':' + it.id) : it.id;
         if (typeof PORTRAIT_DIRTY !== 'undefined' && PORTRAIT_DIRTY[pKey]) {
@@ -10219,30 +10263,44 @@ function drawUI() {
           drawItemIcon(ctx, cx + cellW * 0.5, iconY, Math.min(20 * d, cellH * 0.36), it.id, fac, it.avail ? (ready ? '#56ff88' : accent) : '#3e4c45');
         }
         if (prog > 0 && !ready) {
-          ctx.fillStyle = isGdi ? 'rgba(240,184,68,0.34)' : isScrin ? 'rgba(168,108,255,0.38)' : 'rgba(255,58,68,0.34)';
+          ctx.fillStyle = stalled ? 'rgba(255,60,55,0.28)' : isGdi ? 'rgba(240,184,68,0.34)' : isScrin ? 'rgba(168,108,255,0.38)' : 'rgba(255,58,68,0.34)';
           ctx.fillRect(cx + 1, cy + cellH * (1 - prog), cellW - 2, cellH * prog - 1);
-          ctx.fillStyle = '#ffffff';
+          ctx.fillStyle = stalled ? '#ff5858' : '#ffffff';
           ctx.fillRect(cx + 1, cy + cellH * (1 - prog), cellW - 2, 1.5 * d);
         }
         if (ready) { ctx.fillStyle = 'rgba(56,240,116,0.24)'; ctx.fillRect(cx + 1, cy + 1, cellW - 2, cellH - 2); }
-        if (isSpecial) {
+        if (isSpecial && !hasQueue) {
           txt(uDef.epic ? '★' : '◆', cx + 8 * d, cy + 9 * d, 9.0, specCol, 'center');
         }
         const shortName = isAr() ? it.name : it.name.replace('Tiberium ', '').replace('Operations', 'Ops').replace('Control', 'Ctrl').replace('Turret', '').replace('Squad', '').trim();
         txt(shortName.slice(0, isAr() ? 18 : 14), cx + cellW * 0.5, cy + cellH - 18.5 * d, 8.2, (it.avail || count > 0) ? '#f6fff8' : '#687870', 'center');
-        const subLbl = ready ? 'PLACE' : (atMax && count === 0 ? 'MAX 1' : ('$' + it.cost));
-        const subC = ready ? '#56ff88' : (atMax && count === 0 ? '#ffd84a' : (it.avail ? '#96f0b0' : '#4e5e56'));
+        const stallPulse = 0.6 + 0.4 * Math.sin(G.t * 8);
+        const subLbl = ready ? 'PLACE' : (stalled ? T('NO $') : (atMax && count === 0 ? 'MAX 1' : ('$' + it.cost)));
+        const subC = ready ? '#56ff88' : (stalled ? ('rgba(255,88,78,' + stallPulse.toFixed(2) + ')') : (atMax && count === 0 ? '#ffd84a' : (it.avail ? '#96f0b0' : '#4e5e56')));
         txt(subLbl, cx + cellW * 0.5, cy + cellH - 8 * d, 8.4, subC, 'center');
         if (count > 0) {
-          ctx.fillStyle = accent; ctx.fillRect(cx + cellW - 17 * d, cy + 2 * d, 15 * d, 13 * d);
-          txt(String(count), cx + cellW - 9.5 * d, cy + 8.5 * d, 8.5, '#080c0a', 'center');
+          ctx.fillStyle = stalled ? '#ff4848' : accent; ctx.fillRect(cx + cellW - 17 * d, cy + 2 * d, 15 * d, 13 * d);
+          txt(String(count), cx + cellW - 9.5 * d, cy + 8.5 * d, 8.5, stalled ? '#fff' : '#080c0a', 'center');
         }
         if (hiCard && !ready) {
           ctx.fillStyle = 'rgba(255,216,74,' + (0.14 + 0.14 * tutPulse) + ')';
           ctx.fillRect(cx + 1, cy + 1, cellW - 2, cellH - 2);
         }
       }
-      if (it.avail || count > 0 || (it.kind === 'upg' && prog > 0)) {
+      const doCancel = () => {
+        if (it.kind === 'bldg') {
+          const slot = UI.tab === 1 ? 'qDef' : 'qBldg';
+          if (NET.isGuest) NET.sendCmd({ a: 'cBldg', slot });
+          else cancelBuilding(team, slot);
+        } else if (it.kind === 'unit') {
+          if (NET.isGuest) NET.sendCmd({ a: 'cUnit', type: it.id });
+          else cancelUnit(team, it.id);
+        } else if (it.kind === 'upg') {
+          if (NET.isGuest) NET.sendCmd({ a: 'cUpg' });
+          else cancelUpgrade(team);
+        }
+      };
+      if (it.avail || hasQueue) {
         addBtn(cx, cy, cellW, cellH,
           () => {
             if (it.kind === 'bldg') {
@@ -10261,20 +10319,17 @@ function drawUI() {
               else queueUpgrade(team, it.id);
             }
           },
-          () => {
-            if (it.kind === 'bldg') {
-              const slot = UI.tab === 1 ? 'qDef' : 'qBldg';
-              if (NET.isGuest) NET.sendCmd({ a: 'cBldg', slot });
-              else cancelBuilding(team, slot);
-            } else if (it.kind === 'unit') {
-              if (NET.isGuest) NET.sendCmd({ a: 'cUnit', type: it.id });
-              else cancelUnit(team, it.id);
-            } else if (it.kind === 'upg') {
-              if (NET.isGuest) NET.sendCmd({ a: 'cUpg' });
-              else cancelUpgrade(team);
-            }
-          }
+          doCancel
         );
+        // Dedicated touch & desktop cancel/refund button (top-left of any queued card!)
+        if (hasQueue) {
+          const cbW = (UI.touch ? 20 : 16) * d, cbH = (UI.touch ? 18 : 14) * d;
+          const cbX = cx + 2 * d, cbY = cy + 2 * d;
+          ctx.fillStyle = 'rgba(180,32,32,0.92)'; ctx.fillRect(cbX, cbY, cbW, cbH);
+          ctx.strokeStyle = '#ff8078'; ctx.lineWidth = 0.9 * d; ctx.strokeRect(cbX, cbY, cbW, cbH);
+          txt('✕', cbX + cbW * 0.5, cbY + cbH * 0.5 + 0.3 * d, UI.touch ? 9.5 : 8.2, '#ffffff', 'center', false);
+          addBtn(cbX - 2 * d, cbY - 2 * d, cbW + 5 * d, cbH + 5 * d, doCancel, doCancel);
+        }
       }
     }
   }
