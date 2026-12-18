@@ -8,9 +8,30 @@ import { clamp, damp, lerp, TAU } from '../core/math.js';
 
 const MIN_CAM_DIST = 22;
 const MAX_CAM_DIST = 115;
-const SHADOW_EXTENT = 75;
-const SHADOW_MAP_SIZE = 2048;
-const POINT_LIGHT_POOL_SIZE = 10;
+const POINT_LIGHT_POOL_SIZE = 3;
+const QUALITY_STORAGE_KEY = 'tw2_quality_v1';
+const QUALITY_PRESETS = {
+  low: { pixelRatioCap: 1.0, shadowMapSize: 1024, shadowExtent: 56 },
+  medium: { pixelRatioCap: 1.35, shadowMapSize: 1024, shadowExtent: 64 },
+  high: { pixelRatioCap: 1.75, shadowMapSize: 2048, shadowExtent: 72 },
+};
+const ADAPTIVE_MIN_PIXEL_RATIO = 0.85;
+const ADAPTIVE_DT_THRESHOLD = 0.026; // 26ms average frame time
+const ADAPTIVE_TRIGGER_SECONDS = 2.5;
+
+function readSavedQuality() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(QUALITY_STORAGE_KEY);
+      if (saved && Object.prototype.hasOwnProperty.call(QUALITY_PRESETS, saved)) {
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+  return 'medium';
+}
 
 // Dramatic War-Sky Dome GLSL Shaders (Drifting Storm Clouds + Solar Scattering)
 const SKY_VERT = /* glsl */ `
@@ -120,19 +141,30 @@ export class SceneRenderer {
     this.bus = bus;
     this.clockTime = 0;
 
-    // 1. WebGLRenderer (Next-Gen ACES Filmic + PCFSoft Shadows)
+    // Graphics quality preset & auto-adaptive resolution scaler state
+    this._quality = readSavedQuality();
+    const initPreset = QUALITY_PRESETS[this._quality] || QUALITY_PRESETS.medium;
+    this._pixelRatioCap = initPreset.pixelRatioCap;
+    this._shadowMapSize = initPreset.shadowMapSize;
+    this._shadowExtent = initPreset.shadowExtent;
+    this._adaptivePixelRatio = Math.min(window.devicePixelRatio || 1, this._pixelRatioCap);
+    this._avgDt = 1 / 60;
+    this._slowTimeAccum = 0;
+
+    // 1. WebGLRenderer (Next-Gen ACES Filmic + PCFSoft Shadows, antialias kept crisp)
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
       powerPreference: 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(this._adaptivePixelRatio);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.18;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = true;
     this._baseExposure = 1.18;
     this._exposureKick = 0;
 
@@ -143,6 +175,8 @@ export class SceneRenderer {
 
     const w = canvas.clientWidth || window.innerWidth || 1280;
     const h = canvas.clientHeight || window.innerHeight || 720;
+    this.viewportWidth = w;
+    this.viewportHeight = h;
     this.renderer.setSize(w, h, false);
 
     this.camera = new THREE.PerspectiveCamera(42, w / Math.max(1, h), 1, 900);
@@ -171,16 +205,17 @@ export class SceneRenderer {
     this._rayStepVec = new THREE.Vector3();
     this._heightFn = null;
 
-    // 3. Directional Sunlight (2048x2048 camera-tracking shadows)
+    // 3. Directional Sunlight (quality-scaled camera-tracking shadows)
     this.sunLight = new THREE.DirectionalLight(0xffe4b8, 2.75);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
-    this.sunLight.shadow.camera.left = -SHADOW_EXTENT;
-    this.sunLight.shadow.camera.right = SHADOW_EXTENT;
-    this.sunLight.shadow.camera.top = SHADOW_EXTENT;
-    this.sunLight.shadow.camera.bottom = -SHADOW_EXTENT;
+    this.sunLight.shadow.autoUpdate = true;
+    this.sunLight.shadow.mapSize.set(this._shadowMapSize, this._shadowMapSize);
+    this.sunLight.shadow.camera.left = -this._shadowExtent;
+    this.sunLight.shadow.camera.right = this._shadowExtent;
+    this.sunLight.shadow.camera.top = this._shadowExtent;
+    this.sunLight.shadow.camera.bottom = -this._shadowExtent;
     this.sunLight.shadow.camera.near = 10;
-    this.sunLight.shadow.camera.far = 360;
+    this.sunLight.shadow.camera.far = 340;
     this.sunLight.shadow.bias = -0.00045;
     this.sunLight.shadow.normalBias = 0.045;
     this.scene.add(this.sunLight);
@@ -223,7 +258,7 @@ export class SceneRenderer {
     this.skyDome.frustumCulled = false;
     this.scene.add(this.skyDome);
 
-    // 7. Dynamic Point Light Pool (10 pooled lights for weapons & blasts)
+    // 7. Dynamic Point Light Pool (3 pooled lights — cuts PBR shader PointLight cost >3x)
     this._lightPool = [];
     for (let i = 0; i < POINT_LIGHT_POOL_SIZE; i++) {
       const light = new THREE.PointLight(0xffffff, 0, 24, 1.6);
@@ -547,12 +582,11 @@ export class SceneRenderer {
   }
 
   /**
-   * Project world (x, y, z) to canvas CSS pixel coordinates.
+   * Project world (x, y, z) to canvas CSS pixel coordinates (uses cached viewport to avoid layout thrash).
    */
   worldToScreen(x, y, z) {
-    const rect = this.canvas.getBoundingClientRect();
-    const w = rect.width || this.canvas.clientWidth || 1;
-    const h = rect.height || this.canvas.clientHeight || 1;
+    const w = this.viewportWidth || this.canvas.clientWidth || 1;
+    const h = this.viewportHeight || this.canvas.clientHeight || 1;
     this._projVec.set(x, y, z).project(this.camera);
     const visible = this._projVec.z >= -1 && this._projVec.z <= 1;
     return {
@@ -567,9 +601,8 @@ export class SceneRenderer {
    * Helper for HUD minimap camera frustum trapezoid (4 ground corner world points).
    */
   getGroundViewQuad() {
-    const rect = this.canvas.getBoundingClientRect();
-    const w = rect.width || this.canvas.clientWidth || 1;
-    const h = rect.height || this.canvas.clientHeight || 1;
+    const w = this.viewportWidth || this.canvas.clientWidth || 1;
+    const h = this.viewportHeight || this.canvas.clientHeight || 1;
     return [
       this.screenToWorld(0, 0),
       this.screenToWorld(w, 0),
@@ -578,10 +611,77 @@ export class SceneRenderer {
     ].filter(Boolean);
   }
 
+  /**
+   * Return current graphics quality preset ('low' | 'medium' | 'high').
+   */
+  getQuality() {
+    return this._quality;
+  }
+
+  /**
+   * Switch graphics quality preset ('low' | 'medium' | 'high'), updating pixelRatio & shadow map cleanly.
+   */
+  setQuality(level) {
+    const next = Object.prototype.hasOwnProperty.call(QUALITY_PRESETS, level) ? level : 'medium';
+    const preset = QUALITY_PRESETS[next];
+    this._quality = next;
+    this._pixelRatioCap = preset.pixelRatioCap;
+    this._shadowExtent = preset.shadowExtent;
+
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(QUALITY_STORAGE_KEY, next);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    // Reset auto-adaptive scaler to new preset's target pixel ratio
+    this._adaptivePixelRatio = Math.min(window.devicePixelRatio || 1, this._pixelRatioCap);
+    this._avgDt = 1 / 60;
+    this._slowTimeAccum = 0;
+
+    // Update shadow camera frustum
+    const sc = this.sunLight.shadow.camera;
+    sc.left = -this._shadowExtent;
+    sc.right = this._shadowExtent;
+    sc.top = this._shadowExtent;
+    sc.bottom = -this._shadowExtent;
+    sc.updateProjectionMatrix();
+
+    // Reallocate shadow map render target cleanly when map size changes
+    if (this._shadowMapSize !== preset.shadowMapSize || this.sunLight.shadow.mapSize.x !== preset.shadowMapSize) {
+      this._shadowMapSize = preset.shadowMapSize;
+      this.sunLight.shadow.mapSize.set(this._shadowMapSize, this._shadowMapSize);
+      if (this.sunLight.shadow.map) {
+        this.sunLight.shadow.map.dispose();
+        this.sunLight.shadow.map = null;
+      }
+      this.sunLight.shadow.needsUpdate = true;
+    }
+
+    this._applyPixelRatio(this._adaptivePixelRatio);
+    this._updateShadowCamera();
+    return this._quality;
+  }
+
+  _applyPixelRatio(pixelRatio) {
+    const w = this.canvas.clientWidth || window.innerWidth || this.viewportWidth || 1280;
+    const h = this.canvas.clientHeight || window.innerHeight || this.viewportHeight || 720;
+    this.viewportWidth = w;
+    this.viewportHeight = h;
+    this.renderer.setPixelRatio(pixelRatio);
+    this.renderer.setSize(w, h, false);
+  }
+
   resize() {
     const w = this.canvas.clientWidth || window.innerWidth || 1280;
     const h = this.canvas.clientHeight || window.innerHeight || 720;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.viewportWidth = w;
+    this.viewportHeight = h;
+    const maxAllowed = Math.min(window.devicePixelRatio || 1, this._pixelRatioCap);
+    this._adaptivePixelRatio = Math.min(this._adaptivePixelRatio, maxAllowed);
+    this.renderer.setPixelRatio(this._adaptivePixelRatio);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
@@ -624,7 +724,7 @@ export class SceneRenderer {
 
   _updateShadowCamera() {
     // Texel-snap shadow focus near camera center to eliminate shadow edge shimmer
-    const snap = (SHADOW_EXTENT * 2) / SHADOW_MAP_SIZE;
+    const snap = (this._shadowExtent * 2) / this._shadowMapSize;
     const fx = Math.round(this.camState.x / snap) * snap;
     const fz = Math.round(this.camState.z / snap) * snap;
     this.sunLight.target.position.set(fx, 0, fz);
@@ -639,6 +739,28 @@ export class SceneRenderer {
   update(dt) {
     const step = Math.min(dt, 0.1);
     this.clockTime += step;
+
+    // Gentle Auto-Adaptive Resolution Scaler: protects integrated GPUs from lag
+    if (dt > 0.0005 && dt < 0.15) {
+      this._avgDt = lerp(this._avgDt, dt, 0.08);
+      if (this._avgDt > ADAPTIVE_DT_THRESHOLD) {
+        this._slowTimeAccum += step;
+        if (this._slowTimeAccum >= ADAPTIVE_TRIGGER_SECONDS) {
+          this._slowTimeAccum = 0;
+          if (this._adaptivePixelRatio > ADAPTIVE_MIN_PIXEL_RATIO + 0.005) {
+            const nextPR = Math.max(
+              ADAPTIVE_MIN_PIXEL_RATIO,
+              Math.round((this._adaptivePixelRatio - 0.1) * 100) / 100
+            );
+            this._adaptivePixelRatio = nextPR;
+            this._applyPixelRatio(nextPR);
+            this._avgDt = 0.018;
+          }
+        }
+      } else {
+        this._slowTimeAccum = Math.max(0, this._slowTimeAccum - step * 1.5);
+      }
+    }
 
     const cs = this.camState;
     cs.x = damp(cs.x, cs.tx, 11.5, step);

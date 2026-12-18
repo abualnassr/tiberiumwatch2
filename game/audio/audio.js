@@ -1,148 +1,171 @@
 // ============================================================================
-// TIBERIUM WATCH V2 — Dynamic Web Audio Engine, Positional SFX & EVA/CABAL
-// 100% Procedural Web Audio API Synthesis (Zero External Audio Assets)
+// TIBERIUM WATCH V2 — Studio-Grade Procedural Web Audio Engine & Tactical Comms
+// Zero External Assets · Analog-Modeled DSP · Foley Weapons · C&C 3 Soundtrack
 // ============================================================================
 import { clamp, lerp, damp } from '../core/math.js';
 
-// Musical scales & industrial-electronic C&C 3 soundtrack patterns
-// GDI: Heroic brassy D-minor industrial (D1=36.71Hz, D2=73.42Hz)
-// Nod: Dark ominous C#-Phrygian electronic metal (C#1=34.65Hz, C#2=69.30Hz)
+// ============================================================================
+// MUSICAL SCALES & DYNAMIC LAYERED C&C 3 SOUNDTRACK PATTERNS
+// GDI: Heroic D-minor industrial-rock / orchestral tactical pulse (D1=36.71Hz)
+// Nod: Dark brooding C#-Phrygian electronic industrial (C#1=34.65Hz)
+// ============================================================================
 const SOUNDTRACKS = {
   gdi: {
-    bpmCalm: 120,
-    bpmCombat: 130,
+    bpmCalm: 116,
+    bpmCombat: 128,
     droneRoot: 36.71,      // D1
     droneFifth: 55.0,      // A1
-    droneSub: 73.42,       // D2
-    sonarFreqs: [880.0, 1174.66, 659.25, 1046.5], // A5, D6, E5, C6
-    // 16-step dark recon arpeggio (D minor tension pulse)
+    dronePadChord: [146.83, 174.61, 220.0, 261.63], // Dm7 warm orchestral pad
+    sonarFreqs: [587.33, 880.0, 659.25, 1174.66],   // D5, A5, E5, D6
+    // 16-step dark recon pulse (D minor atmospheric arpeggio)
     arp: [
       146.83, 0, 220.0, 174.61, 146.83, 0, 164.81, 0,
       146.83, 0, 220.0, 233.08, 220.0, 0, 174.61, 164.81,
     ],
-    // 16-step driving Frank Klepacki synth-rock bassline (D2 root)
+    // 16-step palm-muted driving industrial-rock bassline (D2 root)
     bass: [
       73.42, 73.42, 0, 73.42, 87.31, 73.42, 98.0, 87.31,
       73.42, 73.42, 65.41, 73.42, 55.0, 55.0, 65.41, 73.42,
     ],
-    // 32-step heroic brassy lead stabs (2 bars)
+    // 32-step heroic orchestral-brass lead stabs (2 bars)
     lead: [
       293.66, 0, 0, 293.66, 0, 0, 349.23, 0,
       329.63, 0, 293.66, 0, 220.0, 0, 261.63, 0,
       293.66, 0, 0, 349.23, 0, 0, 392.0, 0,
       349.23, 0, 329.63, 0, 293.66, 0, 0, 0,
     ],
-    // Industrial drum patterns (16 steps)
-    kick:  [1, 0, 0, 0.7, 0, 0, 0.9, 0, 1, 0, 0.75, 0, 0, 0, 0.8, 0.45],
-    snare: [0, 0, 0, 0, 1, 0, 0, 0.3, 0, 0, 0, 0, 1, 0, 0, 0.35],
-    hat:   [0.5, 0.85, 0.45, 0.9, 0.55, 0.85, 0.45, 0.95, 0.5, 0.85, 0.45, 0.9, 0.55, 0.85, 0.5, 1.0],
-    clang: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0],
+    // Punchy industrial rock drum patterns (16 steps)
+    kick:  [1, 0, 0, 0.72, 0, 0, 0.88, 0, 1, 0, 0.78, 0, 0, 0, 0.82, 0.45],
+    snare: [0, 0, 0, 0, 1, 0, 0, 0.28, 0, 0, 0, 0, 1, 0, 0, 0.32],
+    hat:   [0.5, 0.82, 0.42, 0.88, 0.55, 0.82, 0.42, 0.92, 0.5, 0.82, 0.42, 0.88, 0.55, 0.82, 0.48, 0.96],
+    clang: [0.9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.55, 0],
   },
   nod: {
-    bpmCalm: 124,
-    bpmCombat: 136,
+    bpmCalm: 120,
+    bpmCombat: 134,
     droneRoot: 34.65,      // C#1
     droneFifth: 51.91,     // G#1
-    droneSub: 73.42,       // D2 (ominous Phrygian flat-2nd tension)
-    sonarFreqs: [830.61, 880.0, 622.25, 1108.73], // G#5, A5, D#5, C#6
-    // 16-step sinister C#-Phrygian recon pulse (C#, D, G#, E)
+    dronePadChord: [138.59, 146.83, 207.65, 246.94], // C# Phrygian ominous dark pad
+    sonarFreqs: [622.25, 830.61, 554.37, 880.0],     // D#5, G#5, C#5, A5
+    // 16-step brooding C#-Phrygian electronic recon pulse
     arp: [
       138.59, 0, 146.83, 138.59, 0, 103.83, 138.59, 0,
       164.81, 146.83, 138.59, 0, 123.47, 138.59, 146.83, 0,
     ],
-    // 16-step grinding industrial-metal bassline (C#2 Phrygian chug)
+    // 16-step dark grinding Phrygian palm-muted industrial bassline
     bass: [
       69.3, 69.3, 73.42, 69.3, 69.3, 0, 82.41, 73.42,
       69.3, 73.42, 69.3, 61.74, 55.0, 61.74, 69.3, 73.42,
     ],
-    // 32-step menacing electronic-metal lead stabs (C# Phrygian)
+    // 32-step ominous dark industrial synth-brass lead (C# Phrygian)
     lead: [
       277.18, 0, 293.66, 0, 277.18, 0, 0, 207.65,
       220.0, 0, 207.65, 0, 277.18, 0, 293.66, 0,
       329.63, 0, 293.66, 0, 277.18, 0, 246.94, 0,
       293.66, 0, 277.18, 0, 207.65, 0, 0, 0,
     ],
-    // Relentless double-kick industrial metal drum pattern
-    kick:  [1, 0, 0.75, 0, 0, 0.7, 1, 0, 1, 0.65, 0, 0.8, 0, 0, 0.9, 0.7],
-    snare: [0, 0, 0, 0, 1, 0, 0, 0.25, 0, 0, 0, 0, 1, 0, 0.4, 0],
-    hat:   [0.6, 0.9, 0.55, 0.95, 0.6, 0.9, 0.55, 0.95, 0.6, 0.9, 0.55, 0.95, 0.6, 0.9, 0.65, 1.0],
-    clang: [1, 0, 0, 0, 0, 0, 0.7, 0, 0, 0, 0, 0, 0.55, 0, 0, 0],
+    // Driving dark double-kick electronic industrial drums
+    kick:  [1, 0, 0.74, 0, 0, 0.68, 1, 0, 1, 0.64, 0, 0.78, 0, 0, 0.88, 0.66],
+    snare: [0, 0, 0, 0, 1, 0, 0, 0.24, 0, 0, 0, 0, 1, 0, 0.38, 0],
+    hat:   [0.58, 0.88, 0.5, 0.92, 0.58, 0.88, 0.5, 0.92, 0.58, 0.88, 0.5, 0.92, 0.58, 0.88, 0.62, 0.98],
+    clang: [0.95, 0, 0, 0, 0, 0, 0.65, 0, 0, 0, 0, 0, 0.52, 0, 0, 0],
   },
 };
 
-// Minimum interval (seconds) between consecutive plays of the same SFX to avoid clipping/spam
+// Minimum interval (seconds) between consecutive plays of the same SFX to avoid mud/spam
 const SFX_MIN_GAP = {
-  gun: 0.055,
-  sniper: 0.12,
-  grenade: 0.08,
-  flame: 0.095,
-  rocket: 0.06,
-  cannon: 0.055,
-  railgun: 0.075,
-  laser: 0.055,
-  obeliskCharge: 0.25,
-  obelisk: 0.16,
-  sonic: 0.14,
-  artillery: 0.09,
-  bomb: 0.08,
-  aa: 0.06,
-  epic: 0.16,
-  c4: 0.15,
-  explosionSmall: 0.045,
-  explosionBig: 0.085,
-  tibExplosion: 0.10,
+  gun: 0.085,
+  sniper: 0.14,
+  grenade: 0.09,
+  flame: 0.11,
+  rocket: 0.075,
+  cannon: 0.065,
+  railgun: 0.085,
+  laser: 0.065,
+  obeliskCharge: 0.28,
+  obelisk: 0.18,
+  sonic: 0.16,
+  artillery: 0.10,
+  bomb: 0.09,
+  aa: 0.07,
+  epic: 0.18,
+  c4: 0.18,
+  explosionSmall: 0.055,
+  explosionBig: 0.095,
+  tibExplosion: 0.11,
   ionCharge: 0.5,
   ionBlast: 0.5,
   nukeLaunch: 0.5,
   nukeBlast: 0.5,
-  deploy: 0.08,
-  sell: 0.08,
-  repair: 0.12,
+  deploy: 0.09,
+  sell: 0.09,
+  repair: 0.13,
   promote: 0.25,
   capture: 0.25,
-  click: 0.03,
-  cancel: 0.05,
-  alert: 0.22,
-  ready: 0.18,
-  coin: 0.07,
-  cloak: 0.18,
-  jumpjet: 0.14,
-  scan: 0.25,
-  victory: 0.5,
-  defeat: 0.5,
+  click: 0.032,
+  cancel: 0.055,
+  alert: 0.28,
+  ready: 0.22,
+  evaOnline: 0.4,
+  evaAlert: 0.35,
+  evaSuperReady: 0.5,
+  evaSuperLaunch: 0.5,
+  coin: 0.08,
+  cloak: 0.2,
+  jumpjet: 0.15,
+  scan: 0.28,
+  victory: 0.6,
+  defeat: 0.6,
 };
 
-// Sounds that should remain clearly audible across the entire 180x180 battlefield
+// Sounds that remain clearly audible across the entire 180x180 battlefield
 const GLOBAL_FLOOR_SFX = {
-  ionCharge: 0.68,
-  ionBlast: 0.75,
-  nukeLaunch: 0.68,
-  nukeBlast: 0.75,
-  tibExplosion: 0.35,
-  explosionBig: 0.25,
-  epic: 0.3,
-  obelisk: 0.22,
-  artillery: 0.22,
+  ionCharge: 0.70,
+  ionBlast: 0.78,
+  nukeLaunch: 0.70,
+  nukeBlast: 0.78,
+  tibExplosion: 0.36,
+  explosionBig: 0.26,
+  epic: 0.32,
+  obelisk: 0.24,
+  artillery: 0.24,
 };
 
-// Aliases for flexible compatibility across modules
+// Complete alias table including every simulation.js EVA & combat sound key
 const SFX_ALIASES = {
   rifle: 'gun',
   boomSmall: 'explosionSmall',
   boom: 'explosionBig',
   boomBig: 'explosionBig',
+  explosion_big: 'explosionBig',
   eva: 'ready',
+  eva_online: 'evaOnline',
+  eva_build_done: 'ready',
+  eva_unit_ready: 'ready',
+  eva_captured: 'capture',
   upgrade: 'capture',
+  upgrade_complete: 'promote',
+  eva_silos: 'evaAlert',
+  eva_alert: 'evaAlert',
+  eva_base_attack: 'alert',
+  eva_harv_attack: 'alert',
   super: 'ionCharge',
+  super_ready: 'evaSuperReady',
+  super_launch: 'evaSuperLaunch',
 };
 
-function makeDistortionCurve(amount = 30) {
-  const samples = 512;
+// ============================================================================
+// WARM ANALOG TUBE / TAPE SATURATION CURVES (Zero Harsh Digital Clipping!)
+// ============================================================================
+function makeWarmTapeCurve(drive = 1.8, asym = 0.04) {
+  const samples = 1024;
   const curve = new Float32Array(samples);
-  const deg = Math.PI / 180;
+  const norm = Math.tanh(drive);
   for (let i = 0; i < samples; i++) {
-    const x = (i * 2) / samples - 1;
-    curve[i] = ((3 + amount) * x * 20 * deg) / (Math.PI + amount * Math.abs(x));
+    const x = (i * 2) / (samples - 1) - 1;
+    // Soft hyperbolic-tangent saturation with tiny asymmetric even-harmonic tube warmth
+    const biased = x + asym * x * x;
+    curve[i] = clamp(Math.tanh(biased * drive) / norm, -1, 1);
   }
   return curve;
 }
@@ -154,14 +177,18 @@ function nowSec() {
   return Date.now() * 0.001;
 }
 
+// ============================================================================
+// PERSISTED AUDIO SETTINGS (tw2_audio_v1)
+// ============================================================================
 const AUDIO_STORAGE_KEY = 'tw2_audio_v1';
 const DEFAULT_VOLUMES = { music: 0.72, sfx: 0.85, voice: 0.85 };
-const BARK_COOLDOWN_SEC = 1.6;
+const DEFAULT_EVA_SPEECH = false;
+const BARK_COOLDOWN_SEC = 0.24; // Crisp responsive tactical radio feedback without spam
 
 let _activeAudioEngine = null;
 
-function loadStoredVolumes() {
-  const out = { ...DEFAULT_VOLUMES };
+function loadStoredAudioState() {
+  const out = { ...DEFAULT_VOLUMES, evaSpeech: DEFAULT_EVA_SPEECH };
   if (typeof localStorage === 'undefined') return out;
   try {
     const raw = localStorage.getItem(AUDIO_STORAGE_KEY);
@@ -171,18 +198,21 @@ function loadStoredVolumes() {
       if (Number.isFinite(Number(parsed.music))) out.music = clamp(Number(parsed.music), 0, 1);
       if (Number.isFinite(Number(parsed.sfx))) out.sfx = clamp(Number(parsed.sfx), 0, 1);
       if (Number.isFinite(Number(parsed.voice))) out.voice = clamp(Number(parsed.voice), 0, 1);
+      if (typeof parsed.evaSpeech === 'boolean') out.evaSpeech = parsed.evaSpeech;
     }
   } catch (_err) {}
   return out;
 }
 
-function saveStoredVolumes(vols) {
+function saveStoredAudioState(state) {
   if (typeof localStorage === 'undefined') return;
   try {
+    const existing = loadStoredAudioState();
     localStorage.setItem(AUDIO_STORAGE_KEY, JSON.stringify({
-      music: clamp(Number(vols.music ?? DEFAULT_VOLUMES.music), 0, 1),
-      sfx: clamp(Number(vols.sfx ?? DEFAULT_VOLUMES.sfx), 0, 1),
-      voice: clamp(Number(vols.voice ?? DEFAULT_VOLUMES.voice), 0, 1),
+      music: clamp(Number(state.music ?? existing.music), 0, 1),
+      sfx: clamp(Number(state.sfx ?? existing.sfx), 0, 1),
+      voice: clamp(Number(state.voice ?? existing.voice), 0, 1),
+      evaSpeech: typeof state.evaSpeech === 'boolean' ? state.evaSpeech : existing.evaSpeech,
     }));
   } catch (_err) {}
 }
@@ -191,254 +221,59 @@ export function setVolumes(opts = {}) {
   if (_activeAudioEngine) {
     return _activeAudioEngine.setVolumes(opts);
   }
-  const cur = loadStoredVolumes();
-  if (opts.music !== undefined) cur.music = clamp(Number(opts.music), 0, 1);
-  if (opts.sfx !== undefined) cur.sfx = clamp(Number(opts.sfx), 0, 1);
-  if (opts.voice !== undefined) cur.voice = clamp(Number(opts.voice), 0, 1);
-  saveStoredVolumes(cur);
-  return { ...cur };
+  const cur = loadStoredAudioState();
+  if (opts.music !== undefined && Number.isFinite(Number(opts.music))) cur.music = clamp(Number(opts.music), 0, 1);
+  if (opts.sfx !== undefined && Number.isFinite(Number(opts.sfx))) cur.sfx = clamp(Number(opts.sfx), 0, 1);
+  if (opts.voice !== undefined && Number.isFinite(Number(opts.voice))) cur.voice = clamp(Number(opts.voice), 0, 1);
+  saveStoredAudioState(cur);
+  return { music: cur.music, sfx: cur.sfx, voice: cur.voice };
 }
 
 export function getVolumes() {
   if (_activeAudioEngine) {
     return _activeAudioEngine.getVolumes();
   }
-  return loadStoredVolumes();
+  const cur = loadStoredAudioState();
+  return { music: cur.music, sfx: cur.sfx, voice: cur.voice };
 }
 
-// Authentic C&C 3-style military radio callouts per faction & unit class
-const UNIT_BARKS = {
-  // === GDI INFANTRY ===
-  gdi_rifle: {
-    select: ['Riflemen ready.', 'Reporting for duty.', 'Squad standing by.'],
-    move: ['Moving out!', 'Double time!', 'On the move.'],
-    attack: ['Engaging hostiles!', 'Open fire!', 'Suppressing target!'],
-    ability: ['Digging foxhole!', 'Fortifying position!'],
-  },
-  gdi_missile: {
-    select: ['Missile squad ready.', 'Anti-armor standing by.'],
-    move: ['Copy that, moving.', 'Advancing!'],
-    attack: ['Target locked!', 'Rockets away!'],
-    ability: ['Standing by!'],
-  },
-  gdi_eng: {
-    select: ['Engineer ready.', 'Tools ready, Commander.'],
-    move: ['On my way.', 'Heading over.'],
-    attack: ['Moving to capture.', 'Engineering on site.'],
-    ability: ['Repairs underway.'],
-  },
-  gdi_grenadier: {
-    select: ['Grenadiers ready.', 'Got the grenades!'],
-    move: ['Advancing!', 'Moving in!'],
-    attack: ['Frag out!', 'Clearing them out!'],
-    ability: ['Breaching target!'],
-  },
-  gdi_sniper: {
-    select: ['Sniper team in position.', 'Eyes on target.'],
-    move: ['Relocating.', 'Staying low.'],
-    attack: ['One shot, one kill.', 'Target sighted.'],
-    ability: ['Marking coordinates.'],
-  },
-  gdi_zone: {
-    select: ['Zone Troopers ready!', 'Exo-suits online.'],
-    move: ['Advancing!', 'Thrusters ready, moving.'],
-    attack: ['Railguns hot!', 'Light them up!'],
-    ability: ['Jumpjets engaged!', 'Airborne!'],
-  },
-  gdi_commando: {
-    select: ['Commando ready!', 'Got a present for ya!'],
-    move: ['On the move!', 'Watch this!'],
-    attack: ['Time to rock and roll!', 'C4 armed!'],
-    ability: ['Jumpjets hot!'],
-  },
-  // === GDI VEHICLES & WALKERS ===
-  gdi_harv: {
-    select: ['Harvester online.', 'Ready to harvest.'],
-    move: ['En route to Tiberium.', 'Rolling out.'],
-    attack: ['Defensive gun online.'],
-    ability: ['Returning to Refinery.'],
-  },
-  gdi_pitbull: {
-    select: ['Pitbull ready to roll.', 'Recon online.'],
-    move: ['Full throttle!', 'Scouting ahead.'],
-    attack: ['Locking on!', 'Rockets hot!'],
-    ability: ['Scanning sector.'],
-  },
-  gdi_apc: {
-    select: ['Guardian APC ready.', 'Armored transport online.'],
-    move: ['Rolling out.', 'Moving to coordinates.'],
-    attack: ['Autocannon firing!', 'Engaging hostiles!'],
-    ability: ['Deploying troops!', 'Evacuating passengers!'],
-  },
-  gdi_predator: {
-    select: ['Predator ready.', 'Armor division standing by.'],
-    move: ['Acknowledged, moving.', 'Rolling to position.'],
-    attack: ['Target acquired!', 'Fire at will!'],
-    ability: ['Main gun ready!'],
-  },
-  gdi_surveyor: {
-    select: ['Surveyor ready.', 'Outpost rig online.'],
-    move: ['Heading to expansion.', 'Moving out.'],
-    attack: ['Moving to sector.'],
-    ability: ['Deploying outpost!'],
-  },
-  gdi_jugg: {
-    select: ['Juggernaut online.', 'Artillery walker ready.'],
-    move: ['Heavy walker advancing.', 'Stomping forward.'],
-    attack: ['Bombardment commencing!', 'Rain of fire!'],
-    ability: ['Locking artillery grid!'],
-  },
-  gdi_mammoth: {
-    select: ['Mammoth tank assembled.', 'Armor superiority online.'],
-    move: ['Rolling over them.', 'Mammoth advancing.'],
-    attack: ['Crush them all!', 'Twin cannons engaging!'],
-    ability: ['Unstoppable!'],
-  },
-  gdi_marv: {
-    select: ['MARV online!', 'Reclamation vehicle operational.'],
-    move: ['Nothing stops the MARV.', 'Rolling over them.'],
-    attack: ['Sonic cannons firing!', 'Obliterating target!'],
-    ability: ['Full reclamation power!'],
-  },
-  gdi_mcv: {
-    select: ['MCV standing by.', 'Construction rig ready.'],
-    move: ['Relocating base.', 'Moving to build site.'],
-    attack: ['Moving out.'],
-    ability: ['Deploying Construction Yard!'],
-  },
-  // === GDI AIRCRAFT ===
-  gdi_orca: {
-    select: ['Orca airborne!', 'Gunship ready for orders.'],
-    move: ['Adjusting flight path.', 'Inbound.'],
-    attack: ['Locked on, firing!', 'Orca engaging!'],
-    ability: ['Returning to Airfield.'],
-  },
-  gdi_firehawk: {
-    select: ['Firehawk supersonic!', 'Cleared for takeoff.'],
-    move: ['Vector locked.', 'High speed transit.'],
-    attack: ['Bombs away!', 'Strike run initiated!'],
-    ability: ['Stratofighter boosters engaged!', 'Returning to Airfield.'],
-  },
-  // === NOD INFANTRY ===
-  nod_militant: {
-    select: ['For the Brotherhood!', 'Militants ready.'],
-    move: ['We march for Kane!', 'Moving!'],
-    attack: ['Down with GDI!', 'Strike them down!'],
-    ability: ['For Kane!'],
-  },
-  nod_rocket: {
-    select: ['Rocket militants ready.', 'For the Brotherhood!'],
-    move: ['Advancing in Kane name.', 'On the move.'],
-    attack: ['Rockets away!', 'Burn their armor!'],
-    ability: ['Brotherhood missiles armed!'],
-  },
-  nod_eng: {
-    select: ['Saboteur ready.', 'Infiltration tools prepared.'],
-    move: ['Slipping through.', 'Moving in.'],
-    attack: ['Claiming for Nod!', 'Sabotage underway.'],
-    ability: ['Securing structure!'],
-  },
-  nod_blackhand: {
-    select: ['The Black Hand has arrived.', 'Purify them in flame!'],
-    move: ['Marching forward.', 'Advancing!'],
-    attack: ['Burn them all!', 'Cleanse the heretics!'],
-    ability: ['Purifying flame!'],
-  },
-  nod_shadow: {
-    select: ['Shadows awaiting orders.', 'Silent and deadly.'],
-    move: ['Gliding in.', 'Moving unseen.'],
-    attack: ['Strike from the shadows!', 'Charges ready!'],
-    ability: ['Deploying gliders!'],
-  },
-  nod_commando: {
-    select: ['Brotherhood assassin ready.', 'Watch closely.'],
-    move: ['Vanishing.', 'Swift and silent.'],
-    attack: ['Target eliminated.', 'Time to die!'],
-    ability: ['Silent strike!'],
-  },
-  // === NOD VEHICLES & WALKERS ===
-  nod_harv: {
-    select: ['Stealth harvester ready.', 'Cloak operational.'],
-    move: ['Harvesting the crystal.', 'Moving unseen.'],
-    attack: ['Relocating.'],
-    ability: ['Returning to Refinery.'],
-  },
-  nod_bike: {
-    select: ['Attack bike ready!', 'Fast and lethal.'],
-    move: ['Full speed!', 'Flanking!'],
-    attack: ['Hit and run!', 'Missiles away!'],
-    ability: ['Recon sweep!'],
-  },
-  nod_scorpion: {
-    select: ['Scorpion ready.', 'Brotherhood armor online.'],
-    move: ['Advancing for Nod.', 'Moving out.'],
-    attack: ['Sting them!', 'Engaging target!'],
-    ability: ['Powering lasers!'],
-  },
-  nod_flame: {
-    select: ['Flame tank fueled.', 'The fire rises.'],
-    move: ['Rolling forward.', 'Bringing the flame.'],
-    attack: ['Incinerate them!', 'Burn!'],
-    ability: ['Igniting!'],
-  },
-  nod_stealth: {
-    select: ['Unseen, unheard.', 'Cloak engaged.'],
-    move: ['Moving under cover.', 'Phantom online.'],
-    attack: ['Ambush sprung!', 'Missiles locked!'],
-    ability: ['Stealth field active.'],
-  },
-  nod_emissary: {
-    select: ['Emissary ready.', 'Brotherhood expansion rig.'],
-    move: ['Expanding the Brotherhood.', 'Moving out.'],
-    attack: ['Advancing.'],
-    ability: ['Deploying outpost!'],
-  },
-  nod_avatar: {
-    select: ['Avatar ready.', 'Peace through power!'],
-    move: ['Advancing!', 'They will fall.'],
-    attack: ['Laser locked!', 'Obliterate them!'],
-    ability: ['Commandeering upgrade!', 'Power absorbed!'],
-  },
-  nod_redeemer: {
-    select: ['The Redeemer awakens!', 'Peace through power!'],
-    move: ['March of destruction!', 'None shall stand.'],
-    attack: ['Witness our wrath!', 'Obliterate them!'],
-    ability: ['Rage generator active!'],
-  },
-  nod_mcv: {
-    select: ['Nod MCV ready.', 'Mobile base online.'],
-    move: ['Relocating base.', 'Moving to build zone.'],
-    attack: ['Moving out.'],
-    ability: ['Deploying Construction Yard!'],
-  },
-  // === NOD AIRCRAFT ===
-  nod_venom: {
-    select: ['Venom patrol airborne.', 'Scanning below.'],
-    move: ['Hovering to sector.', 'Moving fast.'],
-    attack: ['Strafing run!', 'Opening fire!'],
-    ability: ['Sweeping sector.'],
-  },
-  nod_vertigo: {
-    select: ['Vertigo cloaked and ready.', 'Payload armed.'],
-    move: ['Stealth approach.', 'Inbound unseen.'],
-    attack: ['Dropping warhead!', 'Bombs away!'],
-    ability: ['Returning to Air Tower.'],
-  },
-  // === FALLBACKS ===
-  _gdi: {
-    select: ['Unit ready.', 'Awaiting orders, Commander.'],
-    move: ['Roger that, moving.', 'Affirmative.'],
-    attack: ['Engaging target!', 'Attacking!'],
-    ability: ['Executing order!'],
-  },
-  _nod: {
-    select: ['For the Brotherhood!', 'Peace through power!'],
-    move: ['For Kane!', 'Moving out.'],
-    attack: ['Destroy them!', 'Strike now!'],
-    ability: ['In Kane name!'],
-  },
-};
+export function setEvaSpeech(enabled) {
+  if (_activeAudioEngine) {
+    return _activeAudioEngine.setEvaSpeech(enabled);
+  }
+  const next = !!enabled;
+  saveStoredAudioState({ evaSpeech: next });
+  return next;
+}
 
+export function getEvaSpeech() {
+  if (_activeAudioEngine) {
+    return _activeAudioEngine.getEvaSpeech();
+  }
+  return loadStoredAudioState().evaSpeech;
+}
+
+// Classify any unitType string into its foley archetype for playBark()
+function classifyUnitArchetype(unitType) {
+  const ut = String(unitType || '').toLowerCase();
+  if (/jugg|avatar|redeemer/.test(ut)) return 'walker';
+  if (/orca|firehawk|venom|vertigo/.test(ut)) {
+    return /vertigo/.test(ut) ? 'stealthAir' : 'aircraft';
+  }
+  if (/harv|surveyor|emissary/.test(ut)) return 'harvester';
+  if (/stealth|shadow|sniper/.test(ut)) return 'stealth';
+  if (/predator|mammoth|scorpion|flame|marv|mcv|apc|pitbull|bike/.test(ut)) {
+    return /mammoth|marv|mcv/.test(ut) ? 'superHeavyArmor' : /pitbull|bike/.test(ut) ? 'lightVehicle' : 'heavyArmor';
+  }
+  if (/rifle|missile|rocket|grenadier|zone|commando|militant|blackhand|eng/.test(ut)) {
+    return /commando/.test(ut) && /nod/.test(ut) ? 'stealth' : 'infantry';
+  }
+  return 'infantry';
+}
+
+// ============================================================================
+// AUDIO ENGINE CLASS
+// ============================================================================
 export class AudioEngine {
   constructor(bus, sceneRenderer) {
     this.bus = bus || null;
@@ -450,35 +285,51 @@ export class AudioEngine {
     this.voiceEnabled = true;
     this.faction = 'gdi';
 
-    // Persisted 3-channel mixer levels (music, sfx, voice)
-    this.volumes = loadStoredVolumes();
+    // Persisted 3-channel mixer levels + opt-in EVA browser speech (default OFF)
+    const stored = loadStoredAudioState();
+    this.volumes = {
+      music: stored.music,
+      sfx: stored.sfx,
+      voice: stored.voice,
+    };
+    this.evaSpeech = stored.evaSpeech;
 
     // Web Audio nodes
     this.ctx = null;
+    this.masterGlue = null;
+    this.masterLowShelf = null;
+    this.masterHighShelf = null;
     this.masterComp = null;
     this.masterGain = null;
     this.muteGain = null;
+
     this.musicGain = null;
     this.sfxGain = null;
     this.voiceGain = null;
+
     this.sfxBus = null;
     this.musicBus = null;
     this.reconBus = null;
     this.combatBus = null;
+    this.voiceBus = null;
+
     this.reverbNode = null;
     this.reverbGain = null;
     this.musicReverbNode = null;
     this.musicReverbGain = null;
+    this.voiceReverbNode = null;
+    this.voiceReverbGain = null;
 
-    // Reusable noise buffers & distortion curves
+    // Reusable noise buffers & warm analog saturation curves
     this.bufWhite = null;
     this.bufPink = null;
     this.bufBrown = null;
-    this.curveSoft = makeDistortionCurve(18);
-    this.curveHard = makeDistortionCurve(65);
-    this.curveMetal = makeDistortionCurve(120);
+    this.curveGlue = makeWarmTapeCurve(1.35, 0.02);
+    this.curveTape = makeWarmTapeCurve(2.2, 0.05);
+    this.curveTube = makeWarmTapeCurve(3.4, 0.07);
+    this.curveDrive = makeWarmTapeCurve(5.0, 0.06);
 
-    // Persistent recon analog bass drone nodes
+    // Persistent recon warm analog pad/drone nodes
     this._drone = null;
 
     // Soundtrack dynamics state
@@ -492,16 +343,16 @@ export class AudioEngine {
     // Polyphony & throttling trackers
     this._lastSfxAt = Object.create(null);
     this._activeVoices = 0;
-    this._maxVoices = 30;
+    this._maxVoices = 36;
 
-    // EVA / CABAL speech & tactical unit bark state
+    // Strategic EVA / CABAL voice & tactical unit bark state
     this._voicesLoaded = false;
     this._evaVoiceGdi = null;
     this._evaVoiceNod = null;
     this._lastSpeakKey = Object.create(null);
     this._lastSpeakAny = -10;
     this._lastBarkAt = -10;
-    this._barkCursor = Object.create(null);
+    this._barkSeq = 0;
 
     // Cleanup handles
     this._unsubs = [];
@@ -554,94 +405,125 @@ export class AudioEngine {
       const ctx = new AudioCtx();
       this.ctx = ctx;
 
-      // Master bus with DynamicsCompressor so massive skirmishes hit hard without clipping
+      // Studio Mastering Chain: Warm Analog Glue -> Subtle Tilt EQ -> Bus Compressor -> Output
+      const masterGlue = ctx.createWaveShaper();
+      masterGlue.curve = this.curveGlue;
+      masterGlue.oversample = '2x';
+
+      const lowShelf = ctx.createBiquadFilter();
+      lowShelf.type = 'lowshelf';
+      lowShelf.frequency.value = 90;
+      lowShelf.gain.value = 2.0;
+
+      const highShelf = ctx.createBiquadFilter();
+      highShelf.type = 'highshelf';
+      highShelf.frequency.value = 10500;
+      highShelf.gain.value = -2.4; // Smooths digital top-end harshness
+
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -14;
-      comp.knee.value = 16;
-      comp.ratio.value = 6.5;
-      comp.attack.value = 0.004;
-      comp.release.value = 0.18;
+      comp.threshold.value = -13;
+      comp.knee.value = 18;
+      comp.ratio.value = 5.0;
+      comp.attack.value = 0.005;
+      comp.release.value = 0.16;
 
       const masterGain = ctx.createGain();
-      masterGain.gain.value = 0.84;
+      masterGain.gain.value = 0.88;
 
       const muteGain = ctx.createGain();
       muteGain.gain.value = this.muted ? 0 : 1;
 
+      masterGlue.connect(lowShelf);
+      lowShelf.connect(highShelf);
+      highShelf.connect(comp);
       comp.connect(masterGain);
       masterGain.connect(muteGain);
       muteGain.connect(ctx.destination);
 
+      this.masterGlue = masterGlue;
+      this.masterLowShelf = lowShelf;
+      this.masterHighShelf = highShelf;
       this.masterComp = comp;
       this.masterGain = masterGain;
       this.muteGain = muteGain;
 
-      // 3 Independent Master Mixer Channels feeding masterComp:
+      // 3 Independent Master Mixer Channels feeding mastering chain:
       // 1) Music Channel
       this.musicGain = ctx.createGain();
       this.musicGain.gain.value = this.volumes.music;
-      this.musicGain.connect(comp);
+      this.musicGain.connect(masterGlue);
 
       // 2) Combat / World SFX Channel
       this.sfxGain = ctx.createGain();
       this.sfxGain.gain.value = this.volumes.sfx;
-      this.sfxGain.connect(comp);
+      this.sfxGain.connect(masterGlue);
 
-      // 3) EVA / CABAL & Tactical Unit Voice Channel (radio squelch & voice FX)
+      // 3) EVA / CABAL Stingers & Unit Tactical Radio Channel
       this.voiceGain = ctx.createGain();
       this.voiceGain.gain.value = this.volumes.voice;
-      this.voiceGain.connect(comp);
+      this.voiceGain.connect(masterGlue);
 
       // SFX Bus -> sfxGain
       this.sfxBus = ctx.createGain();
-      this.sfxBus.gain.value = 0.90;
+      this.sfxBus.gain.value = 0.92;
       this.sfxBus.connect(this.sfxGain);
+
+      // Voice Bus -> voiceGain
+      this.voiceBus = ctx.createGain();
+      this.voiceBus.gain.value = 0.94;
+      this.voiceBus.connect(this.voiceGain);
 
       // Music Bus with Recon/Ambient and Combat sub-layers -> musicGain
       this.musicBus = ctx.createGain();
-      this.musicBus.gain.value = 0.34;
+      this.musicBus.gain.value = 0.36;
       this.musicBus.connect(this.musicGain);
 
       this.reconBus = ctx.createGain();
-      this.reconBus.gain.value = 0.90;
+      this.reconBus.gain.value = 0.92;
       this.reconBus.connect(this.musicBus);
 
       this.combatBus = ctx.createGain();
       this.combatBus.gain.value = 0.0001;
       this.combatBus.connect(this.musicBus);
 
-      // Stereo Metallic-Canyon Reverb Sends (isolated per SFX & Music mixer channel)
+      // Stereo Canyon / Room Convolution Reverbs (early reflections + warm damped tails)
       const sr = ctx.sampleRate;
-      const revLen = Math.floor(sr * 1.65);
-      const impulse = ctx.createBuffer(2, revLen, sr);
-      for (let ch = 0; ch < 2; ch++) {
-        const data = impulse.getChannelData(ch);
-        let lp = 0;
-        for (let i = 0; i < revLen; i++) {
-          const white = Math.random() * 2 - 1;
-          lp += (white - lp) * (ch === 0 ? 0.24 : 0.21);
-          const env = Math.exp(-i / (sr * 0.42)) * (1 - i / revLen);
-          data[i] = lp * env;
-        }
-      }
+      const canyonIR = this._buildReverbImpulse(sr, 1.85, 0.46, 0.20, true);
+      const studioIR = this._buildReverbImpulse(sr, 1.25, 0.32, 0.26, false);
+      const commsIR = this._buildReverbImpulse(sr, 0.34, 0.10, 0.30, false);
+
+      // SFX Battlefield Canyon Reverb
       this.reverbNode = ctx.createConvolver();
-      this.reverbNode.buffer = impulse;
+      this.reverbNode.buffer = canyonIR;
+      const sfxRevHp = this._createFilter(null, 'highpass', 140, 0.7);
       this.reverbGain = ctx.createGain();
-      this.reverbGain.gain.value = 0.24;
-      this.reverbNode.connect(this.reverbGain);
+      this.reverbGain.gain.value = 0.28;
+      this.reverbNode.connect(sfxRevHp);
+      sfxRevHp.connect(this.reverbGain);
       this.reverbGain.connect(this.sfxGain);
 
+      // Music Studio Room Reverb (high-passed so low-end stays tight)
       this.musicReverbNode = ctx.createConvolver();
-      this.musicReverbNode.buffer = impulse;
+      this.musicReverbNode.buffer = studioIR;
+      const musRevHp = this._createFilter(null, 'highpass', 240, 0.7);
       this.musicReverbGain = ctx.createGain();
-      this.musicReverbGain.gain.value = 0.20;
-      this.musicReverbNode.connect(this.musicReverbGain);
+      this.musicReverbGain.gain.value = 0.24;
+      this.musicReverbNode.connect(musRevHp);
+      musRevHp.connect(this.musicReverbGain);
       this.musicReverbGain.connect(this.musicGain);
 
-      // Generate White, Pink, and Brown noise buffers (2 seconds each)
+      // Voice / EVA Tight Command-Center Reverb
+      this.voiceReverbNode = ctx.createConvolver();
+      this.voiceReverbNode.buffer = commsIR;
+      this.voiceReverbGain = ctx.createGain();
+      this.voiceReverbGain.gain.value = 0.22;
+      this.voiceReverbNode.connect(this.voiceReverbGain);
+      this.voiceReverbGain.connect(this.voiceGain);
+
+      // Generate Studio Noise Buffers (White, 7-pole Pink, Smooth Brown)
       this._buildNoiseBuffers(sr);
 
-      // Start continuous dark analog Recon bass drone
+      // Start continuous warm analog Recon pad/drone
       this._startReconDrone();
 
       if (ctx.state === 'suspended') {
@@ -658,8 +540,52 @@ export class AudioEngine {
     }
   }
 
+  _buildReverbImpulse(sr, durSec, decaySec, dampAlpha, addCanyonReflections) {
+    const len = Math.max(128, Math.floor(sr * durSec));
+    const impulse = this.ctx.createBuffer(2, len, sr);
+    const earlyTaps = addCanyonReflections
+      ? [
+          [0.011, 0.42, 0.35],
+          [0.023, 0.30, 0.44],
+          [0.041, 0.26, 0.22],
+          [0.068, 0.20, 0.28],
+          [0.112, 0.16, 0.14],
+        ]
+      : [
+          [0.008, 0.38, 0.32],
+          [0.017, 0.26, 0.36],
+          [0.029, 0.20, 0.18],
+        ];
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = impulse.getChannelData(ch);
+      let lp1 = 0;
+      let lp2 = 0;
+      const alpha = ch === 0 ? dampAlpha : dampAlpha * 0.88;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        // Two-stage lowpass damping for lush dark room/canyon absorption
+        lp1 += (white - lp1) * alpha;
+        lp2 += (lp1 - lp2) * (alpha * 0.85);
+        const env = Math.exp(-i / (sr * decaySec)) * (1 - i / len);
+        data[i] = lp2 * env * 1.15;
+      }
+      // Inject discrete stereo early reflections for realistic spatial depth
+      for (let k = 0; k < earlyTaps.length; k++) {
+        const [timeSec, gL, gR] = earlyTaps[k];
+        const idx = Math.floor(timeSec * sr);
+        if (idx > 0 && idx < len - 1) {
+          const amp = (ch === 0 ? gL : gR) * (k % 2 === 0 ? 1 : -1);
+          data[idx] += amp * 0.45;
+          data[idx + 1] += amp * 0.22;
+        }
+      }
+    }
+    return impulse;
+  }
+
   _buildNoiseBuffers(sr) {
-    const len = sr * 2;
+    const len = sr * 3;
     this.bufWhite = this.ctx.createBuffer(1, len, sr);
     this.bufPink = this.ctx.createBuffer(1, len, sr);
     this.bufBrown = this.ctx.createBuffer(1, len, sr);
@@ -668,20 +594,25 @@ export class AudioEngine {
     const dp = this.bufPink.getChannelData(0);
     const db = this.bufBrown.getChannelData(0);
 
-    let b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+    // Paul Kellet accurate 7-pole pink noise + silky brown noise
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
     let lastBrown = 0;
     for (let i = 0; i < len; i++) {
       const w = Math.random() * 2 - 1;
       dw[i] = w;
 
-      b0 = 0.997 * b0 + w * 0.029;
-      b1 = 0.985 * b1 + w * 0.032;
-      b2 = 0.950 * b2 + w * 0.048;
-      b3 = 0.880 * b3 + w * 0.065;
-      dp[i] = clamp((b0 + b1 + b2 + b3 + w * 0.11) * 1.35, -1, 1);
+      b0 = 0.99886 * b0 + w * 0.0555179;
+      b1 = 0.99332 * b1 + w * 0.0750759;
+      b2 = 0.96900 * b2 + w * 0.1538520;
+      b3 = 0.86650 * b3 + w * 0.3104856;
+      b4 = 0.55000 * b4 + w * 0.5329522;
+      b5 = -0.7616 * b5 - w * 0.0168980;
+      const pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.16;
+      b6 = w * 0.115926;
+      dp[i] = clamp(pink, -1, 1);
 
-      lastBrown = (lastBrown + 0.04 * w) / 1.04;
-      db[i] = clamp(lastBrown * 3.4, -1, 1);
+      lastBrown = (lastBrown + 0.028 * w) / 1.028;
+      db[i] = clamp(lastBrown * 3.8, -1, 1);
     }
   }
 
@@ -691,48 +622,56 @@ export class AudioEngine {
     const tr = SOUNDTRACKS[this.faction] || SOUNDTRACKS.gdi;
     const t = ctx.currentTime;
 
+    // Warm dual-detuned analog sub/drone + velvety fifth
     const oscA = ctx.createOscillator();
     const oscB = ctx.createOscillator();
     const oscFifth = ctx.createOscillator();
+    const oscSub = ctx.createOscillator();
     oscA.type = 'sawtooth';
     oscB.type = 'sawtooth';
     oscFifth.type = 'triangle';
+    oscSub.type = 'sine';
 
-    oscA.frequency.setValueAtTime(tr.droneRoot, t);
-    oscB.frequency.setValueAtTime(tr.droneRoot * 1.006, t); // Fat analog detune
-    oscFifth.frequency.setValueAtTime(tr.droneFifth, t);
+    oscA.frequency.setValueAtTime(tr.droneRoot * 2, t);
+    oscB.frequency.setValueAtTime(tr.droneRoot * 2 * 1.0055, t);
+    oscFifth.frequency.setValueAtTime(tr.droneFifth * 2, t);
+    oscSub.frequency.setValueAtTime(tr.droneRoot, t);
 
+    // Warm low-pass filter keeps the drone dark, lush, and completely non-fatiguing
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(160, t);
-    filter.Q.value = 3.2;
+    filter.frequency.setValueAtTime(195, t);
+    filter.Q.value = 1.9;
 
-    // Slow moody LFO sweeping the drone lowpass cutoff
     const lfo = ctx.createOscillator();
     const lfoGain = ctx.createGain();
     lfo.type = 'sine';
-    lfo.frequency.setValueAtTime(0.11, t);
-    lfoGain.gain.setValueAtTime(75, t);
+    lfo.frequency.setValueAtTime(0.085, t);
+    lfoGain.gain.setValueAtTime(72, t);
     lfo.connect(lfoGain);
     lfoGain.connect(filter.frequency);
 
     const droneGain = ctx.createGain();
-    droneGain.gain.setValueAtTime(0.14, t);
+    droneGain.gain.setValueAtTime(0.13, t);
 
     const fifthGain = ctx.createGain();
-    fifthGain.gain.setValueAtTime(0.32, t);
+    fifthGain.gain.setValueAtTime(0.28, t);
+
+    const subGain = ctx.createGain();
+    subGain.gain.setValueAtTime(0.45, t);
 
     oscA.connect(filter);
     oscB.connect(filter);
     oscFifth.connect(fifthGain);
     fifthGain.connect(filter);
+    oscSub.connect(subGain);
+    subGain.connect(droneGain);
     filter.connect(droneGain);
     droneGain.connect(this.reconBus);
 
-    // Subtle dark reverb tail on the drone (routed into Music mixer reverb)
     if (this.musicReverbNode) {
       const revSend = ctx.createGain();
-      revSend.gain.value = 0.22;
+      revSend.gain.value = 0.28;
       droneGain.connect(revSend);
       revSend.connect(this.musicReverbNode);
     }
@@ -740,9 +679,10 @@ export class AudioEngine {
     oscA.start(t);
     oscB.start(t);
     oscFifth.start(t);
+    oscSub.start(t);
     lfo.start(t);
 
-    this._drone = { oscA, oscB, oscFifth, filter, lfo, droneGain };
+    this._drone = { oscA, oscB, oscFifth, oscSub, filter, lfo, droneGain };
   }
 
   // --------------------------------------------------------------------------
@@ -759,19 +699,13 @@ export class AudioEngine {
       this.volumes.voice = clamp(Number(voice), 0, 1);
     }
 
-    saveStoredVolumes(this.volumes);
+    saveStoredAudioState({ ...this.volumes, evaSpeech: this.evaSpeech });
 
     if (this.ctx) {
       const t = this.ctx.currentTime;
-      if (this.musicGain) {
-        this.musicGain.gain.setTargetAtTime(this.volumes.music, t, 0.03);
-      }
-      if (this.sfxGain) {
-        this.sfxGain.gain.setTargetAtTime(this.volumes.sfx, t, 0.03);
-      }
-      if (this.voiceGain) {
-        this.voiceGain.gain.setTargetAtTime(this.volumes.voice, t, 0.03);
-      }
+      if (this.musicGain) this.musicGain.gain.setTargetAtTime(this.volumes.music, t, 0.03);
+      if (this.sfxGain) this.sfxGain.gain.setTargetAtTime(this.volumes.sfx, t, 0.03);
+      if (this.voiceGain) this.voiceGain.gain.setTargetAtTime(this.volumes.voice, t, 0.03);
     }
 
     if (this.volumes.voice <= 0.01 && typeof speechSynthesis !== 'undefined') {
@@ -789,6 +723,21 @@ export class AudioEngine {
       sfx: this.volumes.sfx,
       voice: this.volumes.voice,
     };
+  }
+
+  setEvaSpeech(enabled) {
+    this.evaSpeech = !!enabled;
+    saveStoredAudioState({ ...this.volumes, evaSpeech: this.evaSpeech });
+    if (!this.evaSpeech && typeof speechSynthesis !== 'undefined') {
+      try {
+        speechSynthesis.cancel();
+      } catch (_err) {}
+    }
+    return this.evaSpeech;
+  }
+
+  getEvaSpeech() {
+    return !!this.evaSpeech;
   }
 
   setMuted(muted) {
@@ -821,15 +770,14 @@ export class AudioEngine {
     const next = faction === 'nod' ? 'nod' : 'gdi';
     if (this.faction === next) return;
     this.faction = next;
-    // Smoothly glide persistent recon drone into the new faction's musical key
     if (this._drone && this.ctx) {
       const tr = SOUNDTRACKS[this.faction];
       const t = this.ctx.currentTime;
-      this._drone.oscA.frequency.setTargetAtTime(tr.droneRoot, t, 0.45);
-      this._drone.oscB.frequency.setTargetAtTime(tr.droneRoot * 1.006, t, 0.45);
-      this._drone.oscFifth.frequency.setTargetAtTime(tr.droneFifth, t, 0.45);
-      // Nod uses darker, more resonant filter coloration
-      this._drone.filter.Q.setTargetAtTime(next === 'nod' ? 4.4 : 2.8, t, 0.4);
+      this._drone.oscA.frequency.setTargetAtTime(tr.droneRoot * 2, t, 0.45);
+      this._drone.oscB.frequency.setTargetAtTime(tr.droneRoot * 2 * 1.0055, t, 0.45);
+      this._drone.oscFifth.frequency.setTargetAtTime(tr.droneFifth * 2, t, 0.45);
+      this._drone.oscSub.frequency.setTargetAtTime(tr.droneRoot, t, 0.45);
+      this._drone.filter.Q.setTargetAtTime(next === 'nod' ? 2.8 : 1.9, t, 0.4);
     }
   }
 
@@ -846,6 +794,7 @@ export class AudioEngine {
         this._drone.oscA.stop();
         this._drone.oscB.stop();
         this._drone.oscFifth.stop();
+        this._drone.oscSub.stop();
         this._drone.lfo.stop();
       } catch (_err) {}
       this._drone = null;
@@ -856,11 +805,14 @@ export class AudioEngine {
       } catch (_err) {}
       this.ctx = null;
     }
+    if (_activeAudioEngine === this) {
+      _activeAudioEngine = null;
+    }
     this.ready = false;
   }
 
   // --------------------------------------------------------------------------
-  // Low-Level Synthesis Primitives (Click-Free, Polyphony-Tracked)
+  // Studio Low-Level Synthesis Primitives (Filtered, Click-Free, Warm)
   // --------------------------------------------------------------------------
   _createGain(dest, val = 0) {
     const g = this.ctx.createGain();
@@ -894,8 +846,18 @@ export class AudioEngine {
     return ws;
   }
 
+  _resolveReverbTarget(dest) {
+    if (dest === this.reconBus || dest === this.combatBus || dest === this.musicBus) {
+      return this.musicReverbNode;
+    }
+    if (dest === this.voiceBus || dest === this.voiceGain) {
+      return this.voiceReverbNode;
+    }
+    return this.reverbNode;
+  }
+
   _osc({
-    type = 'sawtooth',
+    type = 'triangle',
     f0 = 220,
     f1 = 220,
     dur = 0.2,
@@ -906,46 +868,49 @@ export class AudioEngine {
     delay = 0,
     detune = 0,
     filterType = null,
-    filterF0 = 2400,
-    filterF1 = 600,
-    filterQ = 1,
+    filterF0 = 2200,
+    filterF1 = 520,
+    filterQ = 1.2,
     dist = null,
     expFreq = true,
   }) {
-    if (!this.ctx) return;
+    if (!this.ctx || !dest) return;
     const t = this.ctx.currentTime + Math.max(0, delay);
-    const d = Math.max(0.015, dur);
+    const d = Math.max(0.012, dur);
     const o = this.ctx.createOscillator();
     o.type = type;
-    o.frequency.setValueAtTime(clamp(f0, 20, 20000), t);
+    const startF = clamp(f0, 18, 18000);
+    const endF = clamp(f1, 18, 18000);
+    o.frequency.setValueAtTime(startF, t);
     if (detune) o.detune.setValueAtTime(detune, t);
-    if (f1 !== f0) {
-      const targetF = clamp(f1, 18, 20000);
+    if (endF !== startF) {
       if (expFreq) {
-        o.frequency.exponentialRampToValueAtTime(targetF, t + d);
+        o.frequency.exponentialRampToValueAtTime(endF, t + d);
       } else {
-        o.frequency.linearRampToValueAtTime(targetF, t + d);
+        o.frequency.linearRampToValueAtTime(endF, t + d);
       }
     }
 
     const g = this.ctx.createGain();
     const peak = Math.max(0.0002, gain);
-    const atk = Math.min(attack, d * 0.35);
+    const atk = Math.min(Math.max(0.002, attack), d * 0.4);
     g.gain.setValueAtTime(0.0001, t);
     g.gain.linearRampToValueAtTime(peak, t + atk);
     g.gain.exponentialRampToValueAtTime(0.0001, t + d);
 
     let chain = o;
+    // Never allow raw unfiltered sawtooth or square waves — enforce warm studio lowpass floor
+    const effectiveFilterType = filterType || (type === 'sawtooth' || type === 'square' ? 'lowpass' : null);
     if (dist) {
       const ws = this._createShaper(null, dist);
       chain.connect(ws);
       chain = ws;
     }
-    if (filterType) {
-      const flt = this._createFilter(null, filterType, filterF0, filterQ);
-      flt.frequency.setValueAtTime(clamp(filterF0, 25, 20000), t);
+    if (effectiveFilterType) {
+      const flt = this._createFilter(null, effectiveFilterType, filterF0, filterQ);
+      flt.frequency.setValueAtTime(clamp(filterF0, 25, 18000), t);
       if (filterF1 !== filterF0) {
-        flt.frequency.exponentialRampToValueAtTime(clamp(filterF1, 25, 20000), t + d);
+        flt.frequency.exponentialRampToValueAtTime(clamp(filterF1, 25, 18000), t + d);
       }
       chain.connect(flt);
       chain = flt;
@@ -954,8 +919,7 @@ export class AudioEngine {
     g.connect(dest);
 
     if (rev > 0) {
-      const isMusicDest = dest === this.reconBus || dest === this.combatBus || dest === this.musicBus;
-      const revTarget = isMusicDest ? this.musicReverbNode : (dest === this.voiceGain ? null : this.reverbNode);
+      const revTarget = this._resolveReverbTarget(dest);
       if (revTarget) {
         const rg = this._createGain(revTarget, rev);
         g.connect(rg);
@@ -967,11 +931,11 @@ export class AudioEngine {
       this._activeVoices = Math.max(0, this._activeVoices - 1);
     };
     o.start(t);
-    o.stop(t + d + 0.04);
+    o.stop(t + d + 0.035);
   }
 
   _noise({
-    buf = 'white',
+    buf = 'pink',
     dur = 0.2,
     f0 = 1200,
     f1 = 400,
@@ -980,26 +944,41 @@ export class AudioEngine {
     gain = 0.2,
     dest = this.sfxBus,
     rev = 0,
-    attack = 0.006,
+    attack = 0.005,
     delay = 0,
     dist = null,
+    lfoRate = 0,
+    lfoDepth = 0,
   }) {
-    if (!this.ctx || !this.bufWhite) return;
+    if (!this.ctx || !this.bufWhite || !dest) return;
     const t = this.ctx.currentTime + Math.max(0, delay);
-    const d = Math.max(0.015, dur);
+    const d = Math.max(0.01, dur);
     const src = this.ctx.createBufferSource();
     src.buffer = buf === 'pink' ? this.bufPink : buf === 'brown' ? this.bufBrown : this.bufWhite;
     src.loop = true;
 
     const flt = this._createFilter(null, type, f0, q);
-    flt.frequency.setValueAtTime(clamp(f0, 25, 20000), t);
+    flt.frequency.setValueAtTime(clamp(f0, 25, 18000), t);
     if (f1 !== f0) {
-      flt.frequency.exponentialRampToValueAtTime(clamp(f1, 25, 20000), t + d);
+      flt.frequency.exponentialRampToValueAtTime(clamp(f1, 25, 18000), t + d);
+    }
+
+    let lfo = null;
+    if (lfoRate > 0 && lfoDepth > 0) {
+      lfo = this.ctx.createOscillator();
+      const lfoG = this.ctx.createGain();
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(lfoRate, t);
+      lfoG.gain.setValueAtTime(lfoDepth, t);
+      lfo.connect(lfoG);
+      lfoG.connect(flt.frequency);
+      lfo.start(t);
+      lfo.stop(t + d + 0.035);
     }
 
     const g = this.ctx.createGain();
     const peak = Math.max(0.0002, gain);
-    const atk = Math.min(attack, d * 0.25);
+    const atk = Math.min(Math.max(0.0015, attack), d * 0.35);
     g.gain.setValueAtTime(0.0001, t);
     g.gain.linearRampToValueAtTime(peak, t + atk);
     g.gain.exponentialRampToValueAtTime(0.0001, t + d);
@@ -1015,8 +994,7 @@ export class AudioEngine {
     g.connect(dest);
 
     if (rev > 0) {
-      const isMusicDest = dest === this.reconBus || dest === this.combatBus || dest === this.musicBus;
-      const revTarget = isMusicDest ? this.musicReverbNode : (dest === this.voiceGain ? null : this.reverbNode);
+      const revTarget = this._resolveReverbTarget(dest);
       if (revTarget) {
         const rg = this._createGain(revTarget, rev);
         g.connect(rg);
@@ -1027,8 +1005,8 @@ export class AudioEngine {
     src.onended = () => {
       this._activeVoices = Math.max(0, this._activeVoices - 1);
     };
-    src.start(t, Math.random() * 1.4);
-    src.stop(t + d + 0.04);
+    src.start(t, Math.random() * 2.2);
+    src.stop(t + d + 0.035);
   }
 
   // --------------------------------------------------------------------------
@@ -1048,7 +1026,6 @@ export class AudioEngine {
     const yaw = cam.yaw || 0;
     const camDist = cam.dist || 58;
 
-    // Screen-right axis in XZ plane for standard Three.js orbit yaw
     const rightDist = dx * Math.cos(yaw) - dz * Math.sin(yaw);
     const panWidth = Math.max(24, camDist * 0.65);
     const pan = clamp(rightDist / panWidth, -0.92, 0.92);
@@ -1061,7 +1038,6 @@ export class AudioEngine {
     let atten = 1;
     if (d > refDist) {
       const norm = clamp((d - refDist) / Math.max(1, maxDist - refDist), 0, 1);
-      // Smooth quadratic roll-off for natural battlefield depth
       atten = (1 - norm) * (1 - norm);
     }
     atten = Math.max(floor, atten);
@@ -1069,7 +1045,7 @@ export class AudioEngine {
   }
 
   // --------------------------------------------------------------------------
-  // Procedural Combat, Base, Superweapon & UI SFX Synthesizer
+  // Studio-Grade Weapon, Explosion, Superweapon & Tactical Stinger Synthesizer
   // --------------------------------------------------------------------------
   play(sfxName, worldX = null, worldZ = null, gain = 1) {
     if (!this.ready || this.muted || this.paused || !this.ctx) return;
@@ -1087,115 +1063,315 @@ export class AudioEngine {
     }
 
     const { pan, atten } = this._computeSpatial(name, worldX, worldZ);
-    const v = clamp(gain * atten, 0, 1.6);
+    const v = clamp(gain * atten, 0, 1.55);
     if (v < 0.035) return;
 
-    // Soft polyphony protection during massive 80-unit clashes (never drop superweapons/explosions)
-    const highPriority = GLOBAL_FLOOR_SFX[name] !== undefined || name === 'click' || name === 'alert' || name === 'ready';
+    const highPriority =
+      GLOBAL_FLOOR_SFX[name] !== undefined ||
+      name === 'click' ||
+      name === 'alert' ||
+      name === 'ready' ||
+      name === 'evaOnline' ||
+      name === 'evaAlert' ||
+      name === 'evaSuperReady' ||
+      name === 'evaSuperLaunch';
     if (!highPriority && this._activeVoices >= this._maxVoices) {
       return;
     }
 
     this._lastSfxAt[name] = t;
-    const dst = this._createPanner(this.sfxBus, pan);
-    // Subtle organic pitch variation for combat weapons so rapid bursts feel alive
+    const isVoiceStinger =
+      name === 'ready' ||
+      name === 'alert' ||
+      name === 'evaOnline' ||
+      name === 'evaAlert' ||
+      name === 'evaSuperReady' ||
+      name === 'evaSuperLaunch';
+    const baseBus = isVoiceStinger ? (this.voiceBus || this.sfxBus) : this.sfxBus;
+    const dst = this._createPanner(baseBus, pan);
     const rnd = 0.94 + Math.random() * 0.12;
 
     switch (name) {
-      // ================== WEAPONS ==================
+      // ================== BALLISTIC & ENERGY WEAPONS ==================
       case 'gun': {
-        this._noise({ buf: 'white', dur: 0.065, f0: 2900 * rnd, f1: 820, type: 'bandpass', q: 1.8, gain: 0.24 * v, dest: dst, rev: 0.08 });
-        this._osc({ type: 'triangle', f0: 210 * rnd, f1: 65, dur: 0.05, gain: 0.16 * v, dest: dst });
+        // Crisp ballistic 3-round rifle/MG burst: 18ms crack + dry metallic bolt + 180Hz body
+        for (let i = 0; i < 3; i++) {
+          const dly = i * 0.056 + Math.random() * 0.005;
+          const r = rnd * (0.96 + i * 0.03);
+          const shotAmp = (i === 0 ? 1.0 : i === 1 ? 0.88 : 0.80) * v;
+          // Tight 18ms bandpassed supersonic muzzle crack
+          this._noise({
+            buf: 'white', dur: 0.022, f0: 2700 * r, f1: 980, type: 'bandpass', q: 1.5,
+            gain: 0.26 * shotAmp, dest: dst, rev: 0.14, attack: 0.0015, delay: dly, dist: this.curveTape,
+          });
+          // Dry metallic bolt/action click transient
+          this._noise({
+            buf: 'white', dur: 0.011, f0: 5200 * r, f1: 2400, type: 'highpass', q: 1.1,
+            gain: 0.10 * shotAmp, dest: dst, attack: 0.001, delay: dly + 0.006,
+          });
+          // Punchy 180Hz ballistic chest thump
+          this._osc({
+            type: 'sine', f0: 185 * r, f1: 68, dur: 0.038, gain: 0.19 * shotAmp,
+            dest: dst, attack: 0.002, delay: dly,
+          });
+        }
         break;
       }
+
       case 'sniper': {
-        // High-velocity supersonic crack + crisp metallic whip + long echo
-        this._noise({ buf: 'white', dur: 0.09, f0: 4600 * rnd, f1: 900, type: 'bandpass', q: 1.4, gain: 0.34 * v, dest: dst, rev: 0.45, dist: this.curveSoft });
-        this._osc({ type: 'sawtooth', f0: 1950 * rnd, f1: 160, dur: 0.14, gain: 0.24 * v, dest: dst, rev: 0.4 });
-        this._osc({ type: 'sine', f0: 135, f1: 38, dur: 0.14, gain: 0.28 * v, dest: dst, rev: 0.25 });
+        // High-caliber supersonic whip crack + rifle recoil thump + distant canyon echo tail
+        this._noise({
+          buf: 'white', dur: 0.026, f0: 3900 * rnd, f1: 1150, type: 'bandpass', q: 1.3,
+          gain: 0.40 * v, dest: dst, rev: 0.56, attack: 0.0015, dist: this.curveTube,
+        });
+        this._osc({
+          type: 'triangle', f0: 1650 * rnd, f1: 260, dur: 0.032, gain: 0.22 * v,
+          dest: dst, rev: 0.35, attack: 0.0015,
+        });
+        this._osc({
+          type: 'sine', f0: 155 * rnd, f1: 42, dur: 0.12, gain: 0.34 * v,
+          dest: dst, rev: 0.28, attack: 0.002, dist: this.curveTape,
+        });
+        // Distant canyon slapback echo
+        this._noise({
+          buf: 'pink', dur: 0.32, f0: 1350, f1: 260, type: 'lowpass', q: 0.9,
+          gain: 0.15 * v, dest: dst, rev: 0.65, attack: 0.015, delay: 0.11,
+        });
         break;
       }
+
       case 'grenade': {
-        // Hollow launcher thoomp + muffled propellant pop
-        this._osc({ type: 'triangle', f0: 230 * rnd, f1: 72, dur: 0.15, gain: 0.30 * v, dest: dst, rev: 0.18 });
-        this._noise({ buf: 'pink', dur: 0.13, f0: 950, f1: 240, type: 'bandpass', q: 1.5, gain: 0.20 * v, dest: dst, rev: 0.15 });
+        // Hollow tactical launcher thoomp + propellant puff + tube ring
+        this._osc({
+          type: 'sine', f0: 215 * rnd, f1: 64, dur: 0.13, gain: 0.34 * v,
+          dest: dst, rev: 0.20, attack: 0.003, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.11, f0: 760 * rnd, f1: 210, type: 'bandpass', q: 2.6,
+          gain: 0.22 * v, dest: dst, rev: 0.18, attack: 0.004,
+        });
+        this._osc({
+          type: 'triangle', f0: 460 * rnd, f1: 220, dur: 0.045, gain: 0.10 * v,
+          dest: dst, attack: 0.002,
+        });
         break;
       }
+
       case 'flame': {
-        // Roaring turbulent firestream with mid-low pressure & high crackle
-        this._noise({ buf: 'pink', dur: 0.34, f0: 780 * rnd, f1: 210, type: 'bandpass', q: 0.9, gain: 0.30 * v, dest: dst, rev: 0.2, attack: 0.03 });
-        this._noise({ buf: 'white', dur: 0.24, f0: 2600, f1: 1100, type: 'bandpass', q: 2.2, gain: 0.11 * v, dest: dst, attack: 0.02 });
+        // Organic roaring turbulent jet-fuel flame whoosh — ZERO oscillators!
+        this._noise({
+          buf: 'brown', dur: 0.42, f0: 360 * rnd, f1: 150, type: 'bandpass', q: 1.0,
+          gain: 0.44 * v, dest: dst, rev: 0.22, attack: 0.04, lfoRate: 11, lfoDepth: 95,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.36, f0: 1120 * rnd, f1: 310, type: 'bandpass', q: 1.25,
+          gain: 0.32 * v, dest: dst, rev: 0.24, attack: 0.032, lfoRate: 17, lfoDepth: 220,
+        });
+        this._noise({
+          buf: 'white', dur: 0.24, f0: 2900, f1: 1200, type: 'bandpass', q: 2.0,
+          gain: 0.08 * v, dest: dst, attack: 0.025, lfoRate: 23, lfoDepth: 340,
+        });
         break;
       }
+
       case 'rocket': {
-        // Solid-fuel missile ignition pop + high-velocity exhaust whoosh
-        this._osc({ type: 'triangle', f0: 160 * rnd, f1: 48, dur: 0.11, gain: 0.22 * v, dest: dst });
-        this._noise({ buf: 'white', dur: 0.34, f0: 2200 * rnd, f1: 520, type: 'bandpass', q: 1.3, gain: 0.26 * v, dest: dst, rev: 0.22, attack: 0.025 });
+        // Realistic solid-fuel rocket ignition pop + sustained turbulent exhaust whoosh
+        this._osc({
+          type: 'sine', f0: 155 * rnd, f1: 52, dur: 0.075, gain: 0.22 * v,
+          dest: dst, attack: 0.003,
+        });
+        this._noise({
+          buf: 'white', dur: 0.055, f0: 2600 * rnd, f1: 720, type: 'bandpass', q: 1.4,
+          gain: 0.22 * v, dest: dst, rev: 0.15, attack: 0.004,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.38, f0: 2300 * rnd, f1: 520, type: 'bandpass', q: 1.05,
+          gain: 0.28 * v, dest: dst, rev: 0.25, attack: 0.028, delay: 0.015,
+        });
+        this._noise({
+          buf: 'brown', dur: 0.34, f0: 540, f1: 180, type: 'lowpass', q: 0.8,
+          gain: 0.22 * v, dest: dst, rev: 0.18, attack: 0.03, delay: 0.018,
+        });
         break;
       }
+
       case 'cannon': {
-        // Heavy tank cannon boom (sub punch + compressed muzzle blast + breech ring)
-        this._osc({ type: 'sine', f0: 148 * rnd, f1: 32, dur: 0.28, gain: 0.48 * v, dest: dst, rev: 0.35, dist: this.curveSoft });
-        this._noise({ buf: 'pink', dur: 0.25, f0: 1100, f1: 160, type: 'lowpass', q: 1.1, gain: 0.38 * v, dest: dst, rev: 0.3, dist: this.curveSoft });
-        this._osc({ type: 'triangle', f0: 420 * rnd, f1: 110, dur: 0.08, gain: 0.18 * v, dest: dst });
+        // Massive chest-thumping tank cannon: 115->34Hz sub boom + 2400->220Hz gunpowder blast + breech clank
+        // 0ms: Filtered gunpowder blast transient
+        this._noise({
+          buf: 'pink', dur: 0.28, f0: 2400 * rnd, f1: 220, type: 'lowpass', q: 1.0,
+          gain: 0.44 * v, dest: dst, rev: 0.36, attack: 0.002, dist: this.curveTube,
+        });
+        // 0ms: Crisp metallic breech clank
+        this._osc({
+          type: 'triangle', f0: 760 * rnd, f1: 290, dur: 0.038, gain: 0.16 * v,
+          dest: dst, attack: 0.0015,
+        });
+        this._noise({
+          buf: 'white', dur: 0.024, f0: 3600 * rnd, f1: 1400, type: 'bandpass', q: 2.8,
+          gain: 0.16 * v, dest: dst, attack: 0.0015,
+        });
+        // 6ms: Massive chest-thumping sub-bass boom (115->34Hz)
+        this._osc({
+          type: 'sine', f0: 115 * rnd, f1: 34, dur: 0.32, gain: 0.56 * v,
+          dest: dst, rev: 0.38, attack: 0.003, delay: 0.006, dist: this.curveTape,
+        });
+        // 20ms: Warm brown-noise pressure body
+        this._noise({
+          buf: 'brown', dur: 0.34, f0: 420, f1: 78, type: 'lowpass', q: 0.9,
+          gain: 0.34 * v, dest: dst, rev: 0.34, attack: 0.012, delay: 0.02,
+        });
         break;
       }
+
+      case 'artillery': {
+        // Monumental Juggernaut siege barrage: deep sub-boom + filtered blast + rolling canyon rumble
+        this._noise({
+          buf: 'pink', dur: 0.32, f0: 2400 * rnd, f1: 210, type: 'lowpass', q: 1.0,
+          gain: 0.46 * v, dest: dst, rev: 0.50, attack: 0.002, dist: this.curveTube,
+        });
+        this._osc({
+          type: 'triangle', f0: 620 * rnd, f1: 210, dur: 0.048, gain: 0.18 * v,
+          dest: dst, attack: 0.002,
+        });
+        this._osc({
+          type: 'sine', f0: 112 * rnd, f1: 26, dur: 0.58, gain: 0.64 * v,
+          dest: dst, rev: 0.56, attack: 0.004, delay: 0.008, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'brown', dur: 0.66, f0: 560, f1: 68, type: 'lowpass', q: 0.9,
+          gain: 0.50 * v, dest: dst, rev: 0.58, attack: 0.018, delay: 0.025,
+        });
+        break;
+      }
+
       case 'railgun': {
-        // Iconic C&C 3 GDI Railgun: crisp supersonic electromagnetic crack + sub-thump!
-        this._osc({ type: 'sawtooth', f0: 3400 * rnd, f1: 180, dur: 0.24, gain: 0.34 * v, dest: dst, rev: 0.45, dist: this.curveHard, filterType: 'bandpass', filterF0: 3600, filterF1: 650, filterQ: 1.4 });
-        this._noise({ buf: 'white', dur: 0.16, f0: 5200, f1: 950, type: 'highpass', q: 1.2, gain: 0.32 * v, dest: dst, rev: 0.35 });
-        this._osc({ type: 'sine', f0: 135, f1: 28, dur: 0.26, gain: 0.48 * v, dest: dst, rev: 0.3 });
-        this._osc({ type: 'square', f0: 920 * rnd, f1: 240, dur: 0.18, gain: 0.14 * v, dest: dst, rev: 0.35 });
+        // Iconic C&C 3 hypersonic electromagnetic whip-crack (ZERO sci-fi pew-pew!)
+        // 0ms: Razor-sharp high-voltage snap
+        this._noise({
+          buf: 'white', dur: 0.024, f0: 5400 * rnd, f1: 1500, type: 'bandpass', q: 1.3,
+          gain: 0.42 * v, dest: dst, rev: 0.42, attack: 0.001, dist: this.curveDrive,
+        });
+        this._osc({
+          type: 'triangle', f0: 2100 * rnd, f1: 340, dur: 0.036, gain: 0.22 * v,
+          dest: dst, rev: 0.32, attack: 0.001,
+        });
+        // 4ms: Deep resonant electromagnetic coil bass thump
+        this._osc({
+          type: 'sine', f0: 132 * rnd, f1: 28, dur: 0.29, gain: 0.54 * v,
+          dest: dst, rev: 0.36, attack: 0.003, delay: 0.004, dist: this.curveTape,
+        });
+        // 16ms: Airy hypersonic Doppler shock tail
+        this._noise({
+          buf: 'pink', dur: 0.34, f0: 3200 * rnd, f1: 360, type: 'bandpass', q: 1.9,
+          gain: 0.32 * v, dest: dst, rev: 0.55, attack: 0.008, delay: 0.016,
+        });
         break;
       }
+
       case 'laser': {
-        // Crisp high-energy Nod crimson pulse laser
-        this._osc({ type: 'sawtooth', f0: 1750 * rnd, f1: 290, dur: 0.16, gain: 0.25 * v, dest: dst, rev: 0.28, filterType: 'bandpass', filterF0: 2600, filterF1: 520, filterQ: 2.0 });
-        this._osc({ type: 'square', f0: 880 * rnd, f1: 190, dur: 0.12, gain: 0.14 * v, dest: dst, rev: 0.2 });
+        // Focused futuristic energy sear: warm filtered high-mid sizzle + brief crisp zap (no shrill square!)
+        this._noise({
+          buf: 'white', dur: 0.028, f0: 3400 * rnd, f1: 1100, type: 'bandpass', q: 2.0,
+          gain: 0.20 * v, dest: dst, rev: 0.24, attack: 0.0015, dist: this.curveTape,
+        });
+        this._osc({
+          type: 'triangle', f0: 980 * rnd, f1: 260, dur: 0.075, gain: 0.19 * v,
+          dest: dst, rev: 0.26, attack: 0.002,
+        });
+        this._osc({
+          type: 'sawtooth', f0: 440 * rnd, f1: 190, dur: 0.15, gain: 0.17 * v,
+          dest: dst, rev: 0.30, attack: 0.005, dist: this.curveTape,
+          filterType: 'bandpass', filterF0: 1550, filterF1: 420, filterQ: 1.8,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.14, f0: 2100 * rnd, f1: 680, type: 'bandpass', q: 2.2,
+          gain: 0.16 * v, dest: dst, rev: 0.26, attack: 0.006,
+        });
         break;
       }
+
       case 'obeliskCharge': {
-        // Iconic Nod Obelisk of Light rising harmonic hum (~0.88s)
-        this._osc({ type: 'sawtooth', f0: 110, f1: 880, dur: 0.88, gain: 0.24 * v, dest: dst, rev: 0.45, attack: 0.08, filterType: 'bandpass', filterF0: 320, filterF1: 2800, filterQ: 3.5 });
-        this._osc({ type: 'triangle', f0: 220, f1: 1760, dur: 0.88, gain: 0.16 * v, dest: dst, rev: 0.45, attack: 0.12 });
-        this._osc({ type: 'sine', f0: 55, f1: 220, dur: 0.85, gain: 0.22 * v, dest: dst, rev: 0.3, attack: 0.08 });
+        // Iconic C&C 3 smooth ascending resonant capacitor hum + harmonic chorus shimmer (~0.88s)
+        this._osc({
+          type: 'sawtooth', f0: 98, f1: 440, dur: 0.88, gain: 0.18 * v, dest: dst, rev: 0.45,
+          attack: 0.09, detune: -7, filterType: 'lowpass', filterF0: 260, filterF1: 2200, filterQ: 3.6,
+        });
+        this._osc({
+          type: 'sawtooth', f0: 98, f1: 440, dur: 0.88, gain: 0.16 * v, dest: dst, rev: 0.45,
+          attack: 0.09, detune: 8, filterType: 'lowpass', filterF0: 280, filterF1: 2350, filterQ: 3.2,
+        });
+        // Harmonic chorus shimmer (fifth above)
+        this._osc({
+          type: 'triangle', f0: 147, f1: 660, dur: 0.88, gain: 0.14 * v, dest: dst, rev: 0.50,
+          attack: 0.14,
+        });
+        this._osc({
+          type: 'sine', f0: 49, f1: 147, dur: 0.86, gain: 0.24 * v, dest: dst, rev: 0.30,
+          attack: 0.08,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.82, f0: 420, f1: 2800, type: 'bandpass', q: 3.0,
+          gain: 0.09 * v, dest: dst, rev: 0.42, attack: 0.20,
+        });
         break;
       }
+
       case 'obelisk': {
-        // Searing high-voltage Obelisk thermal beam discharge!
-        this._osc({ type: 'sawtooth', f0: 1950, f1: 120, dur: 0.48, gain: 0.44 * v, dest: dst, rev: 0.55, dist: this.curveHard });
-        this._osc({ type: 'square', f0: 980, f1: 95, dur: 0.42, gain: 0.24 * v, dest: dst, rev: 0.5, detune: 14 });
-        this._noise({ buf: 'white', dur: 0.38, f0: 3800, f1: 420, type: 'bandpass', q: 1.5, gain: 0.34 * v, dest: dst, rev: 0.45, dist: this.curveSoft });
-        this._osc({ type: 'sine', f0: 140, f1: 28, dur: 0.42, gain: 0.42 * v, dest: dst, rev: 0.35 });
+        // Monumental plasma-arc thunderclap: blinding crack + warm saturated beam roar + sub concussion
+        this._noise({
+          buf: 'white', dur: 0.048, f0: 4200 * rnd, f1: 720, type: 'bandpass', q: 1.3,
+          gain: 0.44 * v, dest: dst, rev: 0.52, attack: 0.0015, dist: this.curveDrive,
+        });
+        this._osc({
+          type: 'sawtooth', f0: 320 * rnd, f1: 76, dur: 0.50, gain: 0.30 * v, dest: dst, rev: 0.58,
+          attack: 0.006, detune: -6, dist: this.curveTube, filterType: 'lowpass', filterF0: 1850, filterF1: 260, filterQ: 2.0,
+        });
+        this._osc({
+          type: 'sawtooth', f0: 480 * rnd, f1: 114, dur: 0.44, gain: 0.20 * v, dest: dst, rev: 0.54,
+          attack: 0.008, detune: 8, dist: this.curveTape, filterType: 'lowpass', filterF0: 1650, filterF1: 280, filterQ: 1.8,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.46, f0: 1700, f1: 240, type: 'lowpass', q: 1.1,
+          gain: 0.34 * v, dest: dst, rev: 0.52, attack: 0.008, delay: 0.01,
+        });
+        this._osc({
+          type: 'sine', f0: 128, f1: 26, dur: 0.48, gain: 0.54 * v, dest: dst, rev: 0.42,
+          attack: 0.004, delay: 0.008, dist: this.curveTape,
+        });
         break;
       }
+
       case 'sonic': {
-        // Deep resonant dubstep-like GDI Sonic Emitter acoustic shockwave!
+        // Deep pulsing acoustic shockwave: 75Hz resonant sub-pulse + sweeping formant wave
         const t0 = this.ctx.currentTime;
-        const dur = 0.46;
+        const dur = 0.48;
         const osc1 = this.ctx.createOscillator();
         const osc2 = this.ctx.createOscillator();
         osc1.type = 'sawtooth';
-        osc2.type = 'sine';
-        osc1.frequency.setValueAtTime(190 * rnd, t0);
+        osc2.type = 'triangle';
+        osc1.frequency.setValueAtTime(150 * rnd, t0);
         osc1.frequency.exponentialRampToValueAtTime(48, t0 + dur);
-        osc2.frequency.setValueAtTime(380 * rnd, t0);
+        osc2.frequency.setValueAtTime(300 * rnd, t0);
         osc2.frequency.exponentialRampToValueAtTime(96, t0 + dur);
 
-        const flt = this._createFilter(null, 'bandpass', 620, 5.5);
+        const flt = this._createFilter(null, 'bandpass', 540, 4.2);
+        flt.frequency.setValueAtTime(760, t0);
+        flt.frequency.exponentialRampToValueAtTime(210, t0 + dur);
+
         const wobble = this.ctx.createOscillator();
         const wobbleG = this.ctx.createGain();
         wobble.type = 'sine';
-        wobble.frequency.setValueAtTime(22, t0);
-        wobble.frequency.exponentialRampToValueAtTime(7, t0 + dur);
-        wobbleG.gain.value = 340;
+        wobble.frequency.setValueAtTime(18, t0);
+        wobble.frequency.exponentialRampToValueAtTime(6.5, t0 + dur);
+        wobbleG.gain.value = 240;
         wobble.connect(wobbleG);
         wobbleG.connect(flt.frequency);
 
-        const ws = this._createShaper(null, this.curveSoft);
+        const ws = this._createShaper(null, this.curveTape);
         const g = this.ctx.createGain();
         g.gain.setValueAtTime(0.0001, t0);
-        g.gain.linearRampToValueAtTime(0.46 * v, t0 + 0.025);
+        g.gain.linearRampToValueAtTime(0.42 * v, t0 + 0.022);
         g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
 
         osc1.connect(ws);
@@ -1204,223 +1380,779 @@ export class AudioEngine {
         flt.connect(g);
         g.connect(dst);
         if (this.reverbNode) {
-          const rg = this._createGain(this.reverbNode, 0.5);
+          const rg = this._createGain(this.reverbNode, 0.48);
           g.connect(rg);
         }
 
         this._activeVoices++;
         osc1.onended = () => { this._activeVoices = Math.max(0, this._activeVoices - 1); };
-        osc1.start(t0); osc2.start(t0); wobble.start(t0);
-        osc1.stop(t0 + dur + 0.04); osc2.stop(t0 + dur + 0.04); wobble.stop(t0 + dur + 0.04);
+        osc1.start(t0);
+        osc2.start(t0);
+        wobble.start(t0);
+        osc1.stop(t0 + dur + 0.04);
+        osc2.stop(t0 + dur + 0.04);
+        wobble.stop(t0 + dur + 0.04);
 
-        // Sub pressure wave foundation
-        this._osc({ type: 'sine', f0: 115, f1: 30, dur: 0.42, gain: 0.42 * v, dest: dst, rev: 0.35 });
+        // 75Hz resonant acoustic sub-pulse foundation
+        this._osc({
+          type: 'sine', f0: 78, f1: 30, dur: 0.44, gain: 0.52 * v, dest: dst, rev: 0.36,
+          attack: 0.008, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.28, f0: 950, f1: 220, type: 'bandpass', q: 1.6,
+          gain: 0.16 * v, dest: dst, rev: 0.4, attack: 0.015,
+        });
         break;
       }
-      case 'artillery': {
-        // Thunderous Juggernaut siege artillery roar
-        this._osc({ type: 'sine', f0: 120 * rnd, f1: 24, dur: 0.55, gain: 0.56 * v, dest: dst, rev: 0.55, dist: this.curveSoft });
-        this._noise({ buf: 'brown', dur: 0.52, f0: 850, f1: 95, type: 'lowpass', q: 1.0, gain: 0.46 * v, dest: dst, rev: 0.5 });
-        this._noise({ buf: 'white', dur: 0.14, f0: 2400, f1: 420, type: 'bandpass', q: 1.1, gain: 0.26 * v, dest: dst, rev: 0.35 });
-        break;
-      }
-      case 'bomb': {
-        // Descending air-dropped ordnance whistle + heavy bay release
-        this._osc({ type: 'sine', f0: 1350 * rnd, f1: 320, dur: 0.42, gain: 0.18 * v, dest: dst, rev: 0.35 });
-        this._noise({ buf: 'pink', dur: 0.35, f0: 1400, f1: 280, type: 'bandpass', q: 2.0, gain: 0.18 * v, dest: dst, rev: 0.25 });
-        break;
-      }
+
       case 'aa': {
-        // Punchy flak autocannon / SAM battery bark
-        this._osc({ type: 'square', f0: 340 * rnd, f1: 95, dur: 0.09, gain: 0.24 * v, dest: dst, rev: 0.2, filterType: 'bandpass', filterF0: 1400, filterF1: 420 });
-        this._noise({ buf: 'white', dur: 0.11, f0: 3000 * rnd, f1: 650, type: 'bandpass', q: 1.6, gain: 0.26 * v, dest: dst, rev: 0.22 });
+        // Punchy flak autocannon thud + crisp metallic bark
+        this._osc({
+          type: 'sine', f0: 195 * rnd, f1: 58, dur: 0.10, gain: 0.34 * v,
+          dest: dst, rev: 0.22, attack: 0.002, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'white', dur: 0.032, f0: 2800 * rnd, f1: 820, type: 'bandpass', q: 1.4,
+          gain: 0.26 * v, dest: dst, rev: 0.24, attack: 0.0015,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.11, f0: 1100, f1: 260, type: 'lowpass', q: 1.0,
+          gain: 0.24 * v, dest: dst, rev: 0.22, attack: 0.004,
+        });
         break;
       }
+
+      case 'bomb': {
+        // Realistic aerodynamic whistling ordnance drop + bay release clunk
+        this._osc({
+          type: 'sine', f0: 980 * rnd, f1: 330, dur: 0.44, gain: 0.14 * v,
+          dest: dst, rev: 0.38, attack: 0.035,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.38, f0: 1450 * rnd, f1: 300, type: 'bandpass', q: 2.4,
+          gain: 0.18 * v, dest: dst, rev: 0.30, attack: 0.03,
+        });
+        this._osc({
+          type: 'sine', f0: 130, f1: 42, dur: 0.12, gain: 0.22 * v,
+          dest: dst, attack: 0.003,
+        });
+        break;
+      }
+
       case 'epic': {
-        // Colossal MARV / Redeemer seismic devastation discharge
-        this._osc({ type: 'sine', f0: 110, f1: 20, dur: 0.72, gain: 0.65 * v, dest: dst, rev: 0.65, dist: this.curveSoft });
-        this._osc({ type: 'sawtooth', f0: 680 * rnd, f1: 68, dur: 0.56, gain: 0.36 * v, dest: dst, rev: 0.6, dist: this.curveHard });
-        this._noise({ buf: 'pink', dur: 0.62, f0: 1900, f1: 120, type: 'lowpass', q: 1.2, gain: 0.46 * v, dest: dst, rev: 0.55 });
+        // Colossal MARV / Redeemer seismic titan weapon
+        this._noise({
+          buf: 'white', dur: 0.048, f0: 3600 * rnd, f1: 480, type: 'bandpass', q: 1.1,
+          gain: 0.42 * v, dest: dst, rev: 0.55, attack: 0.002, dist: this.curveDrive,
+        });
+        this._osc({
+          type: 'sine', f0: 102, f1: 21, dur: 0.78, gain: 0.68 * v, dest: dst, rev: 0.65,
+          attack: 0.005, delay: 0.01, dist: this.curveTape,
+        });
+        this._osc({
+          type: 'sawtooth', f0: 360 * rnd, f1: 62, dur: 0.56, gain: 0.26 * v, dest: dst, rev: 0.58,
+          attack: 0.01, delay: 0.012, dist: this.curveTube, filterType: 'lowpass', filterF0: 1450, filterF1: 180, filterQ: 1.6,
+        });
+        this._noise({
+          buf: 'brown', dur: 0.78, f0: 520, f1: 58, type: 'lowpass', q: 1.0,
+          gain: 0.52 * v, dest: dst, rev: 0.62, attack: 0.025, delay: 0.03,
+        });
         break;
       }
+
       case 'c4': {
-        // Iconic Commando / Shadow Team C4 rapid arming chirps + breaching blast
-        this._osc({ type: 'sine', f0: 1760, f1: 1760, dur: 0.055, gain: 0.22 * v, dest: dst, delay: 0 });
-        this._osc({ type: 'sine', f0: 2093, f1: 2093, dur: 0.055, gain: 0.24 * v, dest: dst, delay: 0.08 });
-        this._osc({ type: 'sine', f0: 2637, f1: 2637, dur: 0.07, gain: 0.26 * v, dest: dst, delay: 0.16 });
-        this._osc({ type: 'sine', f0: 95, f1: 22, dur: 0.5, gain: 0.52 * v, dest: dst, rev: 0.5, delay: 0.24 });
-        this._noise({ buf: 'pink', dur: 0.48, f0: 900, f1: 110, type: 'lowpass', q: 1.2, gain: 0.44 * v, dest: dst, rev: 0.45, delay: 0.24, dist: this.curveSoft });
+        // Crisp C4 rapid arming telemetry pips + 3-layer breaching detonation
+        [1568, 1760, 2093].forEach((freq, i) => {
+          this._osc({
+            type: 'sine', f0: freq, f1: freq, dur: 0.048, gain: 0.16 * v,
+            dest: dst, rev: 0.15, attack: 0.003, delay: i * 0.075,
+          });
+        });
+        // Delayed 3-layer breaching blast at 240ms
+        this._noise({
+          buf: 'white', dur: 0.04, f0: 3200, f1: 420, type: 'bandpass', q: 1.2,
+          gain: 0.40 * v, dest: dst, rev: 0.45, attack: 0.0015, delay: 0.24, dist: this.curveTube,
+        });
+        this._osc({
+          type: 'sine', f0: 98, f1: 22, dur: 0.56, gain: 0.56 * v,
+          dest: dst, rev: 0.52, attack: 0.004, delay: 0.252, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'brown', dur: 0.62, f0: 520, f1: 68, type: 'lowpass', q: 1.0,
+          gain: 0.46 * v, dest: dst, rev: 0.52, attack: 0.02, delay: 0.275,
+        });
         break;
       }
 
-      // ================== EXPLOSIONS & SUPERWEAPONS ==================
+      // ================== 3-LAYER HOLLYWOOD EXPLOSIONS ==================
       case 'explosionSmall': {
-        this._osc({ type: 'sine', f0: 120 * rnd, f1: 28, dur: 0.32, gain: 0.38 * v, dest: dst, rev: 0.35 });
-        this._noise({ buf: 'pink', dur: 0.30, f0: 760, f1: 110, type: 'lowpass', q: 1.1, gain: 0.34 * v, dest: dst, rev: 0.3, dist: this.curveSoft });
-        break;
-      }
-      case 'explosionBig': {
-        this._osc({ type: 'sine', f0: 88 * rnd, f1: 18, dur: 0.92, gain: 0.66 * v, dest: dst, rev: 0.7, dist: this.curveSoft });
-        this._noise({ buf: 'brown', dur: 0.95, f0: 520, f1: 55, type: 'lowpass', q: 1.0, gain: 0.56 * v, dest: dst, rev: 0.65 });
-        this._noise({ buf: 'white', dur: 0.26, f0: 2200, f1: 280, type: 'bandpass', q: 1.0, gain: 0.28 * v, dest: dst, rev: 0.45 });
-        break;
-      }
-      case 'tibExplosion': {
-        // Crystalline volatile Blue Tiberium chain detonation
-        this._osc({ type: 'sine', f0: 96, f1: 20, dur: 0.95, gain: 0.60 * v, dest: dst, rev: 0.72 });
-        this._noise({ buf: 'pink', dur: 0.85, f0: 1250, f1: 95, type: 'lowpass', q: 1.4, gain: 0.48 * v, dest: dst, rev: 0.65, dist: this.curveSoft });
-        // Shimmering crystalline shatter overtones
-        [1480, 1975, 2637, 3322].forEach((freq, i) => {
-          this._osc({ type: 'triangle', f0: freq * rnd, f1: freq * 0.42, dur: 0.36 + i * 0.06, gain: 0.14 * v, dest: dst, rev: 0.65, delay: i * 0.025 });
+        // Layer 1 (0ms): Sharp shock crack
+        this._noise({
+          buf: 'white', dur: 0.032, f0: 2900 * rnd, f1: 480, type: 'bandpass', q: 1.2,
+          gain: 0.34 * v, dest: dst, rev: 0.30, attack: 0.0015, dist: this.curveTape,
         });
-        break;
-      }
-      case 'ionCharge': {
-        // Orbital Ion Cannon 8-beam spiral convergence (~2.6s rising celestial plasma hum)
-        this._osc({ type: 'sawtooth', f0: 110, f1: 880, dur: 2.6, gain: 0.26 * v, dest: dst, rev: 0.75, attack: 0.35, filterType: 'bandpass', filterF0: 260, filterF1: 3600, filterQ: 2.5 });
-        this._osc({ type: 'triangle', f0: 165, f1: 1320, dur: 2.6, gain: 0.20 * v, dest: dst, rev: 0.75, attack: 0.45 });
-        this._osc({ type: 'sine', f0: 55, f1: 220, dur: 2.5, gain: 0.34 * v, dest: dst, rev: 0.6, attack: 0.25 });
-        this._noise({ buf: 'white', dur: 2.5, f0: 500, f1: 4200, type: 'bandpass', q: 2.2, gain: 0.18 * v, dest: dst, rev: 0.65, attack: 0.5 });
-        break;
-      }
-      case 'ionBlast': {
-        // Cataclysmic orbital Ion Cannon strike!
-        this._osc({ type: 'sine', f0: 220, f1: 18, dur: 2.0, gain: 0.78 * v, dest: dst, rev: 0.85, dist: this.curveSoft });
-        this._osc({ type: 'sawtooth', f0: 1560, f1: 75, dur: 1.55, gain: 0.42 * v, dest: dst, rev: 0.85, dist: this.curveHard });
-        this._noise({ buf: 'pink', dur: 1.9, f0: 2400, f1: 90, type: 'lowpass', q: 1.2, gain: 0.60 * v, dest: dst, rev: 0.8 });
-        this._noise({ buf: 'white', dur: 0.55, f0: 4800, f1: 600, type: 'highpass', q: 1.0, gain: 0.35 * v, dest: dst, rev: 0.7 });
-        break;
-      }
-      case 'nukeLaunch': {
-        // Nod Temple of Nod missile silo klaxon + roaring rocket booster ascent
-        this._osc({ type: 'sawtooth', f0: 520, f1: 390, dur: 0.28, gain: 0.22 * v, dest: dst, rev: 0.35, delay: 0 });
-        this._osc({ type: 'sawtooth', f0: 520, f1: 390, dur: 0.28, gain: 0.22 * v, dest: dst, rev: 0.35, delay: 0.38 });
-        this._noise({ buf: 'brown', dur: 2.1, f0: 220, f1: 1400, type: 'bandpass', q: 0.9, gain: 0.44 * v, dest: dst, rev: 0.6, attack: 0.35, delay: 0.15 });
-        this._osc({ type: 'sine', f0: 62, f1: 115, dur: 1.9, gain: 0.32 * v, dest: dst, rev: 0.4, attack: 0.3, delay: 0.15 });
-        break;
-      }
-      case 'nukeBlast': {
-        // Apocalyptic Tiberium nuclear detonation + lingering sub-rumble
-        this._noise({ buf: 'white', dur: 0.12, f0: 3600, f1: 300, type: 'bandpass', q: 1.0, gain: 0.45 * v, dest: dst, rev: 0.6 });
-        this._osc({ type: 'sine', f0: 76, f1: 15, dur: 2.4, gain: 0.82 * v, dest: dst, rev: 0.9, dist: this.curveSoft, delay: 0.04 });
-        this._noise({ buf: 'brown', dur: 2.5, f0: 460, f1: 42, type: 'lowpass', q: 1.0, gain: 0.68 * v, dest: dst, rev: 0.88, delay: 0.04 });
-        this._noise({ buf: 'pink', dur: 1.7, f0: 1400, f1: 85, type: 'lowpass', q: 1.2, gain: 0.44 * v, dest: dst, rev: 0.78, delay: 0.08, dist: this.curveSoft });
+        // Layer 2 (12ms): Punchy sub-bass drop
+        this._osc({
+          type: 'sine', f0: 112 * rnd, f1: 28, dur: 0.30, gain: 0.44 * v,
+          dest: dst, rev: 0.34, attack: 0.004, delay: 0.012, dist: this.curveTape,
+        });
+        // Layer 3 (32ms): Rolling low-passed brown-noise debris rumble
+        this._noise({
+          buf: 'brown', dur: 0.38, f0: 440, f1: 75, type: 'lowpass', q: 1.0,
+          gain: 0.38 * v, dest: dst, rev: 0.36, attack: 0.016, delay: 0.032,
+        });
         break;
       }
 
-      // ================== BASE, UTILITY & UI SFX ==================
+      case 'explosionBig': {
+        // Layer 1 (0ms): Sharp shockwave crack
+        this._noise({
+          buf: 'white', dur: 0.052, f0: 3400 * rnd, f1: 360, type: 'bandpass', q: 1.1,
+          gain: 0.48 * v, dest: dst, rev: 0.55, attack: 0.0015, dist: this.curveTube,
+        });
+        // Layer 2 (15ms): Massive sub-bass concussion drop
+        this._osc({
+          type: 'sine', f0: 94 * rnd, f1: 19, dur: 0.92, gain: 0.70 * v,
+          dest: dst, rev: 0.68, attack: 0.005, delay: 0.015, dist: this.curveTape,
+        });
+        // Layer 3 (40ms): Rolling low-passed brown-noise debris rumble + fireball roar
+        this._noise({
+          buf: 'brown', dur: 1.10, f0: 500, f1: 52, type: 'lowpass', q: 1.0,
+          gain: 0.60 * v, dest: dst, rev: 0.70, attack: 0.025, delay: 0.04,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.62, f0: 1200, f1: 140, type: 'lowpass', q: 1.0,
+          gain: 0.34 * v, dest: dst, rev: 0.55, attack: 0.018, delay: 0.045, dist: this.curveTape,
+        });
+        break;
+      }
+
+      case 'tibExplosion': {
+        // 3-layer volatile Blue Tiberium detonation + crystalline harmonic shatter
+        this._noise({
+          buf: 'white', dur: 0.048, f0: 3800 * rnd, f1: 420, type: 'bandpass', q: 1.2,
+          gain: 0.44 * v, dest: dst, rev: 0.58, attack: 0.0015, dist: this.curveTube,
+        });
+        this._osc({
+          type: 'sine', f0: 98, f1: 20, dur: 0.96, gain: 0.64 * v,
+          dest: dst, rev: 0.70, attack: 0.005, delay: 0.015, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'brown', dur: 1.05, f0: 540, f1: 56, type: 'lowpass', q: 1.1,
+          gain: 0.52 * v, dest: dst, rev: 0.68, attack: 0.024, delay: 0.04,
+        });
+        // Shimmering crystalline shatter overtones
+        [1174.66, 1567.98, 2093.0, 2793.83].forEach((freq, i) => {
+          this._osc({
+            type: 'sine', f0: freq * rnd, f1: freq * 0.55, dur: 0.38 + i * 0.07,
+            gain: 0.11 * v, dest: dst, rev: 0.72, attack: 0.004, delay: 0.018 + i * 0.028,
+          });
+        });
+        break;
+      }
+
+      case 'ionCharge': {
+        // Orbital Ion Cannon 8-beam spiral convergence (~2.6s celestial energy swell)
+        this._osc({
+          type: 'sawtooth', f0: 98, f1: 587.33, dur: 2.6, gain: 0.20 * v, dest: dst, rev: 0.75,
+          attack: 0.40, detune: -6, filterType: 'lowpass', filterF0: 280, filterF1: 2800, filterQ: 2.6,
+        });
+        this._osc({
+          type: 'triangle', f0: 146.83, f1: 880, dur: 2.6, gain: 0.18 * v, dest: dst, rev: 0.75,
+          attack: 0.48, detune: 7,
+        });
+        this._osc({
+          type: 'sine', f0: 49, f1: 196, dur: 2.55, gain: 0.36 * v, dest: dst, rev: 0.58,
+          attack: 0.30,
+        });
+        this._noise({
+          buf: 'pink', dur: 2.5, f0: 420, f1: 3600, type: 'bandpass', q: 2.0,
+          gain: 0.18 * v, dest: dst, rev: 0.68, attack: 0.55,
+        });
+        break;
+      }
+
+      case 'ionBlast': {
+        // Cataclysmic orbital Ion Cannon 3-layer strike
+        this._noise({
+          buf: 'white', dur: 0.075, f0: 4600, f1: 420, type: 'bandpass', q: 1.0,
+          gain: 0.56 * v, dest: dst, rev: 0.78, attack: 0.002, dist: this.curveDrive,
+        });
+        this._osc({
+          type: 'sine', f0: 148, f1: 18, dur: 2.1, gain: 0.80 * v, dest: dst, rev: 0.85,
+          attack: 0.006, delay: 0.015, dist: this.curveTape,
+        });
+        this._osc({
+          type: 'sawtooth', f0: 660, f1: 68, dur: 1.5, gain: 0.28 * v, dest: dst, rev: 0.82,
+          attack: 0.012, delay: 0.02, dist: this.curveTube, filterType: 'lowpass', filterF0: 2200, filterF1: 160, filterQ: 1.8,
+        });
+        this._noise({
+          buf: 'brown', dur: 2.2, f0: 560, f1: 44, type: 'lowpass', q: 1.0,
+          gain: 0.66 * v, dest: dst, rev: 0.84, attack: 0.03, delay: 0.042,
+        });
+        this._noise({
+          buf: 'pink', dur: 1.6, f0: 1900, f1: 110, type: 'lowpass', q: 1.1,
+          gain: 0.38 * v, dest: dst, rev: 0.78, attack: 0.025, delay: 0.05,
+        });
+        break;
+      }
+
+      case 'nukeLaunch': {
+        // Temple of Nod silo warning horn + massive rocket booster ascent
+        [0, 0.42].forEach((dly) => {
+          this._osc({
+            type: 'sawtooth', f0: 311.13, f1: 277.18, dur: 0.32, gain: 0.18 * v, dest: dst, rev: 0.40,
+            attack: 0.025, delay: dly, filterType: 'lowpass', filterF0: 1050, filterF1: 520, filterQ: 2.2,
+          });
+        });
+        this._noise({
+          buf: 'brown', dur: 2.2, f0: 180, f1: 1200, type: 'bandpass', q: 0.85,
+          gain: 0.48 * v, dest: dst, rev: 0.62, attack: 0.36, delay: 0.14,
+        });
+        this._noise({
+          buf: 'pink', dur: 2.0, f0: 420, f1: 2100, type: 'bandpass', q: 1.1,
+          gain: 0.28 * v, dest: dst, rev: 0.56, attack: 0.42, delay: 0.18,
+        });
+        this._osc({
+          type: 'sine', f0: 58, f1: 108, dur: 1.95, gain: 0.34 * v, dest: dst, rev: 0.40,
+          attack: 0.32, delay: 0.14,
+        });
+        break;
+      }
+
+      case 'nukeBlast': {
+        // Apocalyptic 3-layer nuclear detonation + earth-shaking rumble
+        this._noise({
+          buf: 'white', dur: 0.09, f0: 3800, f1: 320, type: 'bandpass', q: 1.0,
+          gain: 0.54 * v, dest: dst, rev: 0.72, attack: 0.002, dist: this.curveDrive,
+        });
+        this._osc({
+          type: 'sine', f0: 76, f1: 16, dur: 2.5, gain: 0.84 * v, dest: dst, rev: 0.90,
+          attack: 0.008, delay: 0.018, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'brown', dur: 2.7, f0: 460, f1: 38, type: 'lowpass', q: 1.0,
+          gain: 0.72 * v, dest: dst, rev: 0.88, attack: 0.035, delay: 0.045,
+        });
+        this._noise({
+          buf: 'pink', dur: 1.85, f0: 1400, f1: 82, type: 'lowpass', q: 1.15,
+          gain: 0.44 * v, dest: dst, rev: 0.78, attack: 0.03, delay: 0.06, dist: this.curveTape,
+        });
+        break;
+      }
+
+      // ================== MECHANICAL MILITARY BASE & UI SFX ==================
       case 'deploy': {
-        // Heavy hydraulic MCV/building lock: pneumatic hiss -> piston slam -> steel latch
-        this._noise({ buf: 'white', dur: 0.16, f0: 2400, f1: 700, type: 'bandpass', q: 1.8, gain: 0.20 * v, dest: dst, rev: 0.2 });
-        this._osc({ type: 'triangle', f0: 165, f1: 46, dur: 0.28, gain: 0.42 * v, dest: dst, rev: 0.25, delay: 0.06 });
-        this._noise({ buf: 'pink', dur: 0.26, f0: 380, f1: 95, type: 'lowpass', q: 1.4, gain: 0.34 * v, dest: dst, rev: 0.25, delay: 0.06 });
-        this._osc({ type: 'square', f0: 420, f1: 210, dur: 0.07, gain: 0.16 * v, dest: dst, delay: 0.20 });
+        // Heavy hydraulic MCV/building lock: pneumatic hiss -> steel piston slam -> precision latch
+        this._noise({
+          buf: 'pink', dur: 0.14, f0: 2400, f1: 680, type: 'bandpass', q: 1.6,
+          gain: 0.22 * v, dest: dst, rev: 0.22, attack: 0.008,
+        });
+        this._osc({
+          type: 'sine', f0: 142, f1: 40, dur: 0.28, gain: 0.48 * v,
+          dest: dst, rev: 0.26, attack: 0.004, delay: 0.055, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'brown', dur: 0.26, f0: 360, f1: 88, type: 'lowpass', q: 1.2,
+          gain: 0.36 * v, dest: dst, rev: 0.26, attack: 0.008, delay: 0.055,
+        });
+        // Crisp steel lock latch at 195ms
+        this._osc({
+          type: 'triangle', f0: 540, f1: 240, dur: 0.048, gain: 0.16 * v,
+          dest: dst, rev: 0.18, attack: 0.002, delay: 0.195,
+        });
+        this._noise({
+          buf: 'white', dur: 0.022, f0: 3200, f1: 1400, type: 'bandpass', q: 2.4,
+          gain: 0.12 * v, dest: dst, attack: 0.002, delay: 0.195,
+        });
         break;
       }
+
       case 'sell': {
-        // Deconstruction hydraulic drop + crisp credit chime
-        this._osc({ type: 'sawtooth', f0: 320, f1: 95, dur: 0.22, gain: 0.18 * v, dest: dst, filterType: 'lowpass', filterF0: 900, filterF1: 240 });
-        this._osc({ type: 'sine', f0: 880, f1: 1175, dur: 0.11, gain: 0.16 * v, dest: dst, rev: 0.2, delay: 0.12 });
-        this._osc({ type: 'sine', f0: 1318, f1: 1568, dur: 0.14, gain: 0.16 * v, dest: dst, rev: 0.25, delay: 0.20 });
+        // Smooth hydraulic deconstruction + warm twin credit telemetry chime
+        this._osc({
+          type: 'triangle', f0: 250, f1: 82, dur: 0.22, gain: 0.22 * v,
+          dest: dst, rev: 0.18, attack: 0.006,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.16, f0: 1200, f1: 320, type: 'lowpass', q: 1.0,
+          gain: 0.14 * v, dest: dst, attack: 0.01,
+        });
+        this._osc({
+          type: 'sine', f0: 783.99, f1: 783.99, dur: 0.12, gain: 0.14 * v,
+          dest: dst, rev: 0.26, attack: 0.005, delay: 0.11,
+        });
+        this._osc({
+          type: 'sine', f0: 1174.66, f1: 1174.66, dur: 0.18, gain: 0.15 * v,
+          dest: dst, rev: 0.32, attack: 0.005, delay: 0.19,
+        });
         break;
       }
+
       case 'repair': {
-        // Metallic welding arc spark + ratchet wrench lock
-        this._noise({ buf: 'white', dur: 0.14, f0: 4200, f1: 1800, type: 'bandpass', q: 3.0, gain: 0.18 * v, dest: dst, rev: 0.2 });
-        this._osc({ type: 'sawtooth', f0: 540, f1: 720, dur: 0.09, gain: 0.14 * v, dest: dst, delay: 0.08 });
-        this._osc({ type: 'triangle', f0: 720, f1: 960, dur: 0.10, gain: 0.14 * v, dest: dst, rev: 0.2, delay: 0.16 });
+        // Metallic ratchet lock + controlled welding arc sizzle + warm confirm
+        this._noise({
+          buf: 'white', dur: 0.12, f0: 3800, f1: 1600, type: 'bandpass', q: 2.8,
+          gain: 0.14 * v, dest: dst, rev: 0.20, attack: 0.006,
+        });
+        this._osc({
+          type: 'triangle', f0: 520, f1: 680, dur: 0.07, gain: 0.14 * v,
+          dest: dst, attack: 0.003, delay: 0.07,
+        });
+        this._osc({
+          type: 'sine', f0: 783.99, f1: 1046.5, dur: 0.13, gain: 0.14 * v,
+          dest: dst, rev: 0.24, attack: 0.004, delay: 0.14,
+        });
         break;
       }
+
       case 'promote': {
-        // Heroic military brass-synth promotion triad
+        // Heroic warm orchestral brass-synth military promotion triad
         [587.33, 739.99, 880.0, 1174.66].forEach((freq, i) => {
-          this._osc({ type: 'triangle', f0: freq, f1: freq * 1.005, dur: 0.28, gain: 0.18 * v, dest: dst, rev: 0.4, delay: i * 0.075 });
-          this._osc({ type: 'sawtooth', f0: freq * 0.5, f1: freq * 0.5, dur: 0.22, gain: 0.07 * v, dest: dst, rev: 0.3, delay: i * 0.075, filterType: 'lowpass', filterF0: 1600, filterF1: 900 });
+          this._osc({
+            type: 'triangle', f0: freq, f1: freq, dur: 0.34, gain: 0.16 * v,
+            dest: dst, rev: 0.45, attack: 0.012, delay: i * 0.072,
+          });
+          this._osc({
+            type: 'sawtooth', f0: freq * 0.5, f1: freq * 0.5, dur: 0.30, gain: 0.09 * v,
+            dest: dst, rev: 0.40, attack: 0.016, delay: i * 0.072,
+            filterType: 'lowpass', filterF0: 1500, filterF1: 680, filterQ: 1.4,
+          });
         });
         break;
       }
+
       case 'capture': {
-        // Triumphant 4-note tactical acquisition chime
+        // Warm 4-note harmonic tactical acquisition telemetry chime
         [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
-          this._osc({ type: 'triangle', f0: freq, f1: freq, dur: 0.24, gain: 0.18 * v, dest: dst, rev: 0.35, delay: i * 0.068 });
+          this._osc({
+            type: 'sine', f0: freq, f1: freq, dur: 0.26, gain: 0.15 * v,
+            dest: dst, rev: 0.36, attack: 0.006, delay: i * 0.065,
+          });
+          this._osc({
+            type: 'triangle', f0: freq * 0.5, f1: freq * 0.5, dur: 0.22, gain: 0.07 * v,
+            dest: dst, rev: 0.28, attack: 0.008, delay: i * 0.065,
+          });
         });
         break;
       }
+
       case 'click': {
-        // Crisp tactile military switch click
-        this._osc({ type: 'triangle', f0: 1050, f1: 620, dur: 0.04, gain: 0.15 * v, dest: dst });
-        this._noise({ buf: 'white', dur: 0.02, f0: 3600, f1: 1800, type: 'highpass', q: 1.2, gain: 0.08 * v, dest: dst });
+        // Heavy tactile military steel switch click (zero harsh high-pitched chirp)
+        this._osc({
+          type: 'triangle', f0: 780, f1: 320, dur: 0.028, gain: 0.16 * v,
+          dest: dst, attack: 0.0015,
+        });
+        this._osc({
+          type: 'sine', f0: 210, f1: 95, dur: 0.025, gain: 0.12 * v,
+          dest: dst, attack: 0.0015,
+        });
+        this._noise({
+          buf: 'white', dur: 0.014, f0: 2900, f1: 1200, type: 'bandpass', q: 1.6,
+          gain: 0.08 * v, dest: dst, attack: 0.001,
+        });
         break;
       }
+
       case 'cancel': {
-        // Sharp two-step tactical abort buzz
-        this._osc({ type: 'sawtooth', f0: 390, f1: 210, dur: 0.095, gain: 0.14 * v, dest: dst, filterType: 'lowpass', filterF0: 1200, filterF1: 400 });
-        this._osc({ type: 'sawtooth', f0: 260, f1: 150, dur: 0.10, gain: 0.12 * v, dest: dst, delay: 0.075, filterType: 'lowpass', filterF0: 900, filterF1: 300 });
+        // Tactile two-step mechanical abort switch (warm & damped)
+        this._osc({
+          type: 'triangle', f0: 330, f1: 195, dur: 0.075, gain: 0.14 * v,
+          dest: dst, attack: 0.003,
+        });
+        this._osc({
+          type: 'triangle', f0: 230, f1: 140, dur: 0.095, gain: 0.13 * v,
+          dest: dst, attack: 0.004, delay: 0.068,
+        });
         break;
       }
-      case 'alert': {
-        // Urgent C&C tactical warning double-chirp
-        this._osc({ type: 'sawtooth', f0: 740, f1: 520, dur: 0.12, gain: 0.16 * v, dest: dst, rev: 0.22, filterType: 'bandpass', filterF0: 1600, filterF1: 900 });
-        this._osc({ type: 'sawtooth', f0: 740, f1: 520, dur: 0.14, gain: 0.16 * v, dest: dst, rev: 0.22, delay: 0.15, filterType: 'bandpass', filterF0: 1600, filterF1: 900 });
-        break;
-      }
-      case 'ready': {
-        // Iconic EVA/CABAL confirmation two-tone chime
-        const fA = this.faction === 'nod' ? 466.16 : 523.25;
-        const fB = this.faction === 'nod' ? 698.46 : 783.99;
-        this._osc({ type: 'sine', f0: fA, f1: fA, dur: 0.095, gain: 0.15 * v, dest: dst, rev: 0.25 });
-        this._osc({ type: 'sine', f0: fB, f1: fB, dur: 0.18, gain: 0.17 * v, dest: dst, rev: 0.3, delay: 0.085 });
-        break;
-      }
+
       case 'coin': {
-        // Crisp Tiberium credit deposit ping
-        this._osc({ type: 'sine', f0: 987.77, f1: 1479.98, dur: 0.11, gain: 0.15 * v, dest: dst, rev: 0.2 });
-        this._osc({ type: 'triangle', f0: 1975.53, f1: 1975.53, dur: 0.09, gain: 0.07 * v, dest: dst, rev: 0.2, delay: 0.05 });
+        // Warm crystalline Tiberium credit deposit telemetry chime
+        this._osc({
+          type: 'sine', f0: 880, f1: 880, dur: 0.11, gain: 0.13 * v,
+          dest: dst, rev: 0.24, attack: 0.004,
+        });
+        this._osc({
+          type: 'sine', f0: 1318.51, f1: 1318.51, dur: 0.18, gain: 0.13 * v,
+          dest: dst, rev: 0.30, attack: 0.004, delay: 0.052,
+        });
         break;
       }
+
       case 'cloak': {
-        // Nod stealth shimmering phase shift
-        this._osc({ type: 'sine', f0: 1040, f1: 260, dur: 0.42, gain: 0.22 * v, dest: dst, rev: 0.5 });
-        this._noise({ buf: 'white', dur: 0.32, f0: 2800, f1: 600, type: 'bandpass', q: 2.5, gain: 0.14 * v, dest: dst, rev: 0.4 });
+        // Sleek phase-cloak harmonic shimmer
+        this._osc({
+          type: 'sine', f0: 940, f1: 240, dur: 0.42, gain: 0.18 * v,
+          dest: dst, rev: 0.52, attack: 0.02,
+        });
+        this._osc({
+          type: 'triangle', f0: 1410, f1: 360, dur: 0.36, gain: 0.08 * v,
+          dest: dst, rev: 0.55, attack: 0.03,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.34, f0: 2600, f1: 520, type: 'bandpass', q: 2.4,
+          gain: 0.14 * v, dest: dst, rev: 0.45, attack: 0.02,
+        });
         break;
       }
+
       case 'jumpjet': {
-        // Zone Trooper / Shadow glider thruster burst
-        this._noise({ buf: 'pink', dur: 0.42, f0: 1400, f1: 380, type: 'bandpass', q: 1.2, gain: 0.30 * v, dest: dst, rev: 0.28 });
-        this._osc({ type: 'sawtooth', f0: 240, f1: 620, dur: 0.32, gain: 0.14 * v, dest: dst, rev: 0.22 });
+        // Organic thruster burst + compact turbine spool
+        this._noise({
+          buf: 'pink', dur: 0.42, f0: 1500, f1: 360, type: 'bandpass', q: 1.1,
+          gain: 0.30 * v, dest: dst, rev: 0.28, attack: 0.02,
+        });
+        this._noise({
+          buf: 'brown', dur: 0.36, f0: 460, f1: 160, type: 'lowpass', q: 0.9,
+          gain: 0.24 * v, dest: dst, attack: 0.02,
+        });
+        this._osc({
+          type: 'triangle', f0: 240, f1: 540, dur: 0.28, gain: 0.11 * v,
+          dest: dst, rev: 0.20, attack: 0.02,
+        });
         break;
       }
+
       case 'scan': {
-        // GDI Radar Scan orbital ping sweep
-        this._osc({ type: 'sine', f0: 1320, f1: 880, dur: 0.36, gain: 0.18 * v, dest: dst, rev: 0.55 });
-        this._osc({ type: 'sine', f0: 1760, f1: 1320, dur: 0.42, gain: 0.12 * v, dest: dst, rev: 0.6, delay: 0.18 });
+        // GDI orbital radar scan harmonic sonar sweep
+        this._osc({
+          type: 'sine', f0: 1318.51, f1: 880, dur: 0.38, gain: 0.16 * v,
+          dest: dst, rev: 0.58, attack: 0.008,
+        });
+        this._osc({
+          type: 'sine', f0: 1760, f1: 1318.51, dur: 0.44, gain: 0.11 * v,
+          dest: dst, rev: 0.62, attack: 0.01, delay: 0.17,
+        });
         break;
       }
+
+      // ================== ICONIC EVA / CABAL TACTICAL STINGERS ==================
+      case 'ready': {
+        // Iconic EVA/CABAL tactical completion telemetry chime
+        if (this.faction === 'nod') {
+          // Dark crimson Nod harmonic drone chime (C#4 -> G#4)
+          this._osc({ type: 'triangle', f0: 277.18, f1: 277.18, dur: 0.28, gain: 0.15 * v, dest: dst, rev: 0.38, attack: 0.008 });
+          this._osc({ type: 'sine', f0: 415.30, f1: 415.30, dur: 0.26, gain: 0.15 * v, dest: dst, rev: 0.42, attack: 0.008, delay: 0.085 });
+          this._osc({ type: 'sine', f0: 554.37, f1: 554.37, dur: 0.30, gain: 0.11 * v, dest: dst, rev: 0.45, attack: 0.01, delay: 0.165 });
+        } else {
+          // Crisp GDI EVA harmonic telemetry chime (D5 -> A5)
+          this._osc({ type: 'sine', f0: 587.33, f1: 587.33, dur: 0.14, gain: 0.15 * v, dest: dst, rev: 0.35, attack: 0.005 });
+          this._osc({ type: 'sine', f0: 880.0, f1: 880.0, dur: 0.26, gain: 0.16 * v, dest: dst, rev: 0.42, attack: 0.005, delay: 0.085 });
+          this._osc({ type: 'triangle', f0: 440.0, f1: 440.0, dur: 0.24, gain: 0.07 * v, dest: dst, rev: 0.35, attack: 0.008, delay: 0.085 });
+        }
+        break;
+      }
+
+      case 'evaOnline': {
+        // Match-start battlefield control initialization motif
+        const notes = this.faction === 'nod'
+          ? [277.18, 329.63, 415.30, 554.37]
+          : [440.0, 587.33, 659.25, 880.0];
+        notes.forEach((f, i) => {
+          this._osc({
+            type: i === 0 ? 'triangle' : 'sine', f0: f, f1: f, dur: 0.32,
+            gain: 0.13 * v, dest: dst, rev: 0.48, attack: 0.01, delay: i * 0.075,
+          });
+        });
+        break;
+      }
+
+      case 'evaAlert': {
+        // Non-combat tactical advisory chime (low funds / silos needed / cooldown)
+        const fA = this.faction === 'nod' ? 415.30 : 523.25;
+        const fB = this.faction === 'nod' ? 311.13 : 392.0;
+        this._osc({ type: 'triangle', f0: fA, f1: fA, dur: 0.11, gain: 0.14 * v, dest: dst, rev: 0.28, attack: 0.006 });
+        this._osc({ type: 'triangle', f0: fB, f1: fB, dur: 0.18, gain: 0.14 * v, dest: dst, rev: 0.32, attack: 0.006, delay: 0.10 });
+        break;
+      }
+
+      case 'alert': {
+        // Urgent C&C tactical warning klaxon (Base / Harvester under attack)
+        const isNod = this.faction === 'nod';
+        [0, 0.17].forEach((dly) => {
+          this._osc({
+            type: 'sawtooth', f0: isNod ? 554.37 : 659.25, f1: isNod ? 369.99 : 440.0,
+            dur: 0.14, gain: 0.16 * v, dest: dst, rev: 0.32, attack: 0.008, delay: dly,
+            filterType: 'bandpass', filterF0: 1450, filterF1: 720, filterQ: 2.0,
+          });
+          this._osc({
+            type: 'sine', f0: isNod ? 277.18 : 329.63, f1: isNod ? 207.65 : 220.0,
+            dur: 0.14, gain: 0.12 * v, dest: dst, rev: 0.25, attack: 0.008, delay: dly,
+          });
+        });
+        break;
+      }
+
+      case 'evaSuperReady': {
+        // High-priority superweapon armed stinger
+        const notes = this.faction === 'nod' ? [277.18, 415.30, 554.37] : [293.66, 440.0, 587.33];
+        this._osc({ type: 'sine', f0: 95, f1: 42, dur: 0.42, gain: 0.30 * v, dest: dst, rev: 0.35, attack: 0.01 });
+        notes.forEach((f, i) => {
+          this._osc({
+            type: 'triangle', f0: f, f1: f, dur: 0.44, gain: 0.16 * v,
+            dest: dst, rev: 0.55, attack: 0.012, delay: i * 0.09,
+          });
+        });
+        break;
+      }
+
+      case 'evaSuperLaunch': {
+        // Critical superweapon detected strategic alarm
+        [0, 0.22, 0.44].forEach((dly) => {
+          this._osc({
+            type: 'sawtooth', f0: 622.25, f1: 415.30, dur: 0.18, gain: 0.18 * v,
+            dest: dst, rev: 0.42, attack: 0.01, delay: dly,
+            filterType: 'lowpass', filterF0: 1650, filterF1: 640, filterQ: 2.2,
+          });
+        });
+        break;
+      }
+
       case 'victory': {
-        // Heroic victory fanfare
+        // Cinematic heroic victory fanfare
         [293.66, 369.99, 440.0, 587.33].forEach((freq, i) => {
-          this._osc({ type: 'triangle', f0: freq, f1: freq, dur: 0.6, gain: 0.20 * v, dest: this.sfxBus, rev: 0.6, delay: i * 0.11 });
-          this._osc({ type: 'sawtooth', f0: freq * 0.5, f1: freq * 0.5, dur: 0.55, gain: 0.10 * v, dest: this.sfxBus, rev: 0.5, delay: i * 0.11, filterType: 'lowpass', filterF0: 1400, filterF1: 600 });
+          this._osc({
+            type: 'triangle', f0: freq, f1: freq, dur: 0.72, gain: 0.20 * v,
+            dest: this.sfxBus, rev: 0.62, attack: 0.02, delay: i * 0.12,
+          });
+          this._osc({
+            type: 'sawtooth', f0: freq * 0.5, f1: freq * 0.5, dur: 0.68, gain: 0.11 * v,
+            dest: this.sfxBus, rev: 0.55, attack: 0.025, delay: i * 0.12,
+            filterType: 'lowpass', filterF0: 1350, filterF1: 580, filterQ: 1.5,
+          });
         });
         break;
       }
+
       case 'defeat': {
-        // Grim defeat chord descent
+        // Somber low-brass defeat chord descent
         [293.66, 261.63, 220.0, 146.83].forEach((freq, i) => {
-          this._osc({ type: 'sawtooth', f0: freq, f1: freq * 0.98, dur: 0.65, gain: 0.16 * v, dest: this.sfxBus, rev: 0.65, delay: i * 0.16, filterType: 'lowpass', filterF0: 950, filterF1: 260 });
+          this._osc({
+            type: 'sawtooth', f0: freq, f1: freq * 0.985, dur: 0.78, gain: 0.15 * v,
+            dest: this.sfxBus, rev: 0.68, attack: 0.03, delay: i * 0.18,
+            filterType: 'lowpass', filterF0: 900, filterF1: 240, filterQ: 1.4,
+          });
         });
         break;
       }
+
       default: {
-        // Graceful fallback for unknown SFX names
-        this._osc({ type: 'triangle', f0: 660, f1: 440, dur: 0.08, gain: 0.12 * v, dest: dst });
+        // Warm tactile telemetry fallback (never a raw beep)
+        this._osc({
+          type: 'sine', f0: 587.33, f1: 440, dur: 0.08, gain: 0.10 * v,
+          dest: dst, rev: 0.18, attack: 0.005,
+        });
         break;
       }
     }
   }
 
   // --------------------------------------------------------------------------
-  // EVA (GDI) / CABAL (Nod) Tactical Voice System (Web Speech API)
+  // 10x TACTICAL UNIT RADIO COMMS & MECHANICAL FOLEY (ZERO ROBOTIC TTS!)
+  // --------------------------------------------------------------------------
+  playBark(faction, unitType, action = 'select') {
+    if (!this.ready || this.muted || !this.voiceEnabled || this.paused || !this.ctx) return;
+    if (this.volumes.voice <= 0.01) return;
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+
+    const now = nowSec();
+    if (now - this._lastBarkAt < BARK_COOLDOWN_SEC) return;
+    this._lastBarkAt = now;
+    this._barkSeq = (this._barkSeq + 1) % 3;
+
+    const fac = faction === 'nod' || (typeof unitType === 'string' && unitType.startsWith('nod_')) ? 'nod' : 'gdi';
+    const isNod = fac === 'nod';
+    const act = action === 'move' || action === 'attack' || action === 'ability' ? action : 'select';
+    const arch = classifyUnitArchetype(unitType);
+
+    const dst = this.voiceBus || this.voiceGain || this.sfxBus;
+    const v = 0.92;
+    // Slight organic pitch variation across repeated orders so unit responses feel alive
+    const varMul = 0.97 + this._barkSeq * 0.03;
+    const facPitch = isNod ? 0.88 : 1.0;
+
+    // Helper: Encrypted tactical 2-note radio comm chirp tailored to action & faction
+    const playCommChirp = (baseFreq, gainScale = 1, delay = 0.025) => {
+      const f1 = baseFreq * facPitch * varMul;
+      if (act === 'select') {
+        // Welcoming ascending 2-note ready confirmation
+        this._osc({ type: 'sine', f0: f1, f1: f1, dur: 0.048, gain: 0.11 * gainScale * v, dest: dst, rev: 0.22, attack: 0.003, delay });
+        this._osc({ type: 'sine', f0: f1 * 1.25, f1: f1 * 1.25, dur: 0.068, gain: 0.12 * gainScale * v, dest: dst, rev: 0.25, attack: 0.003, delay: delay + 0.048 });
+      } else if (act === 'move') {
+        // Snappy crisp double-acknowledge cadence
+        this._osc({ type: 'sine', f0: f1 * 1.12, f1: f1 * 1.12, dur: 0.042, gain: 0.11 * gainScale * v, dest: dst, rev: 0.18, attack: 0.002, delay });
+        this._osc({ type: 'triangle', f0: f1 * 1.33, f1: f1 * 1.33, dur: 0.055, gain: 0.10 * gainScale * v, dest: dst, rev: 0.20, attack: 0.002, delay: delay + 0.044 });
+      } else if (act === 'attack') {
+        // Assertive aggressive target-lock cadence (sharp upward + bold lock)
+        this._osc({ type: 'triangle', f0: f1 * 1.18, f1: f1 * 1.18, dur: 0.038, gain: 0.12 * gainScale * v, dest: dst, rev: 0.22, attack: 0.002, delay });
+        this._osc({ type: 'triangle', f0: f1 * 1.50, f1: f1 * 1.50, dur: 0.042, gain: 0.13 * gainScale * v, dest: dst, rev: 0.24, attack: 0.002, delay: delay + 0.042 });
+        this._osc({ type: 'sine', f0: f1 * 1.50, f1: f1 * 1.48, dur: 0.075, gain: 0.11 * gainScale * v, dest: dst, rev: 0.28, attack: 0.002, delay: delay + 0.088 });
+      } else {
+        // Ability: sleek 3-step tactical telemetry activation
+        this._osc({ type: 'sine', f0: f1, f1: f1 * 1.2, dur: 0.05, gain: 0.11 * gainScale * v, dest: dst, rev: 0.25, attack: 0.003, delay });
+        this._osc({ type: 'sine', f0: f1 * 1.5, f1: f1 * 1.5, dur: 0.08, gain: 0.12 * gainScale * v, dest: dst, rev: 0.30, attack: 0.003, delay: delay + 0.055 });
+      }
+    };
+
+    // Helper: Crisp military walkie-talkie push-to-talk squelch
+    const playSquelch = (gainScale = 1, delay = 0) => {
+      this._noise({
+        buf: 'white', dur: 0.028, f0: isNod ? 1950 : 2650, f1: isNod ? 860 : 1250,
+        type: 'bandpass', q: 2.8, gain: 0.095 * gainScale * v, dest: dst, attack: 0.002, delay,
+      });
+    };
+
+    switch (arch) {
+      case 'infantry': {
+        // Walkie-talkie squelch + encrypted 2-note comm chirp + subtle rifle bolt/gear click
+        playSquelch(1.0, 0);
+        playCommChirp(isNod ? 760 : 880, 1.0, 0.022);
+        // Subtle metallic rifle bolt / gear click
+        if (act === 'attack' || act === 'select') {
+          this._noise({
+            buf: 'white', dur: 0.014, f0: 4400 * varMul, f1: 1900, type: 'bandpass', q: 2.4,
+            gain: 0.085 * v, dest: dst, attack: 0.001, delay: 0.048,
+          });
+          this._osc({
+            type: 'triangle', f0: 620, f1: 280, dur: 0.022, gain: 0.07 * v,
+            dest: dst, attack: 0.001, delay: 0.058,
+          });
+        } else {
+          // Quick tactical gear rustle
+          this._noise({
+            buf: 'pink', dur: 0.036, f0: 1500, f1: 600, type: 'bandpass', q: 1.5,
+            gain: 0.06 * v, dest: dst, attack: 0.004, delay: 0.04,
+          });
+        }
+        break;
+      }
+
+      case 'heavyArmor':
+      case 'superHeavyArmor':
+      case 'lightVehicle': {
+        // Deep diesel engine throttle rev/rumble + hydraulic turret servo click + radio confirm tone
+        const isSuper = arch === 'superHeavyArmor';
+        const isLight = arch === 'lightVehicle';
+        const engF0 = isSuper ? 48 : isLight ? 78 : 60;
+        const engPeak = act === 'move' || act === 'attack' ? engF0 * 1.48 : engF0 * 1.18;
+
+        // Diesel engine throttle rumble (filtered brown noise + low warm pulse)
+        this._noise({
+          buf: 'brown', dur: isSuper ? 0.26 : 0.19, f0: isSuper ? 220 : 320, f1: isSuper ? 120 : 175,
+          type: 'lowpass', q: 1.4, gain: (isSuper ? 0.28 : 0.21) * v, dest: dst, rev: 0.14, attack: 0.02,
+        });
+        this._osc({
+          type: 'sawtooth', f0: engF0, f1: engPeak, dur: isSuper ? 0.22 : 0.16,
+          gain: (isSuper ? 0.15 : 0.12) * v, dest: dst, rev: 0.10, attack: 0.018,
+          dist: this.curveTape, filterType: 'lowpass', filterF0: isSuper ? 185 : 270, filterF1: 110, filterQ: 1.8,
+        });
+        // Heavy hydraulic turret servo click
+        this._osc({
+          type: 'triangle', f0: isSuper ? 340 : 460, f1: isSuper ? 160 : 220, dur: 0.042,
+          gain: 0.11 * v, dest: dst, attack: 0.003, delay: 0.02,
+        });
+        this._noise({
+          buf: 'white', dur: 0.018, f0: 2400, f1: 950, type: 'bandpass', q: 2.2,
+          gain: 0.07 * v, dest: dst, attack: 0.002, delay: 0.022,
+        });
+        // Radio confirm tone
+        playSquelch(0.75, 0.01);
+        playCommChirp(isSuper ? 540 : isLight ? 780 : 640, 0.92, 0.036);
+        break;
+      }
+
+      case 'walker': {
+        // Resonant metallic hydraulic servo groan + heavy mech bass thrum + deep radio lock
+        this._osc({
+          type: 'sine', f0: 72, f1: 36, dur: 0.26, gain: 0.30 * v,
+          dest: dst, rev: 0.24, attack: 0.01, dist: this.curveTape,
+        });
+        // Hydraulic servo groan (smooth sweeping filtered low-mid harmonic)
+        this._osc({
+          type: 'sawtooth', f0: act === 'attack' ? 195 : 155, f1: act === 'move' ? 245 : 118,
+          dur: 0.24, gain: 0.13 * v, dest: dst, rev: 0.28, attack: 0.025, delay: 0.015,
+          filterType: 'bandpass', filterF0: 480, filterF1: 290, filterQ: 4.0,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.14, f0: 1200, f1: 420, type: 'bandpass', q: 2.6,
+          gain: 0.09 * v, dest: dst, rev: 0.22, attack: 0.012, delay: 0.02,
+        });
+        playCommChirp(490, 0.95, 0.048);
+        break;
+      }
+
+      case 'aircraft':
+      case 'stealthAir': {
+        // Crisp VTOL turbine spool whistle + avionics radar lock double-beep
+        const isStealthAir = arch === 'stealthAir';
+        this._noise({
+          buf: 'pink', dur: 0.24, f0: 1100 * varMul, f1: act === 'move' ? 2600 : 1850,
+          type: 'bandpass', q: 2.2, gain: (isStealthAir ? 0.12 : 0.18) * v, dest: dst, rev: 0.26, attack: 0.025,
+        });
+        this._osc({
+          type: 'sine', f0: 540 * varMul, f1: act === 'attack' ? 1180 : 920, dur: 0.20,
+          gain: (isStealthAir ? 0.07 : 0.10) * v, dest: dst, rev: 0.28, attack: 0.022,
+        });
+        // Avionics HUD radar double-beep
+        const avBase = isNod ? 1046.5 : 1174.66;
+        this._osc({ type: 'sine', f0: avBase, f1: avBase, dur: 0.036, gain: 0.11 * v, dest: dst, rev: 0.20, attack: 0.002, delay: 0.03 });
+        this._osc({
+          type: 'sine',
+          f0: act === 'attack' ? avBase * 1.33 : avBase * 1.18,
+          f1: act === 'attack' ? avBase * 1.33 : avBase * 1.18,
+          dur: 0.055, gain: 0.12 * v, dest: dst, rev: 0.24, attack: 0.002, delay: 0.078,
+        });
+        if (isStealthAir) {
+          this._osc({ type: 'sine', f0: 760, f1: 310, dur: 0.22, gain: 0.09 * v, dest: dst, rev: 0.42, attack: 0.02, delay: 0.02 });
+        }
+        break;
+      }
+
+      case 'stealth': {
+        // Sleek phase-cloak harmonic shimmer + hushed covert comm blip
+        this._osc({
+          type: 'sine', f0: 840 * varMul, f1: 340, dur: 0.24, gain: 0.13 * v,
+          dest: dst, rev: 0.44, attack: 0.018,
+        });
+        this._osc({
+          type: 'triangle', f0: 1260 * varMul, f1: 510, dur: 0.20, gain: 0.06 * v,
+          dest: dst, rev: 0.46, attack: 0.022,
+        });
+        this._noise({
+          buf: 'pink', dur: 0.16, f0: 2400, f1: 680, type: 'bandpass', q: 2.8,
+          gain: 0.07 * v, dest: dst, rev: 0.35, attack: 0.015,
+        });
+        // Quiet covert comm blip
+        playCommChirp(isNod ? 680 : 740, 0.72, 0.042);
+        break;
+      }
+
+      case 'harvester': {
+        // Heavy industrial hydraulic clunk + Tiberium mining resonator hum + radio confirm
+        this._osc({
+          type: 'sine', f0: 128, f1: 48, dur: 0.14, gain: 0.26 * v,
+          dest: dst, rev: 0.18, attack: 0.004, dist: this.curveTape,
+        });
+        this._noise({
+          buf: 'brown', dur: 0.12, f0: 340, f1: 110, type: 'lowpass', q: 1.2,
+          gain: 0.18 * v, dest: dst, attack: 0.006,
+        });
+        // Mining resonator hum
+        this._osc({
+          type: 'triangle', f0: 220 * varMul, f1: 245 * varMul, dur: 0.20, gain: 0.10 * v,
+          dest: dst, rev: 0.28, attack: 0.02, delay: 0.03,
+        });
+        playCommChirp(587.33, 0.85, 0.045);
+        break;
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // STRATEGIC EVA / CABAL VOICE (Opt-In High-Quality Speech, Default OFF)
   // --------------------------------------------------------------------------
   _initSpeechVoices() {
     if (typeof window === 'undefined' || typeof speechSynthesis === 'undefined') return;
@@ -1443,55 +2175,31 @@ export class AudioEngine {
     if (!voices.length) return;
     this._voicesLoaded = true;
 
-    const enVoices = voices.filter((v) => /^en/i.test(v.lang || ''));
+    // Strictly filter out robotic/novelty/low-quality voices
+    const enVoices = voices.filter(
+      (v) => /^en/i.test(v.lang || '') && !/(espeak|festival|whisper|zarvox|trinoids|boing|bubbles|cellos|bad news|good news|hysterical|albert|bahh|bells|fred)/i.test(v.name || '')
+    );
     const pool = enVoices.length ? enVoices : voices;
 
-    // GDI EVA: crisp female/clear tactical officer voice
+    // Prefer modern neural/natural OS & cloud voices
     this._evaVoiceGdi =
-      pool.find((v) => /(Samantha|Zira|Karen|Victoria|Google US English|Google UK English Female|Microsoft Aria)/i.test(v.name)) ||
+      pool.find((v) => /(Natural|Neural|Online|Aria|Jenny|Sonia|Samantha|Ava|Allison|Google US English|Google UK English Female|Karen|Moira)/i.test(v.name)) ||
+      pool.find((v) => /female/i.test(v.name)) ||
       pool[0] ||
       null;
 
-    // Nod CABAL: cold deep synthetic/male voice
     this._evaVoiceNod =
-      pool.find((v) => /(Daniel|Alex|David|Fred|Google UK English Male|Microsoft Guy|Microsoft Mark)/i.test(v.name)) ||
-      pool[pool.length - 1] ||
+      pool.find((v) => /(Natural|Neural|Online).*(Guy|Ryan|Andrew|Brian|Christopher|Eric|Steffan)/i.test(v.name)) ||
+      pool.find((v) => /(Daniel|Guy|Ryan|Google UK English Male|Alex|Oliver|Arthur|Microsoft Mark)/i.test(v.name)) ||
       this._evaVoiceGdi;
   }
 
-  _playRadioSquelch(faction = this.faction, isBark = false) {
-    if (!this.ready || !this.ctx || !this.voiceGain || this.muted || this.paused) return;
-    if (this.volumes.voice <= 0.01) return;
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
-    const isNod = faction === 'nod';
-    // Brief subtle military radio push-to-talk squelch click routed through voiceGain
-    this._noise({
-      buf: 'white',
-      dur: isBark ? 0.032 : 0.045,
-      f0: isNod ? 1750 : 2700,
-      f1: isNod ? 720 : 1250,
-      type: 'bandpass',
-      q: isBark ? 3.2 : 2.6,
-      gain: isBark ? 0.065 : 0.085,
-      dest: this.voiceGain,
-      rev: 0,
-    });
-    this._osc({
-      type: 'triangle',
-      f0: isNod ? 920 : 1380,
-      f1: isNod ? 640 : 1020,
-      dur: 0.022,
-      gain: isBark ? 0.042 : 0.055,
-      dest: this.voiceGain,
-      rev: 0,
-    });
-  }
-
-  speak(text, faction = this.faction, dedupKey = text, minGapSec = 4.2) {
+  speak(text, faction = this.faction, dedupKey = text, minGapSec = 4.5) {
     if (!text || this.muted || !this.voiceEnabled || this.paused) return;
     if (this.volumes.voice <= 0.01) return;
+
+    // Default OFF: players hear crisp studio EVA stingers unless they explicitly enable Browser TTS in Settings!
+    if (!this.evaSpeech) return;
     if (typeof speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') return;
 
     const now = nowSec();
@@ -1499,7 +2207,7 @@ export class AudioEngine {
     if (this._lastSpeakKey[key] !== undefined && now - this._lastSpeakKey[key] < minGapSec) {
       return;
     }
-    if (now - this._lastSpeakAny < 1.35) {
+    if (now - this._lastSpeakAny < 1.6) {
       return;
     }
 
@@ -1510,24 +2218,23 @@ export class AudioEngine {
       if (!this._voicesLoaded) this._pickVoices();
       const fac = faction === 'nod' ? 'nod' : 'gdi';
 
-      // Subtle tactical radio squelch chirp right before transmission (routed through voiceGain)
-      this._playRadioSquelch(fac, false);
-
       if (speechSynthesis.speaking) {
         speechSynthesis.cancel();
       }
       const utter = new SpeechSynthesisUtterance(String(text));
       const vScale = clamp(this.volumes.voice, 0, 1);
+
+      // Keep pitch & rate natural so selected voices sound crisp and human, never robotic
       if (fac === 'nod') {
         if (this._evaVoiceNod) utter.voice = this._evaVoiceNod;
-        utter.rate = 0.94;
-        utter.pitch = 0.68;
-        utter.volume = clamp(0.86 * vScale, 0, 1);
+        utter.rate = 0.96;
+        utter.pitch = 0.88;
+        utter.volume = clamp(0.84 * vScale, 0, 1);
       } else {
         if (this._evaVoiceGdi) utter.voice = this._evaVoiceGdi;
-        utter.rate = 1.08;
-        utter.pitch = 1.02;
-        utter.volume = clamp(0.84 * vScale, 0, 1);
+        utter.rate = 1.04;
+        utter.pitch = 1.0;
+        utter.volume = clamp(0.82 * vScale, 0, 1);
       }
       speechSynthesis.speak(utter);
     } catch (_err) {
@@ -1536,72 +2243,7 @@ export class AudioEngine {
   }
 
   // --------------------------------------------------------------------------
-  // Tactical Unit Voice Barks (C&C 3 Radio Callouts, Rate-Limited ~1.6s)
-  // --------------------------------------------------------------------------
-  playBark(faction, unitType, action = 'select') {
-    if (this.muted || !this.voiceEnabled || this.paused) return;
-    if (this.volumes.voice <= 0.01) return;
-
-    const now = nowSec();
-    if (now - this._lastBarkAt < BARK_COOLDOWN_SEC) return;
-    // Do not interrupt a high-priority EVA/CABAL transmission that just started
-    if (now - this._lastSpeakAny < 1.1) return;
-
-    const fac = faction === 'nod' || (typeof unitType === 'string' && unitType.startsWith('nod_')) ? 'nod' : 'gdi';
-    const act = action === 'move' || action === 'attack' || action === 'ability' ? action : 'select';
-
-    const unitEntry = (unitType && UNIT_BARKS[unitType]) || UNIT_BARKS[fac === 'nod' ? '_nod' : '_gdi'];
-    const lines = (unitEntry && unitEntry[act]) || (unitEntry && unitEntry.select) || UNIT_BARKS[fac === 'nod' ? '_nod' : '_gdi'].select;
-    if (!lines || lines.length === 0) return;
-
-    const cursorKey = `${unitType || fac}:${act}`;
-    const idx = (this._barkCursor[cursorKey] || 0) % lines.length;
-    this._barkCursor[cursorKey] = idx + 1;
-    const line = lines[idx];
-
-    this._lastBarkAt = now;
-
-    // Brief subtle radio-squelch click before the bark (routed through voiceGain)
-    this._playRadioSquelch(fac, true);
-
-    if (typeof speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') return;
-    try {
-      if (!this._voicesLoaded) this._pickVoices();
-      if (speechSynthesis.speaking) {
-        speechSynthesis.cancel();
-      }
-      const utter = new SpeechSynthesisUtterance(line);
-      const vScale = clamp(this.volumes.voice, 0, 1);
-
-      // Subtle vocal character tuning per unit weight & faction
-      const ut = String(unitType || '');
-      const isHeavyWalker = /mammoth|marv|jugg|avatar|redeemer|mcv/i.test(ut);
-      const isAir = /orca|firehawk|venom|vertigo/i.test(ut);
-      const isStealth = /stealth|shadow|sniper|commando/i.test(ut);
-
-      if (fac === 'nod') {
-        if (this._evaVoiceNod) utter.voice = this._evaVoiceNod;
-        utter.pitch = isHeavyWalker ? 0.62 : isStealth ? 0.78 : isAir ? 0.88 : 0.76;
-        utter.rate = isAir ? 1.12 : isHeavyWalker ? 0.90 : 1.02;
-        utter.volume = clamp(0.80 * vScale, 0, 1);
-      } else {
-        if (this._evaVoiceNod && (isHeavyWalker || /rifle|missile|grenadier|zone|predator/i.test(ut))) {
-          utter.voice = this._evaVoiceNod;
-        } else if (this._evaVoiceGdi) {
-          utter.voice = this._evaVoiceGdi;
-        }
-        utter.pitch = isHeavyWalker ? 0.72 : isAir ? 1.06 : isStealth ? 0.92 : 0.96;
-        utter.rate = isAir ? 1.15 : isHeavyWalker ? 0.93 : 1.08;
-        utter.volume = clamp(0.78 * vScale, 0, 1);
-      }
-      speechSynthesis.speak(utter);
-    } catch (_err) {
-      // Safely ignore speech synthesis browser restrictions
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // Dynamic Layered C&C 3 Soundtrack Sequencer & Combat Crossfade
+  // DYNAMIC LAYERED C&C 3 SOUNDTRACK SEQUENCER & COMBAT CROSSFADE
   // --------------------------------------------------------------------------
   _boostCombat(amount) {
     this.combatHeat = clamp(this.combatHeat + amount, 0, 1);
@@ -1616,12 +2258,10 @@ export class AudioEngine {
     // Track quiet time & smoothly crossfade combat layer back down after ~10s of quiet
     this.quietTimer += clampedDt;
     if (this.quietTimer < 10.0) {
-      // Hold heat firmly during active skirmishes, with gentle bleed after 4s of lull
       if (this.quietTimer > 4.0) {
         this.combatHeat = Math.max(0.25, this.combatHeat - clampedDt * 0.055);
       }
     } else {
-      // Smoothly crossfade combat layer down after 10s of quiet
       this.combatHeat = damp(this.combatHeat, 0, 0.45, clampedDt);
       if (this.combatHeat < 0.01) this.combatHeat = 0;
     }
@@ -1633,14 +2273,14 @@ export class AudioEngine {
     const t = this.ctx.currentTime;
     const ci = this.combatIntensity;
     if (this.reconBus && this.combatBus) {
-      this.reconBus.gain.setTargetAtTime(lerp(0.92, 0.34, ci), t, 0.12);
-      this.combatBus.gain.setTargetAtTime(Math.max(0.0001, ci), t, 0.12);
+      this.reconBus.gain.setTargetAtTime(lerp(0.92, 0.34, ci), t, 0.14);
+      this.combatBus.gain.setTargetAtTime(Math.max(0.0001, ci), t, 0.14);
     }
 
     // Advance 16th-note industrial step sequencer
     const tr = SOUNDTRACKS[this.faction] || SOUNDTRACKS.gdi;
     const bpm = lerp(tr.bpmCalm, tr.bpmCombat, ci);
-    const stepDur = 60 / bpm / 4; // 16th note duration in seconds
+    const stepDur = 60 / bpm / 4;
 
     this._stepTimer -= clampedDt;
     if (this._stepTimer <= 0) {
@@ -1659,139 +2299,203 @@ export class AudioEngine {
     const isNod = this.faction === 'nod';
 
     // --------------------------------------------------------
-    // LAYER 1: RECON / AMBIENT (Arpeggio Pulse & Radar Sonar)
+    // LAYER 1: RECON / AMBIENT (Atmospheric Synth Strings/Pads + Dark Pulse)
     // --------------------------------------------------------
+    // Lush dark synth strings pad swell on every 2nd bar during recon
+    if (step === 0 && bar % 2 === 0 && ci < 0.72) {
+      const padAmp = 0.048 * (1 - ci * 0.65);
+      const chord = tr.dronePadChord;
+      for (let i = 0; i < chord.length; i++) {
+        this._osc({
+          type: 'sawtooth',
+          f0: chord[i],
+          f1: chord[i] * 0.998,
+          dur: stepDur * 26,
+          gain: padAmp,
+          dest: this.reconBus,
+          rev: 0.62,
+          attack: 0.45,
+          detune: i % 2 === 0 ? -7 : 7,
+          filterType: 'lowpass',
+          filterF0: isNod ? 560 : 720,
+          filterF1: 280,
+          filterQ: 1.2,
+        });
+      }
+    }
+
+    // Warm dark recon arpeggio pulse
     const arpFreq = tr.arp[step];
     if (arpFreq > 0) {
       const arpAccent = step % 4 === 0 ? 1.0 : 0.62;
       this._osc({
         type: isNod ? 'sawtooth' : 'triangle',
         f0: arpFreq,
-        f1: arpFreq * 0.996,
+        f1: arpFreq,
         dur: stepDur * 1.35,
-        gain: 0.085 * arpAccent,
+        gain: 0.08 * arpAccent,
         dest: this.reconBus,
-        rev: 0.35,
-        attack: 0.01,
+        rev: 0.36,
+        attack: 0.012,
         filterType: 'lowpass',
-        filterF0: isNod ? 920 : 1280,
+        filterF0: isNod ? 820 : 1080,
         filterF1: 280,
-        filterQ: isNod ? 3.8 : 2.2,
+        filterQ: isNod ? 2.4 : 1.6,
       });
     }
 
-    // Subtle radar sonar pings on sparse downbeats during Recon
-    if (step === 0 && bar % 2 === 1 && ci < 0.65) {
+    // Sparse atmospheric radar sonar shimmer during Recon
+    if (step === 0 && bar % 2 === 1 && ci < 0.62) {
       const sf = tr.sonarFreqs[(bar >> 1) % tr.sonarFreqs.length];
       this._osc({
         type: 'sine',
         f0: sf,
         f1: sf,
-        dur: 0.55,
-        gain: 0.048 * (1 - ci * 0.7),
+        dur: 0.62,
+        gain: 0.042 * (1 - ci * 0.7),
         dest: this.reconBus,
         rev: 0.72,
+        attack: 0.012,
+      });
+    }
+
+    // Subtle deep recon heartbeat sub-thump
+    if ((step === 0 || step === 8) && ci < 0.55) {
+      this._osc({
+        type: 'sine',
+        f0: 66,
+        f1: 34,
+        dur: 0.22,
+        gain: 0.14 * (1 - ci * 0.5),
+        dest: this.reconBus,
+        rev: 0.14,
         attack: 0.008,
       });
     }
 
-    // Low recon heartbeat thump every half-bar
-    if ((step === 0 || step === 8) && ci < 0.55) {
-      this._osc({
-        type: 'sine',
-        f0: 64,
-        f1: 28,
-        dur: 0.20,
-        gain: 0.14 * (1 - ci * 0.5),
-        dest: this.reconBus,
-        rev: 0.15,
-      });
-    }
-
     // --------------------------------------------------------
-    // LAYER 2: COMBAT (Distorted Synth-Rock Bass, Industrial Drums, Brassy Stabs)
+    // LAYER 2: COMBAT GROOVE (Warm Analog Bass, Punchy Drums, Orchestral-Synth Brass)
     // --------------------------------------------------------
     if (ci < 0.03) return;
 
-    // 1) Punchy Distorted Synth-Rock / Industrial-Metal Bassline
+    // 1) Warm Analog-Modeled Palm-Muted Driving Bass Riff (cutoff 450-1100Hz — gritty, NEVER harsh!)
     const bassFreq = tr.bass[step];
     if (bassFreq > 0) {
-      const accent = step % 4 === 0 ? 1.0 : 0.72;
+      const isAccent = step % 4 === 0;
+      const accent = isAccent ? 1.0 : 0.74;
+      const fStart = isAccent ? (isNod ? 1080 : 960) : (isNod ? 720 : 620);
+      const fEnd = isAccent ? 320 : 250;
+
       this._osc({
         type: 'sawtooth',
         f0: bassFreq,
-        f1: bassFreq * 0.992,
-        dur: stepDur * 1.12,
-        gain: 0.24 * accent,
+        f1: bassFreq,
+        dur: stepDur * 1.08,
+        gain: 0.23 * accent,
         dest: this.combatBus,
-        rev: 0.12,
+        rev: 0.10,
         attack: 0.005,
-        dist: isNod ? this.curveMetal : this.curveHard,
+        detune: -5,
+        dist: this.curveTape,
         filterType: 'lowpass',
-        filterF0: isNod ? 1450 : 1200,
-        filterF1: 220,
-        filterQ: isNod ? 3.5 : 2.6,
+        filterF0: fStart,
+        filterF1: fEnd,
+        filterQ: isNod ? 2.6 : 2.1,
       });
-      // Sub-octave weight on accented downbeats
-      if (step % 4 === 0) {
+      // Slight detuned analog double for studio width & thickness
+      this._osc({
+        type: 'sawtooth',
+        f0: bassFreq,
+        f1: bassFreq,
+        dur: stepDur * 1.02,
+        gain: 0.11 * accent,
+        dest: this.combatBus,
+        attack: 0.006,
+        detune: 6,
+        filterType: 'lowpass',
+        filterF0: fStart * 0.85,
+        filterF1: fEnd,
+        filterQ: 1.6,
+      });
+      // Clean sub-bass sine anchor on accents
+      if (isAccent) {
         this._osc({
           type: 'sine',
           f0: bassFreq,
-          f1: bassFreq * 0.98,
-          dur: stepDur * 1.4,
-          gain: 0.18,
+          f1: bassFreq * 0.99,
+          dur: stepDur * 1.35,
+          gain: 0.20,
           dest: this.combatBus,
+          attack: 0.004,
         });
       }
     }
 
-    // 2) Driving Industrial Drum Kit (Kick / Snare / Hi-Hat / Metallic Clang)
+    // 2) Warm, Punchy Studio Industrial Drum Kit
     const kickVel = tr.kick[step];
     if (kickVel > 0) {
+      // Pitch-enveloped acoustic/808 kick (145->42Hz) + warm tape glue
       this._osc({
         type: 'sine',
-        f0: isNod ? 128 : 112,
-        f1: 30,
-        dur: 0.15,
-        gain: 0.34 * kickVel,
+        f0: isNod ? 148 : 142,
+        f1: 42,
+        dur: 0.165,
+        gain: 0.36 * kickVel,
         dest: this.combatBus,
-        attack: 0.003,
-        dist: this.curveSoft,
+        attack: 0.002,
+        dist: this.curveTape,
       });
-      // Beater click transient so kick cuts through tank fire
+      // Tight beater click transient so kick cuts cleanly through combat
       this._noise({
         buf: 'white',
-        dur: 0.018,
-        f0: 2800,
-        f1: 1100,
+        dur: 0.015,
+        f0: 2600,
+        f1: 950,
         type: 'bandpass',
-        q: 1.5,
-        gain: 0.10 * kickVel,
+        q: 1.4,
+        gain: 0.11 * kickVel,
         dest: this.combatBus,
+        attack: 0.001,
       });
     }
 
     const snareVel = tr.snare[step];
     if (snareVel > 0) {
-      this._noise({
-        buf: 'white',
-        dur: 0.14,
-        f0: isNod ? 2200 : 1850,
-        f1: 420,
-        type: 'bandpass',
-        q: 1.1,
-        gain: 0.26 * snareVel,
-        dest: this.combatBus,
-        rev: 0.32,
-        dist: this.curveSoft,
-      });
+      // Layered tight snare: 200Hz shell body + filtered crisp wire snap
       this._osc({
         type: 'triangle',
-        f0: isNod ? 215 : 190,
-        f1: 95,
-        dur: 0.085,
-        gain: 0.18 * snareVel,
+        f0: isNod ? 210 : 198,
+        f1: 112,
+        dur: 0.09,
+        gain: 0.21 * snareVel,
         dest: this.combatBus,
+        attack: 0.002,
+        dist: this.curveTape,
+      });
+      this._noise({
+        buf: 'pink',
+        dur: 0.14,
+        f0: isNod ? 2100 : 1850,
+        f1: 520,
+        type: 'bandpass',
+        q: 0.95,
+        gain: 0.24 * snareVel,
+        dest: this.combatBus,
+        rev: 0.28,
+        attack: 0.002,
+        dist: this.curveTape,
+      });
+      this._noise({
+        buf: 'white',
+        dur: 0.055,
+        f0: 4200,
+        f1: 1900,
+        type: 'highpass',
+        q: 1.0,
+        gain: 0.10 * snareVel,
+        dest: this.combatBus,
+        rev: 0.22,
+        attack: 0.0015,
       });
     }
 
@@ -1800,80 +2504,93 @@ export class AudioEngine {
       const openHat = step === 14 || step === 7;
       this._noise({
         buf: 'white',
-        dur: openHat ? 0.095 : 0.032,
-        f0: isNod ? 6800 : 5800,
-        f1: 3600,
+        dur: openHat ? 0.095 : 0.028,
+        f0: isNod ? 7400 : 6600,
+        f1: 4200,
         type: 'highpass',
-        q: 1.4,
-        gain: 0.075 * hatVel,
+        q: 1.2,
+        gain: 0.068 * hatVel,
         dest: this.combatBus,
         rev: openHat ? 0.12 : 0,
+        attack: 0.0015,
       });
     }
 
     const clangVel = tr.clang[step];
     if (clangVel > 0 && ci > 0.35 && bar % 2 === 0) {
-      // Iconic C&C metallic industrial anvil hit
-      const baseClang = isNod ? 442 : 495;
+      // Filtered industrial metallic percussive hit (clean metallic shimmer, zero square buzz)
+      const baseClang = isNod ? 415 : 466;
       this._osc({
-        type: 'square',
+        type: 'triangle',
         f0: baseClang,
-        f1: baseClang * 0.96,
-        dur: 0.18,
-        gain: 0.065 * clangVel,
+        f1: baseClang * 0.97,
+        dur: 0.16,
+        gain: 0.07 * clangVel,
         dest: this.combatBus,
-        rev: 0.45,
+        rev: 0.42,
+        attack: 0.002,
         filterType: 'bandpass',
-        filterF0: 1950,
-        filterF1: 1100,
-        filterQ: 4.0,
+        filterF0: 1800,
+        filterF1: 950,
+        filterQ: 3.5,
+      });
+      this._noise({
+        buf: 'white',
+        dur: 0.075,
+        f0: 3200,
+        f1: 1400,
+        type: 'bandpass',
+        q: 4.0,
+        gain: 0.07 * clangVel,
+        dest: this.combatBus,
+        rev: 0.40,
+        attack: 0.002,
       });
     }
 
-    // 3) Aggressive Brassy Lead Stabs (enters strongly when combatIntensity > 0.28)
+    // 3) Warm Brassy Orchestral-Synth Lead Stabs (enters when combatIntensity > 0.28)
     if (ci > 0.28) {
       const leadIdx = (bar % 2) * 16 + step;
       const leadFreq = tr.lead[leadIdx];
       if (leadFreq > 0) {
         const leadAmp = clamp((ci - 0.22) / 0.78, 0.15, 1.0);
-        // Stacked detuned brassy sawtooth + fifth harmonic for monumental war-theme punch
         this._osc({
           type: 'sawtooth',
           f0: leadFreq,
-          f1: leadFreq * 0.996,
+          f1: leadFreq,
           dur: stepDur * 2.1,
-          gain: 0.13 * leadAmp,
+          gain: 0.12 * leadAmp,
           dest: this.combatBus,
-          rev: 0.38,
-          attack: 0.018,
-          detune: -9,
-          dist: this.curveSoft,
+          rev: 0.36,
+          attack: 0.022,
+          detune: -8,
+          dist: this.curveTape,
           filterType: 'lowpass',
-          filterF0: isNod ? 2600 : 3200,
-          filterF1: 520,
-          filterQ: 2.2,
+          filterF0: isNod ? 1750 : 2100,
+          filterF1: 460,
+          filterQ: 1.8,
         });
         this._osc({
           type: 'sawtooth',
-          f0: leadFreq * 1.498, // Power-chord fifth!
-          f1: leadFreq * 1.492,
+          f0: leadFreq * 1.498, // Power-chord fifth harmony
+          f1: leadFreq * 1.498,
           dur: stepDur * 1.85,
-          gain: 0.075 * leadAmp,
+          gain: 0.068 * leadAmp,
           dest: this.combatBus,
           rev: 0.34,
-          attack: 0.02,
-          detune: 9,
+          attack: 0.026,
+          detune: 8,
           filterType: 'lowpass',
-          filterF0: 2400,
-          filterF1: 480,
-          filterQ: 1.8,
+          filterF0: 1650,
+          filterF1: 420,
+          filterQ: 1.5,
         });
       }
     }
   }
 
   // --------------------------------------------------------------------------
-  // Automatic EventBus Wiring
+  // Automatic EventBus Wiring (Full Interface Preserved)
   // --------------------------------------------------------------------------
   _wireBusEvents() {
     if (!this.bus || typeof this.bus.on !== 'function') return;
@@ -1907,7 +2624,14 @@ export class AudioEngine {
     on('weapon:fired', (e) => {
       if (!e) return;
       const wpn = e.wpn || 'gun';
-      const heavy = wpn === 'cannon' || wpn === 'railgun' || wpn === 'obelisk' || wpn === 'sonic' || wpn === 'artillery' || wpn === 'epic' || wpn === 'bomb';
+      const heavy =
+        wpn === 'cannon' ||
+        wpn === 'railgun' ||
+        wpn === 'obelisk' ||
+        wpn === 'sonic' ||
+        wpn === 'artillery' ||
+        wpn === 'epic' ||
+        wpn === 'bomb';
       this._boostCombat(heavy ? 0.24 : 0.14);
       const gain = e.heroic ? 1.14 : 1.0;
       this.play(wpn, e.sx, e.sz, gain);
@@ -2000,7 +2724,7 @@ export class AudioEngine {
 
     on('superweapon:ready', (e) => {
       if (!e || e.team === 0) {
-        this.play('ready', null, null, 1.05);
+        this.play('evaSuperReady', null, null, 1.05);
       }
     });
 
@@ -2063,20 +2787,32 @@ export class AudioEngine {
 
     on('eva:alert', (e) => {
       if (!e) return;
-      // Only play local player's EVA/CABAL comms
       if (e.team !== undefined && e.team !== null && e.team !== 0) return;
 
+      // Always play an iconic musical C&C tactical stinger first
       if (e.sound) {
-        // UI/EVA alerts play centered unless world-specific SFX requested
-        const centered = e.sound === 'alert' || e.sound === 'ready' || e.sound === 'coin' || e.sound === 'cancel' || e.sound === 'click';
-        this.play(e.sound, centered ? null : e.x, centered ? null : e.z, 0.95);
+        const resolved = SFX_ALIASES[e.sound] || e.sound;
+        const centered =
+          resolved === 'alert' ||
+          resolved === 'ready' ||
+          resolved === 'evaOnline' ||
+          resolved === 'evaAlert' ||
+          resolved === 'evaSuperReady' ||
+          resolved === 'evaSuperLaunch' ||
+          resolved === 'coin' ||
+          resolved === 'cancel' ||
+          resolved === 'click' ||
+          resolved === 'capture' ||
+          resolved === 'promote';
+        this.play(resolved, centered ? null : e.x, centered ? null : e.z, 0.95);
       } else if (e.color && /#?(ff|e8|f0|d9|c8)[0-4]/i.test(e.color)) {
-        this.play('alert', null, null, 0.85);
+        this.play('alert', null, null, 0.88);
       } else {
-        this.play('ready', null, null, 0.78);
+        this.play('ready', null, null, 0.82);
       }
 
-      if (e.voice !== false) {
+      // Optional strategic browser speech (only when user explicitly toggles EVA Voice Speech ON)
+      if (e.voice !== false && this.evaSpeech) {
         const line = typeof e.voice === 'string' && e.voice.length > 0 ? e.voice : e.text;
         if (line) {
           this.speak(line, this.faction, e.key || line);

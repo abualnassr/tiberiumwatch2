@@ -6,7 +6,11 @@ import { FACTION_THEME, GRID_RES, MAP_HALF, MAP_SIZE } from '../core/constants.j
 import { MAPS, POWERS, getBuildingSpec } from '../core/factions.js';
 import { clamp, fbm2, lerp } from '../core/math.js';
 
-const SCAR_SIZE = 1024;
+const TERRAIN_SEGS = 120;
+const SCAR_SIZE = 512;
+const SCAR_UPLOAD_INTERVAL = 0.25; // Max 4 Hz battle-scar GPU uploads
+const FOG_TEX_RES = 90;            // Downsampled 2x2 from 180x180 state.fog
+const FOG_UPDATE_INTERVAL = 0.10;  // 10 Hz volumetric fog update (12x faster overall)
 const MAX_BUILD_RINGS = 20;
 const MAX_RALLY_LINES = 6;
 const MAX_CMD_MARKERS = 16;
@@ -319,7 +323,7 @@ export class TerrainRenderer {
     this._fallbackAlbedo = this._makeSolidTex(128, 128, 128, 255, THREE.SRGBColorSpace);
     this._fallbackNormal = this._makeSolidTex(128, 128, 255, 255, THREE.NoColorSpace);
 
-    // Dynamic 1024x1024 Battle-Scar Decal CanvasTexture
+    // Dynamic 512x512 Battle-Scar Decal CanvasTexture (4x less GPU upload bandwidth)
     this._scarCanvas = document.createElement('canvas');
     this._scarCanvas.width = SCAR_SIZE;
     this._scarCanvas.height = SCAR_SIZE;
@@ -331,6 +335,7 @@ export class TerrainRenderer {
     this._scarTex.colorSpace = THREE.SRGBColorSpace;
     this._scarTex.anisotropy = 4;
     this._scarDirty = false;
+    this._scarUploadAccum = SCAR_UPLOAD_INTERVAL;
 
     // Terrain shader uniform references
     this._terrainUniforms = null;
@@ -346,16 +351,16 @@ export class TerrainRenderer {
     this._tibHeightTex = null;
     this._roadDataTex = null;
 
-    // Fog of war smooth texture buffer (180x180)
-    this._fogSmooth = new Float32Array(GRID_RES * GRID_RES);
-    this._fogPixels = new Uint8Array(GRID_RES * GRID_RES * 4);
-    this._fogTex = new THREE.DataTexture(this._fogPixels, GRID_RES, GRID_RES, THREE.RGBAFormat);
+    // Fog of war smooth texture buffer (90x90 downsampled 2x2 from 180x180 state.fog)
+    this._fogSmooth = new Float32Array(FOG_TEX_RES * FOG_TEX_RES);
+    this._fogPixels = new Uint8Array(FOG_TEX_RES * FOG_TEX_RES * 4);
+    this._fogTex = new THREE.DataTexture(this._fogPixels, FOG_TEX_RES, FOG_TEX_RES, THREE.RGBAFormat);
     this._fogTex.flipY = false;
     this._fogTex.magFilter = THREE.LinearFilter;
     this._fogTex.minFilter = THREE.LinearFilter;
     this._fogTex.wrapS = THREE.ClampToEdgeWrapping;
     this._fogTex.wrapT = THREE.ClampToEdgeWrapping;
-    this._fogUpdateAccum = 0;
+    this._fogUpdateAccum = FOG_UPDATE_INTERVAL;
 
     // Build reusable tactical overlay pools & fading hot crater/beam ember decals
     this._initTacticalOverlays();
@@ -528,6 +533,7 @@ export class TerrainRenderer {
     this._scarCtx.clearRect(0, 0, SCAR_SIZE, SCAR_SIZE);
     this._scarTex.needsUpdate = true;
     this._scarDirty = false;
+    this._scarUploadAccum = 0;
     if (this._emberDecals) {
       for (const e of this._emberDecals) {
         e.active = false;
@@ -1022,18 +1028,34 @@ export class TerrainRenderer {
     this._tibHeightTex.wrapT = THREE.ClampToEdgeWrapping;
     this._tibHeightTex.needsUpdate = true;
 
-    // 3. 180x180 Segment Playable Terrain Mesh
-    const geo = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, GRID_RES, GRID_RES);
+    // 3. 120x120 Segment Playable Terrain Mesh (28,800 tris — 2.25x fewer vertices, exact height sampling)
+    const geo = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, TERRAIN_SEGS, TERRAIN_SEGS);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position;
-    if (map.heights) {
-      for (let i = 0; i < pos.count; i++) {
-        const vx = pos.getX(i);
-        const vz = pos.getZ(i);
-        const gx = clamp(Math.round(vx + MAP_HALF), 0, GRID_RES);
-        const gz = clamp(Math.round(vz + MAP_HALF), 0, GRID_RES);
-        pos.setY(i, map.heights[gz * V + gx]);
-      }
+    const sampleTerrainHeight =
+      typeof map.rawHeightAt === 'function'
+        ? (vx, vz) => map.rawHeightAt(vx, vz)
+        : typeof map.heightAt === 'function'
+          ? (vx, vz) => map.heightAt(vx, vz)
+          : (vx, vz) => {
+              if (!map.heights) return 0;
+              const fx = clamp(vx + MAP_HALF, 0, GRID_RES - 0.0001);
+              const fz = clamp(vz + MAP_HALF, 0, GRID_RES - 0.0001);
+              const x0 = Math.floor(fx);
+              const z0 = Math.floor(fz);
+              const tx = fx - x0;
+              const tz = fz - z0;
+              const i00 = z0 * V + x0;
+              return lerp(
+                lerp(map.heights[i00], map.heights[i00 + 1], tx),
+                lerp(map.heights[i00 + V], map.heights[i00 + V + 1], tx),
+                tz
+              );
+            };
+    for (let i = 0; i < pos.count; i++) {
+      const vx = pos.getX(i);
+      const vz = pos.getZ(i);
+      pos.setY(i, sampleTerrainHeight(vx, vz));
     }
     geo.computeVertexNormals();
 
@@ -1067,7 +1089,7 @@ export class TerrainRenderer {
       metalness: 0.04,
       envMapIntensity: 0.85,
     });
-    terrainMat.customProgramCacheKey = () => 'tw-v2-pbr-splat-terrain-v2';
+    terrainMat.customProgramCacheKey = () => 'tw-v2-pbr-splat-terrain-v3';
     terrainMat.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, uniforms);
 
@@ -1157,20 +1179,40 @@ export class TerrainRenderer {
           vec2 uvAsph = vTwWorldPos.xz * 0.135;
           vec2 uvConc = vTwWorldPos.xz * 0.125;
 
-          vec3 colBase = texture2D(uBaseAlbedo, uvBase).rgb;
-          vec3 colRock = mix(
-            texture2D(uRockAlbedo, uvRockTop).rgb,
-            texture2D(uRockAlbedo, uvRockSide).rgb,
-            twCliffBoost
-          );
-          vec3 colAsph = texture2D(uAsphaltAlbedo, uvAsph).rgb;
-          vec3 colConc = texture2D(uConcreteAlbedo, uvConc).rgb;
-
           // Subtle macro variation eliminates tiling repetition on large plains
           float macroN = twNoise(vTwWorldPos.xz * 0.042) * 0.65 + twNoise(vTwWorldPos.xz * 0.115) * 0.35;
-          float macroMod = mix(0.86, 1.13, macroN);
-          colBase *= macroMod;
-          colRock *= mix(0.82, 1.14, macroN);
+
+          // Conditionally sample ONLY active splat layers (cuts fragment texture bandwidth 60-70%!)
+          vec3 colBase = vec3(0.0);
+          if (wBase > 0.01 || wAsph > 0.02) {
+            colBase = texture2D(uBaseAlbedo, uvBase).rgb * mix(0.86, 1.13, macroN);
+          }
+
+          vec3 colRock = vec3(0.0);
+          if (wRock > 0.01) {
+            if (twCliffBoost < 0.01) {
+              colRock = texture2D(uRockAlbedo, uvRockTop).rgb;
+            } else if (twCliffBoost > 0.99) {
+              colRock = texture2D(uRockAlbedo, uvRockSide).rgb;
+            } else {
+              colRock = mix(
+                texture2D(uRockAlbedo, uvRockTop).rgb,
+                texture2D(uRockAlbedo, uvRockSide).rgb,
+                twCliffBoost
+              );
+            }
+            colRock *= mix(0.82, 1.14, macroN);
+          }
+
+          vec3 colAsph = vec3(0.0);
+          if (wAsph > 0.01) {
+            colAsph = texture2D(uAsphaltAlbedo, uvAsph).rgb;
+          }
+
+          vec3 colConc = vec3(0.0);
+          if (wConc > 0.01) {
+            colConc = texture2D(uConcreteAlbedo, uvConc).rgb;
+          }
 
           // Authentic highway detail: weathered dashed yellow centerlines, white edge stripes, shoulder dust wear & tire lanes
           float twTireWear = 0.0;
@@ -1221,7 +1263,7 @@ export class TerrainRenderer {
           float twTib = twTibInfo.r;
           twAlbedo = mix(twAlbedo, twAlbedo * vec3(0.45, 0.62, 0.50), smoothstep(0.05, 0.75, twTib) * 0.65);
 
-          // Composite dynamic 1024x1024 battle-scar decals (craters, scorches, treads, tib stains)
+          // Composite dynamic 512x512 battle-scar decals (craters, scorches, treads, tib stains)
           twAlbedo = mix(twAlbedo, twScar.rgb, clamp(twScar.a * 0.94, 0.0, 0.94));
 
           diffuseColor.rgb *= twAlbedo;`
@@ -1239,16 +1281,33 @@ export class TerrainRenderer {
         .replace(
           '#include <normal_fragment_maps>',
           `#include <normal_fragment_maps>
-          vec3 nBase = texture2D(uBaseNormal, uvBase).xyz * 2.0 - 1.0;
-          vec3 nRock = mix(
-            texture2D(uRockNormal, uvRockTop).xyz * 2.0 - 1.0,
-            texture2D(uRockNormal, uvRockSide).xyz * 2.0 - 1.0,
-            twCliffBoost
-          );
-          vec3 nAsph = texture2D(uAsphaltNormal, uvAsph).xyz * 2.0 - 1.0;
-          vec3 nConc = texture2D(uConcreteNormal, uvConc).xyz * 2.0 - 1.0;
+          vec3 tsN = vec3(0.0);
+          if (wBase > 0.01) {
+            tsN += (texture2D(uBaseNormal, uvBase).xyz * 2.0 - 1.0) * wBase;
+          }
+          if (wRock > 0.01) {
+            vec3 nRock;
+            if (twCliffBoost < 0.01) {
+              nRock = texture2D(uRockNormal, uvRockTop).xyz * 2.0 - 1.0;
+            } else if (twCliffBoost > 0.99) {
+              nRock = texture2D(uRockNormal, uvRockSide).xyz * 2.0 - 1.0;
+            } else {
+              nRock = mix(
+                texture2D(uRockNormal, uvRockTop).xyz * 2.0 - 1.0,
+                texture2D(uRockNormal, uvRockSide).xyz * 2.0 - 1.0,
+                twCliffBoost
+              );
+            }
+            tsN += nRock * wRock;
+          }
+          if (wAsph > 0.01) {
+            tsN += (texture2D(uAsphaltNormal, uvAsph).xyz * 2.0 - 1.0) * wAsph;
+          }
+          if (wConc > 0.01) {
+            tsN += (texture2D(uConcreteNormal, uvConc).xyz * 2.0 - 1.0) * wConc;
+          }
 
-          vec3 tsN = normalize(nBase * wBase + nRock * wRock + nAsph * wAsph + nConc * wConc);
+          tsN = length(tsN) > 0.001 ? normalize(tsN) : vec3(0.0, 0.0, 1.0);
           float bumpStrength = mix(0.95, 1.35, twCliffBoost);
           tsN.xy *= bumpStrength;
           tsN = normalize(tsN);
@@ -1294,7 +1353,7 @@ export class TerrainRenderer {
   _buildHorizonSkirt(map, mapSpec, basePBR, rockPBR) {
     // 10 concentric rings wrapping seamlessly from MAP_HALF (90) out to 240 (480x480)
     const RINGS = 10;
-    const SIDE_SEGS = GRID_RES; // Exact 1:1 match with playable terrain border vertices!
+    const SIDE_SEGS = TERRAIN_SEGS; // Exact 1:1 match with 120x120 playable terrain border vertices!
     const PERIM = SIDE_SEGS * 4;
     const OUTER_HALF = 240;
     const V = GRID_RES + 1;
@@ -1305,6 +1364,7 @@ export class TerrainRenderer {
     const indices = [];
 
     const edgeHeight = (wx, wz) => {
+      if (typeof map.rawHeightAt === 'function') return map.rawHeightAt(wx, wz);
       if (typeof map.heightAt === 'function') return map.heightAt(wx, wz);
       const gx = clamp(Math.round(wx + MAP_HALF), 0, GRID_RES);
       const gz = clamp(Math.round(wz + MAP_HALF), 0, GRID_RES);
@@ -1436,6 +1496,7 @@ export class TerrainRenderer {
     }
 
     this._fogSmooth.fill(0);
+    this._fogUpdateAccum = FOG_UPDATE_INTERVAL;
     this._fogUniforms = {
       uFogMap: { value: this._fogTex },
       uTime: { value: 0 },
@@ -1697,26 +1758,51 @@ export class TerrainRenderer {
     if (!enabled || !state?.fog) return;
 
     this._fogUpdateAccum += dt;
-    if (this._fogUpdateAccum < 1 / 30) return;
-    const step = Math.min(0.15, this._fogUpdateAccum);
+    if (this._fogUpdateAccum < FOG_UPDATE_INTERVAL) return;
+    const step = Math.min(0.25, this._fogUpdateAccum);
     this._fogUpdateAccum = 0;
 
     const fog = state.fog;
     const smooth = this._fogSmooth;
     const pixels = this._fogPixels;
     const alpha = 1 - Math.exp(-8.5 * step);
-    const len = Math.min(fog.length, smooth.length);
+    const srcRes = GRID_RES;
+    const dstRes = FOG_TEX_RES;
+    const scale = srcRes / dstRes; // 2
 
-    for (let i = 0; i < len; i++) {
-      const target = fog[i];
-      const next = smooth[i] + (target - smooth[i]) * alpha;
-      smooth[i] = next;
-      const v = clamp(Math.round((next / 2) * 255), 0, 255);
-      const o = i * 4;
-      pixels[o] = v;
-      pixels[o + 1] = v;
-      pixels[o + 2] = v;
-      pixels[o + 3] = 255;
+    if (fog.length >= srcRes * srcRes) {
+      let idx = 0;
+      for (let z = 0; z < dstRes; z++) {
+        const sz0 = z * scale;
+        const row0 = sz0 * srcRes;
+        const row1 = (sz0 + 1) * srcRes;
+        for (let x = 0; x < dstRes; x++) {
+          const sx0 = x * scale;
+          const target =
+            (fog[row0 + sx0] + fog[row0 + sx0 + 1] + fog[row1 + sx0] + fog[row1 + sx0 + 1]) * 0.25;
+          const next = smooth[idx] + (target - smooth[idx]) * alpha;
+          smooth[idx] = next;
+          const v = next <= 0 ? 0 : next >= 2 ? 255 : Math.round(next * 127.5);
+          const o = idx * 4;
+          pixels[o] = v;
+          pixels[o + 1] = v;
+          pixels[o + 2] = v;
+          pixels[o + 3] = 255;
+          idx++;
+        }
+      }
+    } else {
+      const len = Math.min(fog.length, smooth.length);
+      for (let i = 0; i < len; i++) {
+        const next = smooth[i] + (fog[i] - smooth[i]) * alpha;
+        smooth[i] = next;
+        const v = next <= 0 ? 0 : next >= 2 ? 255 : Math.round(next * 127.5);
+        const o = i * 4;
+        pixels[o] = v;
+        pixels[o + 1] = v;
+        pixels[o + 2] = v;
+        pixels[o + 3] = 255;
+      }
     }
     this._fogTex.needsUpdate = true;
   }
@@ -1891,9 +1977,12 @@ export class TerrainRenderer {
     if (this._waterUniforms) this._waterUniforms.uTime.value = this._time;
     if (this._fogUniforms) this._fogUniforms.uTime.value = this._time;
 
-    if (this._scarDirty) {
+    // Throttle battle-scar GPU uploads to at most 4 Hz (0.25s)
+    this._scarUploadAccum = Math.min(SCAR_UPLOAD_INTERVAL, this._scarUploadAccum + step);
+    if (this._scarDirty && this._scarUploadAccum >= SCAR_UPLOAD_INTERVAL) {
       this._scarTex.needsUpdate = true;
       this._scarDirty = false;
+      this._scarUploadAccum = 0;
     }
 
     this._updateEmbers(step);

@@ -163,6 +163,8 @@ export class HUDController {
     this._powerBarFaction = '';
     this._upgBarFaction = '';
     this._selSignature = '';
+    this._lastSelStripHtml = '';
+    this._lastActionRowHtml = '';
     this._alerts = [];
     this._pings = [];
     this._transmitTimer = 0;
@@ -921,9 +923,72 @@ export class HUDController {
       } catch (_err) {}
     } else {
       try {
-        localStorage.setItem('tw2_audio_v1', JSON.stringify(next));
+        const evaSpeech = this._readEvaSpeech();
+        localStorage.setItem('tw2_audio_v1', JSON.stringify({ ...next, evaSpeech }));
       } catch (_err) {}
     }
+    return next;
+  }
+
+  _readEvaSpeech() {
+    if (typeof this.callbacks.getEvaSpeech === 'function') {
+      try {
+        return !!this.callbacks.getEvaSpeech();
+      } catch (_err) {}
+    }
+    try {
+      const raw = localStorage.getItem('tw2_audio_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.evaSpeech === 'boolean') return parsed.evaSpeech;
+      }
+    } catch (_err) {}
+    return false;
+  }
+
+  _writeEvaSpeech(enabled) {
+    const next = !!enabled;
+    if (typeof this.callbacks.onSetEvaSpeech === 'function') {
+      try {
+        const res = this.callbacks.onSetEvaSpeech(next);
+        if (typeof res === 'boolean') return res;
+      } catch (_err) {}
+    } else {
+      try {
+        const vols = this._readVolumes();
+        localStorage.setItem('tw2_audio_v1', JSON.stringify({ ...vols, evaSpeech: next }));
+      } catch (_err) {}
+    }
+    return next;
+  }
+
+  _readQuality() {
+    const valid = (v) => (v === 'low' || v === 'medium' || v === 'high' ? v : null);
+    if (typeof this.callbacks.getQuality === 'function') {
+      try {
+        const res = valid(String(this.callbacks.getQuality() || '').toLowerCase());
+        if (res) return res;
+      } catch (_err) {}
+    }
+    try {
+      const raw = localStorage.getItem('tw2_quality_v1');
+      const res = valid(String(raw || '').toLowerCase());
+      if (res) return res;
+    } catch (_err) {}
+    return 'high';
+  }
+
+  _writeQuality(level) {
+    const next = level === 'low' || level === 'medium' ? level : 'high';
+    if (typeof this.callbacks.onSetQuality === 'function') {
+      try {
+        const res = this.callbacks.onSetQuality(next);
+        if (res === 'low' || res === 'medium' || res === 'high') return res;
+      } catch (_err) {}
+    }
+    try {
+      localStorage.setItem('tw2_quality_v1', next);
+    } catch (_err) {}
     return next;
   }
 
@@ -972,6 +1037,8 @@ export class HUDController {
 
   _renderSettingsModal() {
     const vols = this._readVolumes();
+    const evaSpeech = this._readEvaSpeech();
+    const quality = this._readQuality();
     const sets = this._readSettings();
     const scheme = this.state.controlScheme || 'modern';
 
@@ -1009,7 +1076,7 @@ export class HUDController {
         </div>
 
         <div class="tw-settings-body">
-          <!-- Left Column: Audio Mixer + Controls & Camera -->
+          <!-- Left Column: Audio Mixer + Controls & Graphics -->
           <div class="tw-settings-col">
             <section class="tw-settings-section">
               <div class="tw-settings-sec-hdr">${escapeHtml(t('secAudio'))}</div>
@@ -1037,10 +1104,26 @@ export class HUDController {
                 </div>
                 <input class="tw-range" type="range" min="0" max="100" step="1" value="${Math.round(vols.voice * 100)}" data-vol="voice" />
               </label>
+
+              <div class="tw-setting-block tw-eva-toggle-block">
+                <div class="tw-setting-label">${escapeHtml(t('evaSpeechLabel'))}</div>
+                <button class="tw-toggle-pill tw-eva-toggle ${evaSpeech ? 'active' : ''}" data-set-eva-speech="1" aria-pressed="${evaSpeech ? 'true' : 'false'}">
+                  ${escapeHtml(evaSpeech ? t('evaSpeechOn') : t('evaSpeechOff'))}
+                </button>
+              </div>
             </section>
 
             <section class="tw-settings-section">
               <div class="tw-settings-sec-hdr">${escapeHtml(t('secControls'))}</div>
+
+              <div class="tw-setting-block">
+                <div class="tw-setting-label">${escapeHtml(t('graphicsQuality'))}</div>
+                <div class="tw-seg-row tw-seg-row-3">
+                  <button class="tw-seg-btn ${quality === 'low' ? 'active' : ''}" data-set-quality="low">${escapeHtml(t('qualLow'))}</button>
+                  <button class="tw-seg-btn ${quality === 'medium' ? 'active' : ''}" data-set-quality="medium">${escapeHtml(t('qualMedium'))}</button>
+                  <button class="tw-seg-btn ${quality === 'high' ? 'active' : ''}" data-set-quality="high">${escapeHtml(t('qualHigh'))}</button>
+                </div>
+              </div>
 
               <div class="tw-setting-block">
                 <div class="tw-setting-label">${escapeHtml(t('controls'))}</div>
@@ -1109,6 +1192,22 @@ export class HUDController {
       if (e.target.closest('[data-set-lang]')) {
         setLang(getLang() === 'en' ? 'ar' : 'en');
         this.refreshLanguage();
+        return;
+      }
+      const evaBtn = e.target.closest('[data-set-eva-speech]');
+      if (evaBtn) {
+        const nextEva = this._writeEvaSpeech(!this._readEvaSpeech());
+        evaBtn.classList.toggle('active', nextEva);
+        evaBtn.setAttribute('aria-pressed', nextEva ? 'true' : 'false');
+        evaBtn.textContent = nextEva ? t('evaSpeechOn') : t('evaSpeechOff');
+        return;
+      }
+      const qualBtn = e.target.closest('[data-set-quality]');
+      if (qualBtn) {
+        const nextQual = this._writeQuality(qualBtn.dataset.setQuality);
+        modal.querySelectorAll('[data-set-quality]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.setQuality === nextQual);
+        });
         return;
       }
       const schemeBtn = e.target.closest('[data-set-scheme]');
@@ -1209,16 +1308,16 @@ export class HUDController {
       }
     }
 
-    // 30 Hz live radar canvas redraw
+    // 12 Hz live radar canvas redraw (2.5x lower Canvas 2D overhead, still silky smooth)
     this._radarAccum += safeDt;
-    if (this._radarAccum >= 1 / 30) {
+    if (this._radarAccum >= 1 / 12) {
       this._radarAccum = 0;
       this._renderRadar();
     }
 
-    // ~12 Hz throttled DOM reconciliation (zero layout thrashing!)
+    // 8 Hz throttled periodic DOM reconciliation (instant updates remain on clicks & selection)
     this._domAccum += safeDt;
-    if (this._domAccum >= 0.08) {
+    if (this._domAccum >= 1 / 8) {
       this._domAccum = 0;
       this._syncEconomyAndPower();
       this._syncClockAndModeBanner();
@@ -2057,7 +2156,10 @@ export class HUDController {
         </div>
       `;
     }).join('');
-    this.els.selStrip.innerHTML = cardHtml;
+    if (cardHtml !== this._lastSelStripHtml) {
+      this._lastSelStripHtml = cardHtml;
+      this.els.selStrip.innerHTML = cardHtml;
+    }
 
     // Stance row (only for friendly units)
     const showStances = units.length > 0;
@@ -2110,7 +2212,7 @@ export class HUDController {
       actions.push({ cmd: 'evacGarrison', label: 'EVACUATE', special: true });
     }
 
-    this.els.actionRow.innerHTML = actions.map((a) => `
+    const actionHtml = actions.map((a) => `
       <button class="tw-cmd-btn ${a.special ? 'special' : ''} ${a.active ? 'active' : ''}"
               data-cmd="${a.cmd}"
               ${a.ttKind ? `data-tt-kind="${a.ttKind}" data-tt-id="${a.ttId}"` : ''}>
@@ -2118,6 +2220,10 @@ export class HUDController {
         ${a.key ? `<span class="tw-cmd-key">[${a.key}]</span>` : ''}
       </button>
     `).join('');
+    if (actionHtml !== this._lastActionRowHtml) {
+      this._lastActionRowHtml = actionHtml;
+      this.els.actionRow.innerHTML = actionHtml;
+    }
   }
 
   _handleDeckAction(cmd) {

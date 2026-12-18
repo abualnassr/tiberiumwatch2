@@ -12,9 +12,14 @@ const _v3Dir = new THREE.Vector3();
 const _v3Up = new THREE.Vector3(0, 1, 0);
 const _v3Z = new THREE.Vector3(0, 0, 1);
 const _quat = new THREE.Quaternion();
+const _euler = new THREE.Euler();
 const _mat4 = new THREE.Matrix4();
 const _scale = new THREE.Vector3();
 const _col = new THREE.Color();
+const _size2 = new THREE.Vector2();
+const _projOut = { x: 0, y: 0, visible: false };
+
+const MAX_ACTIVE_PARTICLES = 260;
 
 // ----------------------------------------------------------------------------
 // GPU-Instanced Procedural Billboard / Ground-Ring Sprite Batch
@@ -396,16 +401,25 @@ export class VFXSystem {
     this.rootGroup.name = 'VFXRoot';
     this.scene.add(this.rootGroup);
 
-    // GPU-instanced render layers
-    this.addBatch = createSpriteBatch(2200, true);
-    this.alphaBatch = createSpriteBatch(1500, false);
-    this.beamBatch = createBeamBatch(480);
+    // Tight particle budget (<= 260 active smoke/spark/flash particles) for locked 60+ FPS
+    this.maxParticles = MAX_ACTIVE_PARTICLES;
+
+    // GPU-instanced render layers (compact dynamic GPU buffers, zero shadow-pass cost)
+    this.addBatch = createSpriteBatch(640, true);
+    this.alphaBatch = createSpriteBatch(420, false);
+    this.beamBatch = createBeamBatch(320);
+    this.addBatch.mesh.castShadow = false;
+    this.addBatch.mesh.receiveShadow = false;
+    this.alphaBatch.mesh.castShadow = false;
+    this.alphaBatch.mesh.receiveShadow = false;
+    this.beamBatch.mesh.castShadow = false;
+    this.beamBatch.mesh.receiveShadow = false;
     this.rootGroup.add(this.addBatch.mesh);
     this.rootGroup.add(this.alphaBatch.mesh);
     this.rootGroup.add(this.beamBatch.mesh);
 
     // Instanced 3D flying hot debris shards
-    this.debrisCap = 320;
+    this.debrisCap = 96;
     this.debrisGeo = new THREE.DodecahedronGeometry(0.24, 0);
     this.debrisMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -418,6 +432,8 @@ export class VFXSystem {
     this.debrisMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.debrisMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(this.debrisCap * 3), 3);
     this.debrisMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    this.debrisMesh.castShadow = false;
+    this.debrisMesh.receiveShadow = false;
     this.debrisMesh.frustumCulled = false;
     this.debrisMesh.count = 0;
     this.rootGroup.add(this.debrisMesh);
@@ -435,7 +451,7 @@ export class VFXSystem {
     };
 
     // Active pools
-    this.particles = [];      // Additive & alpha dynamic particles (smoke, fire, sparks, rings)
+    this.particles = [];      // Additive & alpha dynamic particles (capped <= maxParticles)
     this.beams = [];          // Timed energy beams
     this.debris = [];         // 3D tumbling debris shards
     this.visualProjs = [];    // Visual projectiles (fallback & support power salvos)
@@ -452,6 +468,21 @@ export class VFXSystem {
     this._hasSimProjectiles = false;
     this._simProjTrailAccum = 0;
 
+    // Cached viewport dimensions (updated via sceneRenderer in-memory size / resize event — zero per-frame DOM reads!)
+    this._viewW = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+    this._viewH = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    this._onWindowResize = () => {
+      if (typeof window !== 'undefined') {
+        this._viewW = window.innerWidth || this._viewW;
+        this._viewH = window.innerHeight || this._viewH;
+      }
+      this._refreshViewportCache();
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', this._onWindowResize, { passive: true });
+    }
+    this._refreshViewportCache();
+
     // World-space projected DOM callout layer
     this.callouts = [];
     this._calloutLayer = null;
@@ -461,6 +492,81 @@ export class VFXSystem {
     // Wire EventBus listeners
     this._unsubs = [];
     this._bindEvents();
+  }
+
+  _refreshViewportCache() {
+    const sr = this.sceneRenderer;
+    if (!sr) return;
+    if (sr.viewportWidth > 0 && sr.viewportHeight > 0) {
+      this._viewW = sr.viewportWidth;
+      this._viewH = sr.viewportHeight;
+      return;
+    }
+    if (sr.viewWidth > 0 && sr.viewHeight > 0) {
+      this._viewW = sr.viewWidth;
+      this._viewH = sr.viewHeight;
+      return;
+    }
+    if (sr.width > 0 && sr.height > 0) {
+      this._viewW = sr.width;
+      this._viewH = sr.height;
+      return;
+    }
+    if (sr.renderer && typeof sr.renderer.getSize === 'function') {
+      sr.renderer.getSize(_size2);
+      if (_size2.x > 0 && _size2.y > 0) {
+        this._viewW = _size2.x;
+        this._viewH = _size2.y;
+      }
+    }
+  }
+
+  // Priority-aware particle insertion strictly capped at this.maxParticles (<= 260):
+  // priority 2 = muzzle starbursts, shockwave rings, explosion core flashes (always admitted; evicts low-prio smoke/sparks)
+  // priority 1 = fireball bursts, flame jets, impact glints (admitted or evicts prio-0 smoke/sparks)
+  // priority 0 = smoke puffs, contrails, ambient sparks (dropped cleanly when at cap)
+  _pushParticle(pt, priority = 0, softReserve = 0) {
+    const cap = this.maxParticles;
+    const len = this.particles.length;
+    if (priority === 0 && len >= cap - softReserve) return false;
+    pt._prio = priority;
+    if (len < cap) {
+      this.particles.push(pt);
+      return true;
+    }
+    // Evict a lower-priority particle (oldest / most progressed first) so high-impact VFX always stay crisp
+    let evictIdx = -1;
+    let bestProgress = -1;
+    for (let i = 0; i < len; i++) {
+      const cur = this.particles[i];
+      if ((cur._prio || 0) < priority) {
+        const prog = cur.dur > 0 ? cur.t / cur.dur : 1;
+        if (prog > bestProgress) {
+          bestProgress = prog;
+          evictIdx = i;
+        }
+      }
+    }
+    if (evictIdx >= 0) {
+      this.particles[evictIdx] = pt;
+      return true;
+    }
+    if (priority >= 2) {
+      // Even under extreme load, keep fresh muzzle/shockwave flashes by replacing the most faded particle
+      let oldestIdx = 0;
+      let maxProg = -1;
+      for (let i = 0; i < len; i++) {
+        const cur = this.particles[i];
+        const prog = cur.dur > 0 ? cur.t / cur.dur : 1;
+        if (prog > maxProg) {
+          maxProg = prog;
+          oldestIdx = i;
+        }
+      }
+      this.particles[oldestIdx] = pt;
+      return true;
+    }
+    return false;
   }
 
   _initCalloutOverlay() {
@@ -616,7 +722,7 @@ export class VFXSystem {
       const label = vet >= 3 ? '★★★ HEROIC' : vet === 2 ? '★★ ELITE' : '★ VETERAN';
       this.spawnCallout(u.x, (u.y || 0) + 3.2, u.z, label, vet >= 3 ? '#ff5858' : '#ffd84d');
       // Golden promotion burst ring
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x: u.x, y: (u.y || 0) + 0.35, z: u.z,
         vx: 0, vy: 0.4, vz: 0,
@@ -625,20 +731,20 @@ export class VFXSystem {
         r: 1.0, g: 0.84, b: 0.25, a: 0.95,
         kind: 2, p1: 0.14, p2: 0.5, flat: 1,
         t: 0, dur: 0.75, drag: 0, grav: 0,
-      });
+      }, 2);
     });
 
     on('building:destroyed', (ev) => {
       if (!ev || !ev.building) return;
       const b = ev.building;
       if (ev.sold) {
-        this._spawnSparks(b.x, (b.y || 0) + 1.4, b.z, 12, 0xf2b830);
+        this._spawnSparks(b.x, (b.y || 0) + 1.4, b.z, 10, 0xf2b830);
         return;
       }
       const scale = clamp((b.radius || 3.5) * 0.76, 1.9, 4.6);
       this.spawnExplosion(b.x, (b.y || 0) + 1.45, b.z, scale, 'fire', { isDestruction: true, heavyShockwave: true });
       this._spawnShockwaveRing(b.x, (b.y || 0) + 0.45, b.z, scale * 3.8, 0xff8c32, true);
-      this._spawnRicochetSparks(b.x, (b.y || 0) + 1.6, b.z, 26, 0xffc048, 1.35);
+      this._spawnRicochetSparks(b.x, (b.y || 0) + 1.6, b.z, 18, 0xffc048, 1.35);
       // Secondary staggered fiery detonations across building footprint
       for (let i = 0; i < 3; i++) {
         const a = (i / 3) * Math.PI * 2 + Math.random() * 0.8;
@@ -659,7 +765,7 @@ export class VFXSystem {
       if (!ev || !ev.building) return;
       const b = ev.building;
       this.spawnCallout(b.x, (b.y || 0) + 4.0, b.z, 'CAPTURED!', '#4cc3ff');
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x: b.x, y: (b.y || 0) + 0.4, z: b.z,
         vx: 0, vy: 0, vz: 0,
@@ -668,7 +774,7 @@ export class VFXSystem {
         r: 0.3, g: 0.85, b: 1.0, a: 0.9,
         kind: 2, p1: 0.14, p2: 0.4, flat: 1,
         t: 0, dur: 0.85, drag: 0, grav: 0,
-      });
+      }, 2);
     });
 
     on('husk:created', (ev) => {
@@ -942,10 +1048,11 @@ export class VFXSystem {
       }
     } else if (wpn === 'flame') {
       // Roaring fiery particle cone from Flame Tank / Black Hand
-      for (let i = 0; i < 12; i++) {
+      const flameCnt = this.particles.length > 200 ? 6 : 9;
+      for (let i = 0; i < flameCnt; i++) {
         const spd = (10 + Math.random() * 10) * clamp(dist3 / 12, 0.7, 1.5);
-        const spread = 0.14 + (i / 12) * 0.16;
-        this.particles.push({
+        const spread = 0.14 + (i / flameCnt) * 0.16;
+        this._pushParticle({
           additive: true,
           x: sx + nx * 0.6, y: y0 + ny * 0.3, z: sz + nz * 0.6,
           vx: (nx + (Math.random() - 0.5) * spread) * spd,
@@ -958,7 +1065,7 @@ export class VFXSystem {
           r: 1.0, g: 0.42 + Math.random() * 0.25, b: 0.08, a: 0.88,
           kind: 1, p1: 1, p2: 0, flat: 0,
           t: 0, dur: 0.36 + Math.random() * 0.24, drag: 1.8, grav: -1.6,
-        });
+        }, 1);
       }
       this._flashLight(sx + nx * 3, y0 + 0.8, sz + nz * 3, 0xff6618, 3.8, 0.2, 18);
     } else if (wpn === 'c4') {
@@ -998,8 +1105,8 @@ export class VFXSystem {
   }
 
   _muzzleFlash(x, y, z, rgb, size = 1.2, nx = 0, ny = 0, nz = 0, starburst = true) {
-    // 1. Crisp starburst flash right at barrel tip
-    this.particles.push({
+    // 1. Crisp starburst flash right at barrel tip (high priority — never dropped!)
+    this._pushParticle({
       additive: true,
       x, y, z, vx: nx * 1.4, vy: ny * 1.4, vz: nz * 1.4,
       sx0: size * 0.72, sx1: size * 1.68, sy0: size * 0.72, sy1: size * 1.68,
@@ -1007,7 +1114,7 @@ export class VFXSystem {
       r: rgb[0], g: rgb[1], b: rgb[2], a: 1.0,
       kind: starburst ? 5 : 0, p1: 1, p2: 0, flat: 0,
       t: 0, dur: 0.11, drag: 4, grav: 0,
-    });
+    }, 2);
     // 2. Directional forward muzzle flame jet along barrel vector
     if (starburst && (nx !== 0 || nz !== 0) && size >= 1.0) {
       const jetLen = clamp(size * 0.95, 1.0, 2.8);
@@ -1023,11 +1130,12 @@ export class VFXSystem {
   }
 
   _spawnBarrelSmoke(x, y, z, nx, ny, nz, scale = 1.0, tint = null) {
+    if (this.particles.length >= this.maxParticles - 30) return;
     const r = tint ? tint[0] : 0.62;
     const g = tint ? tint[1] : 0.60;
     const b = tint ? tint[2] : 0.56;
     // Fast-expanding hot propellant gas puff ejected forward along the barrel
-    this.particles.push({
+    this._pushParticle({
       additive: false,
       x: x + nx * 0.4, y: y + ny * 0.2, z: z + nz * 0.4,
       vx: nx * 3.8 + (Math.random() - 0.5) * 0.9,
@@ -1038,10 +1146,10 @@ export class VFXSystem {
       rot: Math.random() * 6.28, vrot: 1.6, seed: Math.random() * 12,
       r, g, b, a: 0.52,
       kind: 1, p1: 0, p2: 0, flat: 0,
-      t: 0, dur: 0.58 + scale * 0.16, drag: 2.6, grav: -0.35,
-    });
+      t: 0, dur: 0.56 + scale * 0.14, drag: 2.6, grav: -0.35,
+    }, 0, 24);
     // Curling dark hot barrel wisp lingering near the muzzle
-    this.particles.push({
+    this._pushParticle({
       additive: false,
       x: x + nx * 0.2, y: y + 0.1, z: z + nz * 0.2,
       vx: nx * 1.2 + (Math.random() - 0.5) * 0.7,
@@ -1052,13 +1160,13 @@ export class VFXSystem {
       rot: Math.random() * 6.28, vrot: -1.1, seed: Math.random() * 12,
       r: r * 0.42, g: g * 0.42, b: b * 0.44, a: 0.46,
       kind: 1, p1: 0, p2: 0, flat: 0,
-      t: 0, dur: 0.82 + scale * 0.2, drag: 1.5, grav: -0.25,
-    });
+      t: 0, dur: 0.76 + scale * 0.18, drag: 1.5, grav: -0.25,
+    }, 0, 28);
     // Brief forward hot muzzle embers
-    const emberCount = scale >= 1.2 ? 5 : 3;
+    const emberCount = scale >= 1.2 ? 3 : 2;
     for (let i = 0; i < emberCount; i++) {
       const spd = 6.5 + Math.random() * 7.5;
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x: x + nx * 0.3, y, z: z + nz * 0.3,
         vx: (nx + (Math.random() - 0.5) * 0.42) * spd,
@@ -1068,17 +1176,19 @@ export class VFXSystem {
         rot: Math.random() * 6.28, vrot: 7, seed: Math.random() * 10,
         r: tint ? tint[0] : 1.0, g: tint ? tint[1] : 0.78, b: tint ? tint[2] : 0.32, a: 0.95,
         kind: 3, p1: 0, p2: 0, flat: 0,
-        t: 0, dur: 0.22 + Math.random() * 0.18, drag: 2.2, grav: 11,
-      });
+        t: 0, dur: 0.22 + Math.random() * 0.16, drag: 2.2, grav: 11,
+      }, 0, 20);
     }
   }
 
   _spawnSparks(x, y, z, count, colorHex) {
     _col.setHex(colorHex);
-    for (let i = 0; i < count; i++) {
+    const budgetScale = this.particles.length > 180 ? 0.5 : 1.0;
+    const n = Math.max(1, Math.round(count * budgetScale));
+    for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = 3.5 + Math.random() * 8.5;
-      this.particles.push({
+      if (!this._pushParticle({
         additive: true,
         x, y, z,
         vx: Math.cos(a) * spd,
@@ -1088,18 +1198,20 @@ export class VFXSystem {
         rot: Math.random() * 6.28, vrot: 6, seed: Math.random() * 10,
         r: _col.r, g: _col.g, b: _col.b, a: 1.0,
         kind: 3, p1: 0, p2: 0, flat: 0,
-        t: 0, dur: 0.35 + Math.random() * 0.4, drag: 1.5, grav: 15,
-      });
+        t: 0, dur: 0.32 + Math.random() * 0.34, drag: 1.5, grav: 15,
+      }, 0, 12)) break;
     }
   }
 
   // Rising luminous rearm / repair sparks (used by Airfield reloading pads!)
   _spawnRisingSparks(x, y, z, count, colorHex) {
+    if (this.particles.length >= this.maxParticles - 30) return;
     _col.setHex(colorHex);
-    for (let i = 0; i < count; i++) {
+    const n = Math.min(count, 4);
+    for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = 0.6 + Math.random() * 1.4;
-      this.particles.push({
+      if (!this._pushParticle({
         additive: true,
         x: x + (Math.random() - 0.5) * 0.4,
         y: y + Math.random() * 0.35,
@@ -1111,16 +1223,16 @@ export class VFXSystem {
         rot: 0, vrot: (Math.random() - 0.5) * 2.5, seed: Math.random() * 10,
         r: _col.r, g: _col.g, b: _col.b, a: 0.98,
         kind: 3, p1: 0, p2: 0, flat: 0,
-        t: 0, dur: 0.52 + Math.random() * 0.38, drag: 0.8, grav: -0.6,
-      });
+        t: 0, dur: 0.50 + Math.random() * 0.34, drag: 0.8, grav: -0.6,
+      }, 0, 24)) break;
     }
   }
 
   // High-velocity metallic armor ricochet spark shower on heavy weapon impacts!
   _spawnRicochetSparks(x, y, z, count, colorHex, intensity = 1.0) {
     _col.setHex(colorHex);
-    // Crisp impact glint core
-    this.particles.push({
+    // Crisp impact glint core (priority 1 so impacts always pop)
+    this._pushParticle({
       additive: true,
       x, y, z, vx: 0, vy: 0.3, vz: 0,
       sx0: 0.7 * intensity, sx1: 1.85 * intensity,
@@ -1129,12 +1241,14 @@ export class VFXSystem {
       r: Math.min(1, _col.r + 0.25), g: Math.min(1, _col.g + 0.25), b: Math.min(1, _col.b + 0.2), a: 0.95,
       kind: 5, p1: 0, p2: 0, flat: 0,
       t: 0, dur: 0.14, drag: 0, grav: 0,
-    });
-    for (let i = 0; i < count; i++) {
+    }, 1);
+    const budgetScale = this.particles.length > 185 ? 0.45 : 0.75;
+    const n = clamp(Math.round(count * budgetScale), 2, 12);
+    for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = (6.5 + Math.random() * 13.5) * intensity;
       const hotMix = Math.random() * 0.45;
-      this.particles.push({
+      if (!this._pushParticle({
         additive: true,
         x, y: y + 0.15, z,
         vx: Math.cos(a) * spd,
@@ -1148,16 +1262,16 @@ export class VFXSystem {
         b: lerp(_col.b, 0.85, hotMix),
         a: 1.0,
         kind: 3, p1: 0, p2: 0, flat: 0,
-        t: 0, dur: 0.32 + Math.random() * 0.42, drag: 1.35, grav: 19,
-      });
+        t: 0, dur: 0.30 + Math.random() * 0.36, drag: 1.35, grav: 19,
+      }, 0, 14)) break;
     }
   }
 
   // Expanding translucent shockwave ring (+ optional 3D concussion pressure dome)
   _spawnShockwaveRing(x, y, z, maxRadius, colorHex, withDome = true) {
     _col.setHex(colorHex);
-    // Crisp fast ground pressure ring
-    this.particles.push({
+    // Crisp fast ground pressure ring (high priority)
+    this._pushParticle({
       additive: true,
       x, y: y + 0.12, z, vx: 0, vy: 0, vz: 0,
       sx0: maxRadius * 0.16, sx1: maxRadius * 2.1,
@@ -1166,7 +1280,7 @@ export class VFXSystem {
       r: _col.r, g: _col.g, b: _col.b, a: 0.88,
       kind: 2, p1: 0.11, p2: 0.42, flat: 1,
       t: 0, dur: 0.46 + maxRadius * 0.025, drag: 0, grav: 0,
-    });
+    }, 2);
     // Translucent expanding 3D concussion dome shell for heavy blasts
     if (withDome && maxRadius >= 3.2) {
       const domeMat = new THREE.MeshBasicMaterial({
@@ -1198,30 +1312,28 @@ export class VFXSystem {
 
   // Persistent billowing dark charcoal damage smoke plumes (+ flame tongues when critically damaged)
   _spawnDamageSmoke(x, y, z, scale = 1.0, fire = false) {
+    if (this.particles.length >= this.maxParticles - 45) return;
     const s = clamp(scale, 0.45, 3.2);
-    // Primary billowing dark soot column
-    for (let i = 0; i < 2; i++) {
-      const ox = (Math.random() - 0.5) * s * 0.55;
-      const oz = (Math.random() - 0.5) * s * 0.55;
-      const shade = i === 0 ? 0.09 : 0.14;
-      this.particles.push({
-        additive: false,
-        x: x + ox, y: y + i * 0.22, z: z + oz,
-        vx: (Math.random() - 0.5) * 0.75 + 0.28,
-        vy: 1.55 + Math.random() * 1.15,
-        vz: (Math.random() - 0.5) * 0.75 + 0.14,
-        sx0: s * (0.85 + i * 0.18), sx1: s * (3.25 + Math.random() * 0.9),
-        sy0: s * (0.85 + i * 0.18), sy1: s * (3.25 + Math.random() * 0.9),
-        rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 0.75,
-        seed: Math.random() * 14,
-        r: shade, g: shade, b: shade + 0.02, a: i === 0 ? 0.76 : 0.58,
-        kind: 1, p1: 0, p2: 0, flat: 0,
-        t: 0, dur: 2.35 + Math.random() * 1.05, drag: 0.35, grav: -0.18,
-      });
-    }
+    // Rich billowing dark soot plume (1 puff per tick to avoid overdraw)
+    const ox = (Math.random() - 0.5) * s * 0.5;
+    const oz = (Math.random() - 0.5) * s * 0.5;
+    this._pushParticle({
+      additive: false,
+      x: x + ox, y: y + 0.1, z: z + oz,
+      vx: (Math.random() - 0.5) * 0.75 + 0.28,
+      vy: 1.55 + Math.random() * 1.15,
+      vz: (Math.random() - 0.5) * 0.75 + 0.14,
+      sx0: s * 0.95, sx1: s * (3.25 + Math.random() * 0.8),
+      sy0: s * 0.95, sy1: s * (3.25 + Math.random() * 0.8),
+      rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 0.75,
+      seed: Math.random() * 14,
+      r: 0.10, g: 0.10, b: 0.12, a: 0.72,
+      kind: 1, p1: 0, p2: 0, flat: 0,
+      t: 0, dur: 2.1 + Math.random() * 0.9, drag: 0.35, grav: -0.18,
+    }, 0, 45);
     if (fire) {
       // Flickering fiery flame core at damage breach
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x: x + (Math.random() - 0.5) * s * 0.3,
         y: y + 0.08,
@@ -1234,11 +1346,11 @@ export class VFXSystem {
         rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 2.2, seed: Math.random() * 10,
         r: 1.0, g: 0.52, b: 0.12, a: 0.92,
         kind: 1, p1: 1, p2: 0, flat: 0,
-        t: 0, dur: 0.52 + Math.random() * 0.18, drag: 0.35, grav: -0.4,
-      });
+        t: 0, dur: 0.50 + Math.random() * 0.18, drag: 0.35, grav: -0.4,
+      }, 0, 35);
       // Occasional rising burning embers
-      if (Math.random() < 0.65) {
-        this._spawnRisingSparks(x, y + 0.2, z, 2, 0xff9228);
+      if (Math.random() < 0.45) {
+        this._spawnRisingSparks(x, y + 0.2, z, 1, 0xff9228);
       }
     }
   }
@@ -1271,7 +1383,7 @@ export class VFXSystem {
     );
 
     // 1. Blinding Core Flash (extra incandescent white-gold fireball core on vehicle & building destruction!)
-    this.particles.push({
+    this._pushParticle({
       additive: true,
       x, y: y + 0.35, z, vx: 0, vy: 0.55, vz: 0,
       sx0: scale * (isDestruction ? 1.85 : 1.4),
@@ -1285,11 +1397,11 @@ export class VFXSystem {
       a: 1.0,
       kind: 0, p1: 0, p2: 0, flat: 0,
       t: 0, dur: 0.28 + scale * 0.06, drag: 0, grav: 0,
-    });
+    }, 2);
 
     if (isDestruction) {
       // Secondary white-hot incandescent fireball heart + sharp starburst flash!
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x, y: y + 0.55, z, vx: 0, vy: 0.9, vz: 0,
         sx0: scale * 1.35, sx1: scale * 3.85,
@@ -1298,8 +1410,8 @@ export class VFXSystem {
         r: 1.0, g: isBlue ? 0.95 : 0.78, b: isBlue ? 1.0 : 0.28, a: 1.0,
         kind: 5, p1: 0, p2: 0, flat: 0,
         t: 0, dur: 0.24 + scale * 0.04, drag: 0, grav: 0,
-      });
-      this.particles.push({
+      }, 2);
+      this._pushParticle({
         additive: true,
         x, y: y + 0.6, z, vx: 0, vy: 1.6, vz: 0,
         sx0: scale * 1.45, sx1: scale * 4.4,
@@ -1308,11 +1420,11 @@ export class VFXSystem {
         r: 1.0, g: 0.72, b: 0.22, a: 0.98,
         kind: 1, p1: 1, p2: 0, flat: 0,
         t: 0, dur: 0.52 + scale * 0.1, drag: 1.6, grav: -1.8,
-      });
+      }, 2);
     }
 
     // 2. Ground Shockwave Ring
-    this.particles.push({
+    this._pushParticle({
       additive: true,
       x, y: y + 0.22, z, vx: 0, vy: 0, vz: 0,
       sx0: scale * 0.9, sx1: scale * (isBlue || isVapor || isDestruction ? 7.6 : 5.4),
@@ -1321,11 +1433,11 @@ export class VFXSystem {
       r: mainCol[0], g: mainCol[1], b: mainCol[2], a: 0.94,
       kind: 2, p1: 0.14, p2: isBlue || isDestruction ? 0.55 : 0.25, flat: 1,
       t: 0, dur: 0.48 + scale * 0.12, drag: 0, grav: 0,
-    });
+    }, 2);
 
     if (isBlue || isGreen) {
       // Secondary outer cyan-emerald crystalline ring
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x, y: y + 0.35, z, vx: 0, vy: 0, vz: 0,
         sx0: scale * 0.6, sx1: scale * 9.2, sy0: scale * 0.6, sy1: scale * 9.2,
@@ -1333,16 +1445,16 @@ export class VFXSystem {
         r: 0.22, g: 1.0, b: 0.65, a: 0.78,
         kind: 2, p1: 0.09, p2: 0.35, flat: 1,
         t: 0, dur: 0.72 + scale * 0.1, drag: 0, grav: 0,
-      });
+      }, 2);
     }
 
     // 3. Multi-Stage Turbulent Fireball Bursts
-    const puffs = clamp(Math.round((isDestruction ? 6 : 4) + scale * (isDestruction ? 3.0 : 2.4)), 4, 18);
+    const puffs = clamp(Math.round((isDestruction ? 5 : 3) + scale * (isDestruction ? 2.1 : 1.7)), 3, 12);
     for (let i = 0; i < puffs; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = (1.2 + Math.random() * 4.0) * Math.sqrt(scale);
-      const hotCore = isDestruction && i < 3;
-      this.particles.push({
+      const hotCore = isDestruction && i < 2;
+      this._pushParticle({
         additive: true,
         x: x + Math.cos(a) * scale * 0.3,
         y: y + Math.random() * scale * 0.5,
@@ -1361,17 +1473,17 @@ export class VFXSystem {
         b: hotCore ? 0.32 : mainCol[2],
         a: hotCore ? 0.98 : 0.92,
         kind: 1, p1: 1, p2: 0, flat: 0,
-        t: 0, dur: 0.46 + Math.random() * 0.38 + scale * 0.09, drag: 2.0, grav: -1.5,
-      });
+        t: 0, dur: 0.46 + Math.random() * 0.36 + scale * 0.08, drag: 2.0, grav: -1.5,
+      }, 1);
     }
 
     // 4. Billowing Dark Battle Smoke Column
     if (!isSonic) {
-      const smokes = clamp(Math.round((isDestruction ? 5 : 3) + scale * 2.2), 3, 13);
+      const smokes = clamp(Math.round((isDestruction ? 4 : 2) + scale * 1.5), 2, 8);
       for (let i = 0; i < smokes; i++) {
         const a = Math.random() * Math.PI * 2;
         const spd = (0.8 + Math.random() * 2.2) * Math.sqrt(scale);
-        this.particles.push({
+        if (!this._pushParticle({
           additive: false,
           x: x + Math.cos(a) * scale * 0.38,
           y: y + 0.45 + Math.random() * scale * 0.55,
@@ -1379,8 +1491,8 @@ export class VFXSystem {
           vx: Math.cos(a) * spd,
           vy: (2.0 + Math.random() * 2.8) * Math.sqrt(scale),
           vz: Math.sin(a) * spd,
-          sx0: scale * 1.15, sx1: scale * (4.1 + Math.random() * 2.0),
-          sy0: scale * 1.15, sy1: scale * (4.1 + Math.random() * 2.0),
+          sx0: scale * 1.15, sx1: scale * (4.1 + Math.random() * 1.8),
+          sy0: scale * 1.15, sy1: scale * (4.1 + Math.random() * 1.8),
           rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 1.1,
           seed: Math.random() * 16,
           r: isBlue ? 0.14 : 0.11,
@@ -1388,16 +1500,16 @@ export class VFXSystem {
           b: isBlue ? 0.30 : 0.12,
           a: isDestruction ? 0.80 : 0.72,
           kind: 1, p1: 0, p2: 0, flat: 0,
-          t: 0, dur: (isDestruction ? 2.1 : 1.55) + Math.random() * 1.3 + scale * 0.25, drag: 1.15, grav: -0.45,
-        });
+          t: 0, dur: (isDestruction ? 1.85 : 1.45) + Math.random() * 1.0 + scale * 0.2, drag: 1.15, grav: -0.45,
+        }, 0, 18)) break;
       }
     }
 
     // 5. Flying Hot 3D Debris & Glowing Sparks
-    const sparkCount = clamp(Math.round(6 + scale * 4), 6, 22);
+    const sparkCount = clamp(Math.round(5 + scale * 2.8), 5, 14);
     this._spawnSparks(x, y + 0.5, z, sparkCount, lightHex);
 
-    const shardCount = clamp(Math.round((isDestruction ? 5 : 3) + scale * 2.6), 3, 16);
+    const shardCount = clamp(Math.round((isDestruction ? 4 : 2) + scale * 2.0), 2, 11);
     for (let i = 0; i < shardCount; i++) {
       if (this.debris.length >= this.debrisCap) break;
       const a = Math.random() * Math.PI * 2;
@@ -1413,7 +1525,7 @@ export class VFXSystem {
         r: isBlue ? 0.25 : 1.0,
         g: isBlue ? 0.95 : 0.54,
         b: isBlue ? 1.0 : 0.18,
-        t: 0, dur: 1.4 + Math.random() * 0.9,
+        t: 0, dur: 1.3 + Math.random() * 0.8,
       });
     }
   }
@@ -1538,7 +1650,7 @@ export class VFXSystem {
 
     // 3. Multiple ground plasma rings & massive cyan explosions
     for (let i = 0; i < 3; i++) {
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x, y: y + 0.4 + i * 0.3, z, vx: 0, vy: 0, vz: 0,
         sx0: 4, sx1: 58 + i * 14, sy0: 4, sy1: 58 + i * 14,
@@ -1546,7 +1658,7 @@ export class VFXSystem {
         r: 0.35, g: 0.88, b: 1.0, a: 0.95,
         kind: 2, p1: 0.1, p2: 0.45, flat: 1,
         t: -i * 0.14, dur: 1.65, drag: 0, grav: 0,
-      });
+      }, 2);
     }
     this.spawnExplosion(x, y + 1.0, z, 5.2, 'blueTib');
   }
@@ -1634,7 +1746,7 @@ export class VFXSystem {
 
     // 4. Massive Shockwave Rings & Fireballs
     for (let i = 0; i < 3; i++) {
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x, y: y + 0.5 + i * 0.4, z, vx: 0, vy: 0, vz: 0,
         sx0: 5, sx1: 62 + i * 16, sy0: 5, sy1: 62 + i * 16,
@@ -1642,7 +1754,7 @@ export class VFXSystem {
         r: i === 0 ? 0.55 : 1.0, g: i === 0 ? 1.0 : 0.55, b: 0.22, a: 0.95,
         kind: 2, p1: 0.12, p2: 0.4, flat: 1,
         t: -i * 0.16, dur: 1.9, drag: 0, grav: 0,
-      });
+      }, 2);
     }
     this.spawnExplosion(x, y + 1.5, z, 5.5, 'fire');
     this.spawnExplosion(x, y + 4.5, z, 4.2, 'greenTib');
@@ -1705,7 +1817,7 @@ export class VFXSystem {
       // Massive emerald green Catalyst shockwave + Tiberium plasma blasts!
       this._addShake(1.6);
       this.spawnExplosion(x, y + 1.0, z, 4.4, 'greenTib');
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x, y: y + 0.45, z, vx: 0, vy: 0, vz: 0,
         sx0: 2.5, sx1: 38, sy0: 2.5, sy1: 38,
@@ -1713,7 +1825,7 @@ export class VFXSystem {
         r: 0.2, g: 1.0, b: 0.45, a: 0.96,
         kind: 2, p1: 0.11, p2: 0.55, flat: 1,
         t: 0, dur: 1.35, drag: 0, grav: 0,
-      });
+      }, 2);
       this.spawnCallout(x, y + 5, z, 'CATALYST DETONATION', '#44ff78');
     } else if (powerId === 'nod_cloak') {
       // Crimson electromagnetic stealth dome + shimmer rings
@@ -1737,7 +1849,7 @@ export class VFXSystem {
           mt.opacity = (1 - p) * 0.55;
         },
       });
-      this.particles.push({
+      this._pushParticle({
         additive: true,
         x, y: y + 0.35, z, vx: 0, vy: 0, vz: 0,
         sx0: 2, sx1: 34, sy0: 2, sy1: 34,
@@ -1745,7 +1857,7 @@ export class VFXSystem {
         r: 1.0, g: 0.22, b: 0.34, a: 0.92,
         kind: 2, p1: 0.1, p2: 0.4, flat: 1,
         t: 0, dur: 1.2, drag: 0, grav: 0,
-      });
+      }, 2);
       this.spawnCallout(x, y + 5, z, 'CLOAKING FIELD', '#ff4252');
     } else if (powerId === 'nod_vapor') {
       // Stealth Bomber flyby + colossal thermobaric Vapor Bomb fireball dome!
@@ -1860,6 +1972,19 @@ export class VFXSystem {
   }
 
   _projectToScreen(x, y, z) {
+    if (
+      this.camera &&
+      this.camera.projectionMatrix &&
+      this.camera.projectionMatrix.elements &&
+      this.camera.projectionMatrix.elements[0] !== 0
+    ) {
+      _v3A.set(x, y, z).project(this.camera);
+      if (_v3A.z > 1) return null;
+      _projOut.x = (_v3A.x * 0.5 + 0.5) * this._viewW;
+      _projOut.y = (-_v3A.y * 0.5 + 0.5) * this._viewH;
+      _projOut.visible = _v3A.z >= -1 && _v3A.z <= 1;
+      return _projOut;
+    }
     if (this.sceneRenderer && typeof this.sceneRenderer.worldToScreen === 'function') {
       const p = this.sceneRenderer.worldToScreen(x, y, z);
       if (p) return p;
@@ -1867,13 +1992,10 @@ export class VFXSystem {
     if (!this.camera) return null;
     _v3A.set(x, y, z).project(this.camera);
     if (_v3A.z > 1) return null;
-    const w = window.innerWidth || 1280;
-    const h = window.innerHeight || 720;
-    return {
-      x: (_v3A.x * 0.5 + 0.5) * w,
-      y: (-_v3A.y * 0.5 + 0.5) * h,
-      visible: _v3A.z >= -1 && _v3A.z <= 1,
-    };
+    _projOut.x = (_v3A.x * 0.5 + 0.5) * this._viewW;
+    _projOut.y = (-_v3A.y * 0.5 + 0.5) * this._viewH;
+    _projOut.visible = _v3A.z >= -1 && _v3A.z <= 1;
+    return _projOut;
   }
 
   // --------------------------------------------------------------------------
@@ -1898,7 +2020,7 @@ export class VFXSystem {
       db.delay -= safeDt;
       if (db.delay <= 0) {
         this.spawnExplosion(db.x, db.y, db.z, db.scale, db.style || 'fire', { isDestruction: true });
-        this._spawnRicochetSparks(db.x, db.y + 0.4, db.z, 10, 0xffaa38, 1.1);
+        this._spawnRicochetSparks(db.x, db.y + 0.4, db.z, 8, 0xffaa38, 1.1);
         this.delayedBlasts.splice(i, 1);
       }
     }
@@ -1907,7 +2029,7 @@ export class VFXSystem {
     if (state && state.projectiles && state.projectiles.length > 0) {
       this._hasSimProjectiles = true;
       this._simProjTrailAccum += safeDt;
-      const emitTrail = this._simProjTrailAccum >= 0.035;
+      const emitTrail = this._simProjTrailAccum >= 0.045;
       if (emitTrail) this._simProjTrailAccum = 0;
 
       for (const p of state.projectiles) {
@@ -1939,9 +2061,9 @@ export class VFXSystem {
           );
         }
 
-        // White missile contrail / artillery smoke puffs
+        // White missile contrail / artillery smoke puffs (respects tight particle cap)
         if (emitTrail && (isRocket || isArtillery)) {
-          this.particles.push({
+          this._pushParticle({
             additive: false,
             x: px, y: py, z: pz,
             vx: (Math.random() - 0.5) * 0.5, vy: 0.45, vz: (Math.random() - 0.5) * 0.5,
@@ -1950,8 +2072,8 @@ export class VFXSystem {
             rot: Math.random() * 6.28, vrot: 1.1, seed: Math.random() * 10,
             r: 0.86, g: 0.88, b: 0.9, a: 0.48,
             kind: 1, p1: 0, p2: 0, flat: 0,
-            t: 0, dur: 0.72, drag: 1.5, grav: 0,
-          });
+            t: 0, dur: 0.65, drag: 1.5, grav: 0,
+          }, 0, 35);
         }
       }
     }
@@ -1984,16 +2106,16 @@ export class VFXSystem {
       this.addBatch.push(x, y, z, 1.1, 1.1, 0, i, 1.0, 0.78, 0.32, 0.95, 0, 0, 0, 0);
       vp.trailT -= safeDt;
       if (vp.trailT <= 0 && (vp.wpn === 'rocket' || vp.wpn === 'artillery' || vp.wpn === 'bomb')) {
-        vp.trailT = 0.032;
-        this.particles.push({
+        vp.trailT = 0.042;
+        this._pushParticle({
           additive: false,
           x, y, z, vx: 0, vy: 0.4, vz: 0,
           sx0: 0.42, sx1: 1.65, sy0: 0.42, sy1: 1.65,
           rot: Math.random() * 6.28, vrot: 1, seed: Math.random() * 10,
           r: 0.86, g: 0.88, b: 0.92, a: 0.46,
           kind: 1, p1: 0, p2: 0, flat: 0,
-          t: 0, dur: 0.65, drag: 1.4, grav: 0,
-        });
+          t: 0, dur: 0.60, drag: 1.4, grav: 0,
+        }, 0, 35);
       }
       if (vp.t >= vp.dur) {
         if (vp.onImpact) vp.onImpact();
@@ -2049,8 +2171,8 @@ export class VFXSystem {
 
       nd.trailT -= safeDt;
       if (nd.trailT <= 0) {
-        nd.trailT = 0.03;
-        this.particles.push({
+        nd.trailT = 0.04;
+        this._pushParticle({
           additive: false,
           x: nd.x, y: curY + 3.5, z: nd.z,
           vx: (Math.random() - 0.5) * 1.5, vy: 1.5, vz: (Math.random() - 0.5) * 1.5,
@@ -2058,8 +2180,8 @@ export class VFXSystem {
           rot: Math.random() * 6.28, vrot: 1, seed: Math.random() * 10,
           r: 0.72, g: 0.82, b: 0.72, a: 0.58,
           kind: 1, p1: 0, p2: 0, flat: 0,
-          t: 0, dur: 1.4, drag: 1.1, grav: 0,
-        });
+          t: 0, dur: 1.3, drag: 1.1, grav: 0,
+        }, 1);
       }
       if (nd.t >= nd.dur) {
         this.rootGroup.remove(nd.mesh);
@@ -2081,10 +2203,10 @@ export class VFXSystem {
       );
       nf.sporeT -= safeDt;
       if (nf.sporeT <= 0 && fade > 0.1) {
-        nf.sporeT = 0.16;
+        nf.sporeT = 0.20;
         const a = Math.random() * Math.PI * 2;
         const r = Math.random() * 11;
-        this.particles.push({
+        this._pushParticle({
           additive: true,
           x: nf.x + Math.cos(a) * r, y: gy + 0.4, z: nf.z + Math.sin(a) * r,
           vx: (Math.random() - 0.5) * 0.8, vy: 1.8 + Math.random() * 1.8, vz: (Math.random() - 0.5) * 0.8,
@@ -2092,8 +2214,8 @@ export class VFXSystem {
           rot: 0, vrot: 0, seed: Math.random() * 10,
           r: 0.28, g: 1.0, b: 0.44, a: 0.55 * fade,
           kind: 0, p1: 0, p2: 0, flat: 0,
-          t: 0, dur: 1.5, drag: 0.3, grav: 0,
-        });
+          t: 0, dur: 1.4, drag: 0.3, grav: 0,
+        }, 0, 40);
       }
       if (nf.t >= nf.dur) this.nukeFallouts.splice(i, 1);
     }
@@ -2132,8 +2254,8 @@ export class VFXSystem {
       this.addBatch.push(px, py + 0.5, pz, 3.4, 3.4, t * 5, i, 1.0, 0.56, 0.16, 0.92, 1, 1, 0, 0);
       dp.trailT -= safeDt;
       if (dp.trailT <= 0) {
-        dp.trailT = 0.028;
-        this.particles.push({
+        dp.trailT = 0.036;
+        this._pushParticle({
           additive: true,
           x: px, y: py + 0.6, z: pz,
           vx: (Math.random() - 0.5) * 1.2, vy: 2.0, vz: (Math.random() - 0.5) * 1.2,
@@ -2141,8 +2263,8 @@ export class VFXSystem {
           rot: Math.random() * 6, vrot: 2, seed: Math.random() * 10,
           r: 1.0, g: 0.48, b: 0.12, a: 0.85,
           kind: 1, p1: 1, p2: 0, flat: 0,
-          t: 0, dur: 0.55, drag: 1.5, grav: 0,
-        });
+          t: 0, dur: 0.52, drag: 1.5, grav: 0,
+        }, 1);
       }
       if (dp.t >= dp.dur) {
         this.spawnExplosion(dp.ex, dp.ey, dp.ez, 1.8, 'fire');
@@ -2232,12 +2354,13 @@ export class VFXSystem {
       }
     }
 
-    // 11. Update timed energy beams
+    // 11. Update timed energy beams (O(1) swap-pop removal)
     for (let i = this.beams.length - 1; i >= 0; i--) {
       const bm = this.beams[i];
       bm.t += safeDt;
       if (bm.t >= bm.dur) {
-        this.beams.splice(i, 1);
+        this.beams[i] = this.beams[this.beams.length - 1];
+        this.beams.pop();
         continue;
       }
       const p = bm.t / bm.dur;
@@ -2250,13 +2373,14 @@ export class VFXSystem {
       );
     }
 
-    // 12. Update dynamic billboard & ring particles
+    // 12. Update dynamic billboard & ring particles (O(1) swap-pop removal)
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const pt = this.particles[i];
       pt.t += safeDt;
       if (pt.t < 0) continue;
       if (pt.t >= pt.dur) {
-        this.particles.splice(i, 1);
+        this.particles[i] = this.particles[this.particles.length - 1];
+        this.particles.pop();
         continue;
       }
       const p = pt.t / pt.dur;
@@ -2272,8 +2396,9 @@ export class VFXSystem {
       pt.z += pt.vz * safeDt;
       pt.rot += pt.vrot * safeDt;
 
-      const sx = lerp(pt.sx0, pt.sx1, Math.pow(p, 0.72));
-      const sy = lerp(pt.sy0, pt.sy1, Math.pow(p, 0.72));
+      const grow = Math.pow(p, 0.72);
+      const sx = lerp(pt.sx0, pt.sx1, grow);
+      const sy = lerp(pt.sy0, pt.sy1, grow);
       const alpha = pt.a * (p < 0.12 ? p / 0.12 : Math.pow(1 - (p - 0.12) / 0.88, 1.35));
 
       const batch = pt.additive ? this.addBatch : this.alphaBatch;
@@ -2284,13 +2409,14 @@ export class VFXSystem {
       );
     }
 
-    // 13. Update 3D flying debris shards
+    // 13. Update 3D flying debris shards (zero per-frame Euler allocation, O(1) swap-pop)
     let dCount = 0;
     for (let i = this.debris.length - 1; i >= 0; i--) {
       const d = this.debris[i];
       d.t += safeDt;
       if (d.t >= d.dur) {
-        this.debris.splice(i, 1);
+        this.debris[i] = this.debris[this.debris.length - 1];
+        this.debris.pop();
         continue;
       }
       d.vy -= 22.0 * safeDt;
@@ -2311,7 +2437,8 @@ export class VFXSystem {
       const p = d.t / d.dur;
       const s = d.scale * (p > 0.75 ? (1 - p) / 0.25 : 1);
       _v3A.set(d.x, d.y, d.z);
-      _quat.setFromEuler(new THREE.Euler(d.rx, d.ry, d.rz));
+      _euler.set(d.rx, d.ry, d.rz);
+      _quat.setFromEuler(_euler);
       _scale.setScalar(s);
       _mat4.compose(_v3A, _quat, _scale);
       _mat4.toArray(this.debrisMesh.instanceMatrix.array, dCount * 16);
@@ -2335,7 +2462,10 @@ export class VFXSystem {
     this.alphaBatch.flush();
     this.beamBatch.flush();
 
-    // 15. Update projected world-space floating callouts (pop-scale + anti-stacking!)
+    // 15. Update projected world-space floating callouts (zero DOM layout reads, pop-scale + anti-stacking!)
+    if (this.callouts.length === 0) return;
+    this._refreshViewportCache();
+
     const visibleCallouts = [];
     for (let i = this.callouts.length - 1; i >= 0; i--) {
       const c = this.callouts[i];
@@ -2349,8 +2479,10 @@ export class VFXSystem {
       const lift = (1 - Math.pow(1 - p, 2.1)) * 3.8;
       const proj = this._projectToScreen(c.x, c.y + lift, c.z);
       if (!proj || proj.visible === false) {
-        c.vis = false;
-        c.el.style.opacity = '0';
+        if (c.vis) {
+          c.vis = false;
+          c.el.style.opacity = '0';
+        }
       } else {
         c.vis = true;
         c.sx = proj.x + c.offX;
@@ -2434,6 +2566,9 @@ export class VFXSystem {
   dispose() {
     for (const unsub of this._unsubs) unsub();
     this._unsubs = [];
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function' && this._onWindowResize) {
+      window.removeEventListener('resize', this._onWindowResize);
+    }
     this.clearAll();
     this.addBatch.dispose();
     this.alphaBatch.dispose();

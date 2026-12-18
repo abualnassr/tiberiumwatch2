@@ -144,6 +144,13 @@ function boot() {
       return audio.setVolumes(vols);
     },
     getVolumes: () => audio.getVolumes(),
+    onSetEvaSpeech: (enabled) => {
+      audio.unlock();
+      return audio.setEvaSpeech(enabled);
+    },
+    getEvaSpeech: () => audio.getEvaSpeech(),
+    onSetQuality: (level) => scene.setQuality(level),
+    getQuality: () => scene.getQuality(),
     onUpdateSettings: (opts) => (input ? input.applySettings(opts) : opts),
     getSettings: () => (input ? input.getSettings() : { edgeScroll: true, panSpeed: 1.0 }),
     onReturnTitle: () => returnToTitle(),

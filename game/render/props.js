@@ -154,6 +154,114 @@ function applyTriplanarUVs(geo, scale = 0.5) {
   return g;
 }
 
+const _batchMat4 = new THREE.Matrix4();
+const _batchPos = new THREE.Vector3();
+const _batchQuat = new THREE.Quaternion();
+const _batchEuler = new THREE.Euler();
+const _batchScale = new THREE.Vector3();
+
+/**
+ * Check whether an HTMLImageElement / canvas / ImageBitmap has finished decoding so Three.js
+ * never emits "Texture marked for update but no image data found".
+ */
+function isImageReady(img) {
+  if (!img) return false;
+  if (typeof img.naturalWidth === 'number') {
+    return img.complete === true && img.naturalWidth > 0;
+  }
+  return (img.width || 0) > 0 && (img.height || 0) > 0;
+}
+
+/**
+ * Lightweight per-material static BufferGeometry batcher to slash draw calls without changing visuals.
+ */
+class GeoBatcher {
+  constructor() {
+    this.buckets = new Map();
+  }
+
+  add(geo, mat, opts = {}) {
+    let g = opts.reuse ? geo.clone() : geo;
+    if (opts.uvScaleX !== undefined || opts.uvScaleY !== undefined) {
+      scaleGeoUV(g, opts.uvScaleX ?? 1, opts.uvScaleY ?? 1);
+    }
+    if (opts.colorHex !== undefined && opts.colorHex !== null) {
+      const prev = g;
+      g = paintGeoColor(prev, opts.colorHex);
+      if (g !== prev) prev.dispose();
+    }
+
+    if (opts.matrix) {
+      g.applyMatrix4(opts.matrix);
+    } else if (
+      opts.x || opts.y || opts.z ||
+      opts.rx || opts.ry || opts.rz ||
+      (opts.sx !== undefined && opts.sx !== 1) ||
+      (opts.sy !== undefined && opts.sy !== 1) ||
+      (opts.sz !== undefined && opts.sz !== 1)
+    ) {
+      _batchPos.set(opts.x || 0, opts.y || 0, opts.z || 0);
+      _batchEuler.set(opts.rx || 0, opts.ry || 0, opts.rz || 0, 'XYZ');
+      _batchQuat.setFromEuler(_batchEuler);
+      _batchScale.set(opts.sx ?? 1, opts.sy ?? 1, opts.sz ?? 1);
+      _batchMat4.compose(_batchPos, _batchQuat, _batchScale);
+      g.applyMatrix4(_batchMat4);
+    }
+
+    let bucket = this.buckets.get(mat);
+    if (!bucket) {
+      bucket = { mat, geos: [], castShadow: false, receiveShadow: false };
+      this.buckets.set(mat, bucket);
+    }
+    if (opts.castShadow) bucket.castShadow = true;
+    if (opts.receiveShadow) bucket.receiveShadow = true;
+    bucket.geos.push(g);
+  }
+
+  flush(parent) {
+    const meshes = [];
+    for (const bucket of this.buckets.values()) {
+      if (bucket.geos.length === 0) continue;
+      const merged = mergeGeometries(bucket.geos);
+      for (let i = 0; i < bucket.geos.length; i++) bucket.geos[i].dispose();
+      const mesh = new THREE.Mesh(merged, bucket.mat);
+      mesh.castShadow = bucket.castShadow;
+      mesh.receiveShadow = bucket.receiveShadow;
+      if (parent) parent.add(mesh);
+      meshes.push(mesh);
+    }
+    this.buckets.clear();
+    return meshes;
+  }
+}
+
+/**
+ * Build 4 vertical facade walls into 1 single BufferGeometry (1 draw call vs 6-material BoxGeometry).
+ */
+function buildFacadeWallsGeometry(w, h, d, rxZ = 1, ryZ = 1, rxX = rxZ, ryX = ryZ) {
+  const front = scaleGeoUV(new THREE.PlaneGeometry(w, h), rxZ, ryZ);
+  front.translate(0, 0, d * 0.5);
+
+  const back = scaleGeoUV(new THREE.PlaneGeometry(w, h), rxZ, ryZ);
+  back.rotateY(Math.PI);
+  back.translate(0, 0, -d * 0.5);
+
+  const right = scaleGeoUV(new THREE.PlaneGeometry(d, h), rxX, ryX);
+  right.rotateY(Math.PI * 0.5);
+  right.translate(w * 0.5, 0, 0);
+
+  const left = scaleGeoUV(new THREE.PlaneGeometry(d, h), rxX, ryX);
+  left.rotateY(-Math.PI * 0.5);
+  left.translate(-w * 0.5, 0, 0);
+
+  const merged = mergeGeometries([front, back, right, left]);
+  front.dispose();
+  back.dispose();
+  right.dispose();
+  left.dispose();
+  return merged;
+}
+
 /**
  * Create a soft radial glow CanvasTexture for streetlamp halos & ground pools.
  */
@@ -673,10 +781,21 @@ export class PropsRenderer {
     this._tibBlueInst = null;
     this._tibGreenList = [];
     this._tibBlueList = [];
-    this._tibLights = [];
+    this._tibShimmerInst = null;
     this._tibFissureRings = [];
     this._tibGreenMat = null;
     this._tibBlueMat = null;
+
+    // Batched dynamic instanced meshes (repair huts, garrisons, spikes)
+    this._hutBeaconInst = null;
+    this._hutHaloInst = null;
+    this._hutRingInst = null;
+    this._garrisonBeaconInst = null;
+    this._garrisonPipInst = null;
+    this._spikeBeamInst = null;
+    this._spikeHeadInst = null;
+    this._spikeBeaconInst = null;
+    this._spikeRingInst = null;
 
     this._bridgeEntries = new Map();
     this._garrisonEntries = new Map();
@@ -705,12 +824,22 @@ export class PropsRenderer {
 
   /**
    * Load and cache 512x512 WebP PBR texture sets with optional independent UV tiling repeat.
+   * Only marks cloned variants needsUpdate once the underlying image has actually decoded.
    */
   _getPBR(name, rx = 1, ry = 1) {
     let base = this._pbrBase.get(name);
     if (!base) {
-      const load = (url, colorSpace, channel) => {
+      base = {
+        albedo: null,
+        normal: null,
+        albedoReady: false,
+        normalReady: false,
+        variants: [],
+      };
+      const load = (url, colorSpace, channel, readyKey) => {
         const t = this._texLoader.load(url, (loaded) => {
+          if (!isImageReady(loaded.image)) return;
+          base[readyKey] = true;
           for (const v of base.variants) {
             const target = v[channel];
             target.image = loaded.image;
@@ -723,13 +852,8 @@ export class PropsRenderer {
         t.colorSpace = colorSpace;
         return t;
       };
-      base = {
-        albedo: null,
-        normal: null,
-        variants: [],
-      };
-      base.albedo = load(`./assets/v2/textures/${name}_albedo.webp`, THREE.SRGBColorSpace, 'albedo');
-      base.normal = load(`./assets/v2/textures/${name}_normal.webp`, THREE.NoColorSpace, 'normal');
+      base.albedo = load(`./assets/v2/textures/${name}_albedo.webp`, THREE.SRGBColorSpace, 'albedo', 'albedoReady');
+      base.normal = load(`./assets/v2/textures/${name}_normal.webp`, THREE.NoColorSpace, 'normal', 'normalReady');
       this._pbrBase.set(name, base);
     }
 
@@ -740,21 +864,21 @@ export class PropsRenderer {
     const key = `${name}:${rx.toFixed(3)}:${ry.toFixed(3)}`;
     let variant = this._pbrVariants.get(key);
     if (!variant) {
-      const albedo = base.albedo.clone();
-      albedo.wrapS = THREE.RepeatWrapping;
-      albedo.wrapT = THREE.RepeatWrapping;
-      albedo.repeat.set(rx, ry);
-      albedo.anisotropy = this._maxAniso;
-      albedo.colorSpace = THREE.SRGBColorSpace;
-      if (albedo.image) albedo.needsUpdate = true;
-
-      const normal = base.normal.clone();
-      normal.wrapS = THREE.RepeatWrapping;
-      normal.wrapT = THREE.RepeatWrapping;
-      normal.repeat.set(rx, ry);
-      normal.anisotropy = this._maxAniso;
-      normal.colorSpace = THREE.NoColorSpace;
-      if (normal.image) normal.needsUpdate = true;
+      const makeVariantTex = (srcTex, isReady, colorSpace) => {
+        const tex = new THREE.Texture();
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(rx, ry);
+        tex.anisotropy = this._maxAniso;
+        tex.colorSpace = colorSpace;
+        if (isReady && isImageReady(srcTex.image)) {
+          tex.image = srcTex.image;
+          tex.needsUpdate = true;
+        }
+        return tex;
+      };
+      const albedo = makeVariantTex(base.albedo, base.albedoReady, THREE.SRGBColorSpace);
+      const normal = makeVariantTex(base.normal, base.normalReady, THREE.NoColorSpace);
 
       variant = { albedo, normal };
       base.variants.push(variant);
@@ -804,14 +928,24 @@ export class PropsRenderer {
   }
 
   _clearProps() {
+    const disposedGeos = new Set();
+    const disposedMats = new Set();
     while (this.root.children.length > 0) {
       const child = this.root.children[0];
       this.root.remove(child);
       child.traverse((obj) => {
-        if (obj.geometry && obj.geometry !== this._foxholeGeoCache) obj.geometry.dispose();
+        if (obj.geometry && obj.geometry !== this._foxholeGeoCache && !disposedGeos.has(obj.geometry)) {
+          disposedGeos.add(obj.geometry);
+          obj.geometry.dispose();
+        }
         if (obj.material) {
-          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-          else obj.material.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mats) {
+            if (m && !disposedMats.has(m)) {
+              disposedMats.add(m);
+              m.dispose();
+            }
+          }
         }
       });
     }
@@ -819,10 +953,19 @@ export class PropsRenderer {
     this._tibBlueInst = null;
     this._tibGreenList = [];
     this._tibBlueList = [];
-    this._tibLights = [];
+    this._tibShimmerInst = null;
     this._tibFissureRings = [];
     this._tibGreenMat = null;
     this._tibBlueMat = null;
+    this._hutBeaconInst = null;
+    this._hutHaloInst = null;
+    this._hutRingInst = null;
+    this._garrisonBeaconInst = null;
+    this._garrisonPipInst = null;
+    this._spikeBeamInst = null;
+    this._spikeHeadInst = null;
+    this._spikeBeaconInst = null;
+    this._spikeRingInst = null;
     this._bridgeEntries.clear();
     this._garrisonEntries.clear();
     this._spikeEntries.clear();
@@ -865,7 +1008,7 @@ export class PropsRenderer {
   }
 
   // ==========================================================================
-  // 1. TIBERIUM FIELDS (Sunken Fissures + Instanced Faceted Crystal Clusters)
+  // 1. TIBERIUM FIELDS (Merged Fissures + Instanced Faceted Crystal Clusters, ZERO PointLights)
   // ==========================================================================
   _buildTiberiumFields(state) {
     const fields = state.tiberiumFields || [];
@@ -884,8 +1027,14 @@ export class PropsRenderer {
     });
     const coreGeo = new THREE.CircleGeometry(1.28, 14);
     coreGeo.rotateX(-Math.PI / 2);
-    const shimmerGeo = new THREE.RingGeometry(0.6, 1.35, 16);
-    shimmerGeo.rotateX(-Math.PI / 2);
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.88,
+    });
+
+    const fissureBatch = new GeoBatcher();
 
     for (let fIdx = 0; fIdx < fields.length; fIdx++) {
       const field = fields[fIdx];
@@ -894,44 +1043,33 @@ export class PropsRenderer {
       const fz = field.fissure?.z ?? field.z;
       const fy = field.fissure?.y ?? this._heightAt(state, fx, fz);
 
-      const fissureGroup = new THREE.Group();
-      fissureGroup.position.set(fx, fy + 0.04, fz);
-
-      const rim = new THREE.Mesh(craterRingGeo, craterMat);
-      rim.scale.set(1, 0.45, 1);
-      rim.receiveShadow = true;
-      fissureGroup.add(rim);
-
-      const coreMat = new THREE.MeshBasicMaterial({
-        color: isBlue ? 0x38d0ff : 0x2cff70,
-        transparent: true,
-        opacity: 0.88,
+      fissureBatch.add(craterRingGeo, craterMat, {
+        reuse: true,
+        x: fx,
+        y: fy + 0.04,
+        z: fz,
+        sy: 0.45,
+        castShadow: false,
+        receiveShadow: true,
       });
-      const core = new THREE.Mesh(coreGeo, coreMat);
-      core.position.y = 0.06;
-      fissureGroup.add(core);
 
-      const shimmerMat = new THREE.MeshBasicMaterial({
-        color: isBlue ? 0x6ce4ff : 0x62ff96,
-        transparent: true,
-        opacity: 0.45,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
+      fissureBatch.add(coreGeo, coreMat, {
+        reuse: true,
+        x: fx,
+        y: fy + 0.1,
+        z: fz,
+        colorHex: isBlue ? 0x38d0ff : 0x2cff70,
+        castShadow: false,
+        receiveShadow: false,
       });
-      const shimmer = new THREE.Mesh(shimmerGeo, shimmerMat);
-      shimmer.position.y = 0.35;
-      fissureGroup.add(shimmer);
-      this._tibFissureRings.push({ mesh: shimmer, mat: shimmerMat, phase: fIdx * 1.37 });
 
-      if (this._tibLights.length < 6) {
-        const pt = new THREE.PointLight(isBlue ? 0x28b8ff : 0x22ff66, isBlue ? 4.4 : 3.4, 21, 1.7);
-        pt.position.set(fx, fy + 2.2, fz);
-        this.root.add(pt);
-        this._tibLights.push({ light: pt, baseIntensity: pt.intensity, phase: fIdx * 1.1 });
-      }
-
-      this.root.add(fissureGroup);
+      this._tibFissureRings.push({
+        x: fx,
+        y: fy + 0.04,
+        z: fz,
+        baseColor: new THREE.Color(isBlue ? 0x6ce4ff : 0x62ff96),
+        phase: fIdx * 1.37,
+      });
 
       const crystals = field.crystals || [];
       for (let i = 0; i < crystals.length; i++) {
@@ -943,10 +1081,46 @@ export class PropsRenderer {
           z: c.z,
           rot: c.rot ?? i * 2.39996,
           baseScale: c.scale ?? 1.0,
+          lastAmount: -1,
         };
         if (isBlue) blueList.push(entry);
         else greenList.push(entry);
       }
+    }
+
+    craterRingGeo.dispose();
+    coreGeo.dispose();
+    fissureBatch.flush(this.root);
+
+    // Single InstancedMesh for all rising Tiberium fissure shimmer rings
+    if (this._tibFissureRings.length > 0) {
+      const shimmerGeo = new THREE.RingGeometry(0.6, 1.35, 16);
+      shimmerGeo.rotateX(-Math.PI / 2);
+      const shimmerMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 1.0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      this._tibShimmerInst = new THREE.InstancedMesh(shimmerGeo, shimmerMat, this._tibFissureRings.length);
+      this._tibShimmerInst.castShadow = false;
+      this._tibShimmerInst.receiveShadow = false;
+      this._tibShimmerInst.frustumCulled = false;
+      this._tibShimmerInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      for (let i = 0; i < this._tibFissureRings.length; i++) {
+        const fr = this._tibFissureRings[i];
+        this._dummy.position.set(fr.x, fr.y + 0.35, fr.z);
+        this._dummy.rotation.set(0, 0, 0);
+        this._dummy.scale.setScalar(1);
+        this._dummy.updateMatrix();
+        this._tibShimmerInst.setMatrixAt(i, this._dummy.matrix);
+        this._tibShimmerInst.setColorAt(i, fr.baseColor);
+      }
+      this._tibShimmerInst.instanceMatrix.needsUpdate = true;
+      if (this._tibShimmerInst.instanceColor) this._tibShimmerInst.instanceColor.needsUpdate = true;
+      this.root.add(this._tibShimmerInst);
     }
 
     const clusterGeo = buildCrystalClusterGeometry();
@@ -961,7 +1135,7 @@ export class PropsRenderer {
         envMapIntensity: 1.5,
       });
       this._tibGreenInst = new THREE.InstancedMesh(clusterGeo, this._tibGreenMat, greenList.length);
-      this._tibGreenInst.castShadow = true;
+      this._tibGreenInst.castShadow = false;
       this._tibGreenInst.receiveShadow = true;
       this._tibGreenInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       this.root.add(this._tibGreenInst);
@@ -977,28 +1151,40 @@ export class PropsRenderer {
         metalness: 0.26,
         envMapIntensity: 1.7,
       });
-      this._tibBlueInst = new THREE.InstancedMesh(clusterGeo.clone(), this._tibBlueMat, blueList.length);
-      this._tibBlueInst.castShadow = true;
+      this._tibBlueInst = new THREE.InstancedMesh(
+        greenList.length > 0 ? clusterGeo.clone() : clusterGeo,
+        this._tibBlueMat,
+        blueList.length
+      );
+      this._tibBlueInst.castShadow = false;
       this._tibBlueInst.receiveShadow = true;
       this._tibBlueInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       this.root.add(this._tibBlueInst);
       this._tibBlueList = blueList;
+    } else if (greenList.length === 0) {
+      clusterGeo.dispose();
     }
 
-    this._syncTiberiumMatrices();
+    this._syncTiberiumMatrices(true);
   }
 
-  _syncTiberiumMatrices() {
+  _syncTiberiumMatrices(force = false) {
     const updateBatch = (inst, list) => {
       if (!inst || list.length === 0) return;
+      let dirty = false;
       for (let i = 0; i < list.length; i++) {
         const item = list[i];
         const c = item.crystal;
         const maxA = Math.max(1, c.maxAmount || 100);
-        const frac = clamp((c.amount ?? maxA) / maxA, 0, 1);
+        const curAmt = c.amount ?? maxA;
+        if (!force && curAmt === item.lastAmount) continue;
+        item.lastAmount = curAmt;
+        dirty = true;
 
+        const frac = clamp(curAmt / maxA, 0, 1);
         if (frac <= 0.01) {
           this._dummy.position.set(item.x, item.y - 5, item.z);
+          this._dummy.rotation.set(0, 0, 0);
           this._dummy.scale.set(0.0001, 0.0001, 0.0001);
         } else {
           const s = item.baseScale * (0.32 + 0.78 * Math.pow(frac, 0.55));
@@ -1009,7 +1195,7 @@ export class PropsRenderer {
         this._dummy.updateMatrix();
         inst.setMatrixAt(i, this._dummy.matrix);
       }
-      inst.instanceMatrix.needsUpdate = true;
+      if (dirty) inst.instanceMatrix.needsUpdate = true;
     };
 
     updateBatch(this._tibGreenInst, this._tibGreenList);
@@ -1017,7 +1203,7 @@ export class PropsRenderer {
   }
 
   // ==========================================================================
-  // 2. DESTRUCTIBLE STEEL-TRUSS BRIDGES & REPAIR HUTS (Full PBR + Dramatic Ruins)
+  // 2. DESTRUCTIBLE STEEL-TRUSS BRIDGES & REPAIR HUTS (Batched PBR + Ruins)
   // ==========================================================================
   _buildBridges(state) {
     const bridges = state.bridges || [];
@@ -1025,25 +1211,13 @@ export class PropsRenderer {
 
     const steelMat = this._makePBRMat('steel', 2.0, 0.5, {
       color: 0xbac4ce,
-      roughness: 0.44,
-      metalness: 0.74,
-      normalScale: 1.15,
-      envMapIntensity: 1.35,
-    });
-    const steelPostMat = this._makePBRMat('steel', 0.45, 1.4, {
-      color: 0xadb8c2,
       roughness: 0.46,
       metalness: 0.72,
       normalScale: 1.15,
       envMapIntensity: 1.3,
+      vertexColors: true,
     });
-    const darkSteelMat = this._makePBRMat('steel', 1.6, 0.4, {
-      color: 0x727880,
-      roughness: 0.54,
-      metalness: 0.68,
-      normalScale: 1.1,
-      envMapIntensity: 1.15,
-    });
+    const DARK_STEEL_TINT = 0x626870;
     const charredSteelMat = this._makePBRMat('steel', 1.5, 0.5, {
       color: 0x3b3836,
       roughness: 0.74,
@@ -1056,32 +1230,17 @@ export class PropsRenderer {
       metalness: 0.06,
       normalScale: 1.05,
     });
-    const concreteCurbMat = this._makePBRMat('concrete', 0.45, 3.5, {
-      color: 0xbab7b0,
-      roughness: 0.86,
-      metalness: 0.06,
-      normalScale: 0.95,
-    });
     const charredConcreteMat = this._makePBRMat('concrete', 1.2, 1.2, {
       color: 0x5c5853,
       roughness: 0.92,
       metalness: 0.05,
       normalScale: 1.15,
     });
-    const hazardMat = new THREE.MeshStandardMaterial({
-      color: 0xe6ab22,
-      roughness: 0.48,
-      metalness: 0.28,
-    });
-    const yellowLineMat = new THREE.MeshStandardMaterial({
-      color: 0xecc03c,
-      roughness: 0.74,
-      metalness: 0.04,
-    });
-    const whiteLineMat = new THREE.MeshStandardMaterial({
-      color: 0xd9dee3,
-      roughness: 0.78,
-      metalness: 0.04,
+    const paintMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.64,
+      metalness: 0.14,
     });
     const charredAsphaltMat = this._makePBRMat('asphalt', 1.2, 1.4, {
       color: 0x444240,
@@ -1089,17 +1248,25 @@ export class PropsRenderer {
       metalness: 0.1,
       normalScale: 1.25,
     });
-    const rebarMat = new THREE.MeshStandardMaterial({
-      color: 0x3a2e28,
-      roughness: 0.72,
-      metalness: 0.65,
-    });
     const smokeMat = new THREE.MeshBasicMaterial({
       color: 0x181614,
       transparent: true,
       opacity: 0.5,
       depthWrite: false,
     });
+
+    const hutStaticBatch = new GeoBatcher();
+    const allHuts = [];
+    const builtEntries = [];
+    const hutMat4 = new THREE.Matrix4();
+    const hutLocalMat4 = new THREE.Matrix4();
+    const hutCombinedMat4 = new THREE.Matrix4();
+    const hutPos = new THREE.Vector3();
+    const hutQuat = new THREE.Quaternion();
+    const hutScale = new THREE.Vector3(1, 1, 1);
+    const localPos = new THREE.Vector3();
+    const localQuat = new THREE.Quaternion();
+    const localEuler = new THREE.Euler();
 
     for (const b of bridges) {
       let yaw = b.yaw || 0;
@@ -1137,41 +1304,51 @@ export class PropsRenderer {
         normalScale: 1.0,
       });
 
-      // --- INTACT BRIDGE ---
+      // --- INTACT BRIDGE (merged by material -> 5 draw calls total!) ---
       const intactGroup = new THREE.Group();
       bridgeRoot.add(intactGroup);
+      const intactBatch = new GeoBatcher();
 
-      // Asphalt roadway deck slab + steel under-deck flange girders
-      const deck = new THREE.Mesh(new THREE.BoxGeometry(wid, 0.52, len), deckMat);
-      deck.position.y = -0.14;
-      deck.castShadow = true;
-      deck.receiveShadow = true;
-      intactGroup.add(deck);
+      // Asphalt roadway deck slab
+      intactBatch.add(new THREE.BoxGeometry(wid, 0.52, len), deckMat, {
+        y: -0.14,
+        castShadow: true,
+        receiveShadow: true,
+      });
 
       // Steel under-deck longitudinal I-beams
       for (const bx of [-wid * 0.34, 0, wid * 0.34]) {
-        const subBeam = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.45, len * 0.96), darkSteelMat);
-        subBeam.position.set(bx, -0.58, 0);
-        intactGroup.add(subBeam);
+        intactBatch.add(new THREE.BoxGeometry(0.32, 0.45, len * 0.96), steelMat, {
+          x: bx,
+          y: -0.58,
+          colorHex: DARK_STEEL_TINT,
+          castShadow: false,
+        });
       }
 
       // Crisp painted yellow dashed center road stripes
       const dashCount = Math.max(4, Math.floor(len / 3.0));
       for (let i = 0; i < dashCount; i++) {
         const z = lerp(-len * 0.43, len * 0.43, dashCount === 1 ? 0.5 : i / (dashCount - 1));
-        const dash = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.03, 1.45), yellowLineMat);
-        dash.position.set(0, 0.135, z);
-        dash.receiveShadow = true;
-        intactGroup.add(dash);
+        intactBatch.add(new THREE.BoxGeometry(0.22, 0.03, 1.45), paintMat, {
+          y: 0.135,
+          z,
+          colorHex: 0xecc03c,
+          castShadow: false,
+          receiveShadow: true,
+        });
       }
 
       // Crisp painted white outer lane shoulder stripes
       const halfW = wid * 0.5;
       for (const side of [-1, 1]) {
-        const edgeLine = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.028, len * 0.96), whiteLineMat);
-        edgeLine.position.set(side * (halfW - 0.88), 0.135, 0);
-        edgeLine.receiveShadow = true;
-        intactGroup.add(edgeLine);
+        intactBatch.add(new THREE.BoxGeometry(0.14, 0.028, len * 0.96), paintMat, {
+          x: side * (halfW - 0.88),
+          y: 0.135,
+          colorHex: 0xd9dee3,
+          castShadow: false,
+          receiveShadow: true,
+        });
       }
 
       // Raised concrete curbs + hazard guardrails + riveted steel Warren trusses
@@ -1182,52 +1359,72 @@ export class PropsRenderer {
       for (const side of [-1, 1]) {
         const sx = side * (halfW - 0.25);
 
-        // Concrete side curb
-        const curb = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.64, len), concreteCurbMat);
-        curb.position.set(sx, 0.22, 0);
-        curb.castShadow = true;
-        curb.receiveShadow = true;
-        intactGroup.add(curb);
+        // Concrete side curb (UV scaled to match vertical/longitudinal concrete curb look)
+        intactBatch.add(new THREE.BoxGeometry(0.58, 0.64, len), concreteMat, {
+          x: sx,
+          y: 0.22,
+          uvScaleX: 0.3,
+          uvScaleY: 2.33,
+          castShadow: true,
+          receiveShadow: true,
+        });
 
         // Lower riveted steel side plate girder
-        const botChord = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.44, len * 0.98), steelMat);
-        botChord.position.set(side * (halfW + 0.05), -0.1, 0);
-        botChord.castShadow = true;
-        intactGroup.add(botChord);
+        intactBatch.add(new THREE.BoxGeometry(0.24, 0.44, len * 0.98), steelMat, {
+          x: side * (halfW + 0.05),
+          y: -0.1,
+          castShadow: true,
+        });
 
         // Top riveted steel chord
-        const topChord = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.32, len * 0.92), steelMat);
-        topChord.position.set(sx, trussH, 0);
-        topChord.castShadow = true;
-        intactGroup.add(topChord);
+        intactBatch.add(new THREE.BoxGeometry(0.32, 0.32, len * 0.92), steelMat, {
+          x: sx,
+          y: trussH,
+          castShadow: true,
+        });
 
         // High-vis yellow hazard guardrail
-        const rail = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.2, len * 0.95), hazardMat);
-        rail.position.set(side * (halfW - 0.56), 0.74, 0);
-        intactGroup.add(rail);
+        intactBatch.add(new THREE.BoxGeometry(0.14, 0.2, len * 0.95), paintMat, {
+          x: side * (halfW - 0.56),
+          y: 0.74,
+          colorHex: 0xe6ab22,
+          castShadow: false,
+          receiveShadow: true,
+        });
 
         // Vertical posts, steel gusset plates & diagonal Warren braces
         for (let i = 0; i <= bays; i++) {
           const z = -len * 0.46 + (i / bays) * (len * 0.92);
-          const post = new THREE.Mesh(new THREE.BoxGeometry(0.28, trussH, 0.28), steelPostMat);
-          post.position.set(sx, trussH * 0.5, z);
-          post.castShadow = true;
-          intactGroup.add(post);
+          intactBatch.add(new THREE.BoxGeometry(0.28, trussH, 0.28), steelMat, {
+            x: sx,
+            y: trussH * 0.5,
+            z,
+            uvScaleX: 0.225,
+            uvScaleY: 2.8,
+            castShadow: true,
+          });
 
-          // Riveted gusset joint plate at top & base
-          const gussetTop = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.42, 0.48), darkSteelMat);
-          gussetTop.position.set(sx, trussH - 0.14, z);
-          intactGroup.add(gussetTop);
+          // Riveted gusset joint plate at top
+          intactBatch.add(new THREE.BoxGeometry(0.34, 0.42, 0.48), steelMat, {
+            x: sx,
+            y: trussH - 0.14,
+            z,
+            colorHex: DARK_STEEL_TINT,
+            castShadow: false,
+          });
 
           if (i < bays) {
             const zMid = z + (len * 0.92) / (bays * 2);
             const diagLen = Math.hypot(bayLen * 0.92, trussH - 0.35);
-            const diag = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.2, diagLen), darkSteelMat);
-            diag.position.set(sx, trussH * 0.52, zMid);
             const tilt = Math.atan2(trussH - 0.35, bayLen * 0.92);
-            diag.rotation.x = i % 2 === 0 ? tilt : -tilt;
-            diag.castShadow = true;
-            intactGroup.add(diag);
+            intactBatch.add(new THREE.BoxGeometry(0.18, 0.2, diagLen), steelMat, {
+              x: sx,
+              y: trussH * 0.52,
+              z: zMid,
+              rx: i % 2 === 0 ? tilt : -tilt,
+              colorHex: DARK_STEEL_TINT,
+              castShadow: true,
+            });
           }
         }
       }
@@ -1236,16 +1433,21 @@ export class PropsRenderer {
       const portals = Math.max(2, bays - 1);
       for (let i = 0; i < portals; i++) {
         const z = lerp(-len * 0.38, len * 0.38, portals === 1 ? 0.5 : i / (portals - 1));
-        const beam = new THREE.Mesh(new THREE.BoxGeometry(wid - 0.28, 0.3, 0.34), steelMat);
-        beam.position.set(0, trussH, z);
-        beam.castShadow = true;
-        intactGroup.add(beam);
+        intactBatch.add(new THREE.BoxGeometry(wid - 0.28, 0.3, 0.34), steelMat, {
+          y: trussH,
+          z,
+          castShadow: true,
+        });
 
         for (const side of [-1, 1]) {
-          const knee = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.16, 0.18), darkSteelMat);
-          knee.position.set(side * (halfW - 0.65), trussH - 0.38, z);
-          knee.rotation.z = side * 0.72;
-          intactGroup.add(knee);
+          intactBatch.add(new THREE.BoxGeometry(0.95, 0.16, 0.18), steelMat, {
+            x: side * (halfW - 0.65),
+            y: trussH - 0.38,
+            z,
+            rz: side * 0.72,
+            colorHex: DARK_STEEL_TINT,
+            castShadow: false,
+          });
         }
       }
 
@@ -1254,101 +1456,132 @@ export class PropsRenderer {
         const isEnd = Math.abs(zFrac) > 0.4;
         const pierW = isEnd ? wid + 0.9 : wid * 0.78;
         const pierD = isEnd ? 2.5 : 1.4;
-        const pier = new THREE.Mesh(new THREE.BoxGeometry(pierW, 8.6, pierD), concreteMat);
-        pier.position.set(0, -4.6, len * zFrac);
-        pier.castShadow = true;
-        pier.receiveShadow = true;
-        intactGroup.add(pier);
+        intactBatch.add(new THREE.BoxGeometry(pierW, 8.6, pierD), concreteMat, {
+          y: -4.6,
+          z: len * zFrac,
+          castShadow: true,
+          receiveShadow: true,
+        });
 
-        // Stepped concrete pier cap bolster right beneath girders
-        const cap = new THREE.Mesh(new THREE.BoxGeometry(pierW + 0.35, 0.48, pierD + 0.32), concreteMat);
-        cap.position.set(0, -0.62, len * zFrac);
-        cap.receiveShadow = true;
-        intactGroup.add(cap);
+        intactBatch.add(new THREE.BoxGeometry(pierW + 0.35, 0.48, pierD + 0.32), concreteMat, {
+          y: -0.62,
+          z: len * zFrac,
+          castShadow: false,
+          receiveShadow: true,
+        });
       }
 
-      // --- COLLAPSED RUINS GROUP (Dramatic twisted steel girders + rubble stubs + rising smoke) ---
+      intactBatch.flush(intactGroup);
+
+      // --- COLLAPSED RUINS GROUP (merged by material -> 4 static meshes + smoke) ---
       const ruinedGroup = new THREE.Group();
       bridgeRoot.add(ruinedGroup);
+      const ruinedBatch = new GeoBatcher();
 
       // Fractured mid-river concrete pier stumps sticking out of water
       for (const zFrac of [-0.18, 0.18]) {
-        const stump = new THREE.Mesh(new THREE.BoxGeometry(wid * 0.74, 5.2, 1.35), charredConcreteMat);
-        stump.position.set(0, -4.6, len * zFrac);
-        stump.rotation.z = zFrac * 0.14;
-        stump.receiveShadow = true;
-        ruinedGroup.add(stump);
+        ruinedBatch.add(new THREE.BoxGeometry(wid * 0.74, 5.2, 1.35), charredConcreteMat, {
+          y: -4.6,
+          z: len * zFrac,
+          rz: zFrac * 0.14,
+          castShadow: false,
+          receiveShadow: true,
+        });
 
-        const capChunk = new THREE.Mesh(new THREE.DodecahedronGeometry(0.9, 1), charredConcreteMat);
-        capChunk.scale.set(1.6, 0.45, 0.9);
-        capChunk.position.set(zFrac * 3.5, -2.05, len * zFrac);
-        ruinedGroup.add(capChunk);
+        ruinedBatch.add(new THREE.DodecahedronGeometry(0.9, 1), charredConcreteMat, {
+          x: zFrac * 3.5,
+          y: -2.05,
+          z: len * zFrac,
+          sx: 1.6,
+          sy: 0.45,
+          sz: 0.9,
+          castShadow: false,
+          receiveShadow: true,
+        });
       }
 
       // Broken concrete abutments, plunging snapped decks, twisted girders & rebar at both ends
       for (const endSign of [-1, 1]) {
-        const stub = new THREE.Mesh(new THREE.BoxGeometry(wid + 0.85, 8.2, 2.7), charredConcreteMat);
-        stub.position.set(0, -4.3, endSign * len * 0.46);
-        stub.receiveShadow = true;
-        ruinedGroup.add(stub);
+        ruinedBatch.add(new THREE.BoxGeometry(wid + 0.85, 8.2, 2.7), charredConcreteMat, {
+          y: -4.3,
+          z: endSign * len * 0.46,
+          castShadow: false,
+          receiveShadow: true,
+        });
 
-        // Snapped sagging asphalt road slab plunging into the river
-        const brokenSlab = new THREE.Mesh(new THREE.BoxGeometry(wid * 0.95, 0.56, len * 0.34), charredAsphaltMat);
-        brokenSlab.position.set(0, -1.68, endSign * len * 0.27);
-        brokenSlab.rotation.x = endSign * 0.46;
-        brokenSlab.rotation.z = endSign * 0.09;
-        brokenSlab.castShadow = true;
-        brokenSlab.receiveShadow = true;
-        ruinedGroup.add(brokenSlab);
+        ruinedBatch.add(new THREE.BoxGeometry(wid * 0.95, 0.56, len * 0.34), charredAsphaltMat, {
+          y: -1.68,
+          z: endSign * len * 0.27,
+          rx: endSign * 0.46,
+          rz: endSign * 0.09,
+          castShadow: false,
+          receiveShadow: true,
+        });
 
-        // Torn yellow lane stripe stub on the sagging slab
-        const tornDash = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.03, 1.35), yellowLineMat);
-        tornDash.position.set(0, -1.05, endSign * len * 0.33);
-        tornDash.rotation.x = endSign * 0.46;
-        ruinedGroup.add(tornDash);
+        ruinedBatch.add(new THREE.BoxGeometry(0.22, 0.03, 1.35), paintMat, {
+          y: -1.05,
+          z: endSign * len * 0.33,
+          rx: endSign * 0.46,
+          colorHex: 0xecc03c,
+          castShadow: false,
+        });
 
-        // Twisted broken riveted steel side girders & snapped truss posts on both sides
         for (const side of [-1, 1]) {
           const sx = side * (halfW - 0.35);
-          const girder = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.34, len * 0.38), charredSteelMat);
-          girder.position.set(sx, -0.45 + side * 0.28, endSign * len * 0.22);
-          girder.rotation.x = endSign * (0.52 + side * 0.14);
-          girder.rotation.y = side * endSign * 0.22;
-          girder.rotation.z = side * 0.18;
-          girder.castShadow = true;
-          ruinedGroup.add(girder);
+          ruinedBatch.add(new THREE.BoxGeometry(0.32, 0.34, len * 0.38), charredSteelMat, {
+            x: sx,
+            y: -0.45 + side * 0.28,
+            z: endSign * len * 0.22,
+            rx: endSign * (0.52 + side * 0.14),
+            ry: side * endSign * 0.22,
+            rz: side * 0.18,
+            castShadow: false,
+          });
 
-          // Bent snapped vertical post still anchored to the abutment
-          const snappedPost = new THREE.Mesh(new THREE.BoxGeometry(0.26, 2.2, 0.26), darkSteelMat);
-          snappedPost.position.set(sx, 0.82, endSign * len * 0.43);
-          snappedPost.rotation.x = -endSign * 0.32;
-          snappedPost.rotation.z = side * 0.18;
-          snappedPost.castShadow = true;
-          ruinedGroup.add(snappedPost);
+          ruinedBatch.add(new THREE.BoxGeometry(0.26, 2.2, 0.26), charredSteelMat, {
+            x: sx,
+            y: 0.82,
+            z: endSign * len * 0.43,
+            rx: -endSign * 0.32,
+            rz: side * 0.18,
+            castShadow: false,
+          });
         }
 
-        // Twisted dangling overhead cross-beam
-        const bentBeam = new THREE.Mesh(new THREE.BoxGeometry(wid * 0.72, 0.26, 0.3), charredSteelMat);
-        bentBeam.position.set(endSign * 0.6, 0.45, endSign * len * 0.35);
-        bentBeam.rotation.set(endSign * 0.35, endSign * 0.28, -endSign * 0.42);
-        bentBeam.castShadow = true;
-        ruinedGroup.add(bentBeam);
+        ruinedBatch.add(new THREE.BoxGeometry(wid * 0.72, 0.26, 0.3), charredSteelMat, {
+          x: endSign * 0.6,
+          y: 0.45,
+          z: endSign * len * 0.35,
+          rx: endSign * 0.35,
+          ry: endSign * 0.28,
+          rz: -endSign * 0.42,
+          castShadow: false,
+        });
 
-        // Jagged concrete rubble chunks & protruding steel rebar along snapped deck edge
         for (let k = 0; k < 4; k++) {
           const rx = lerp(-halfW * 0.72, halfW * 0.72, k / 3);
-          const chunk = new THREE.Mesh(new THREE.DodecahedronGeometry(0.45 + (k % 2) * 0.18, 0), charredConcreteMat);
-          chunk.scale.set(1.2, 0.65, 1.1);
-          chunk.position.set(rx, -0.15, endSign * len * 0.39);
-          ruinedGroup.add(chunk);
+          ruinedBatch.add(new THREE.DodecahedronGeometry(0.45 + (k % 2) * 0.18, 0), charredConcreteMat, {
+            x: rx,
+            y: -0.15,
+            z: endSign * len * 0.39,
+            sx: 1.2,
+            sy: 0.65,
+            sz: 1.1,
+            castShadow: false,
+          });
 
-          const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.035, 1.55, 5), rebarMat);
-          rod.position.set(rx, -0.25, endSign * len * 0.35);
-          rod.rotation.x = Math.PI * 0.5 + endSign * (0.25 + (k % 2) * 0.18);
-          rod.rotation.z = (k - 1.5) * 0.22;
-          ruinedGroup.add(rod);
+          ruinedBatch.add(new THREE.CylinderGeometry(0.03, 0.035, 1.55, 5), charredSteelMat, {
+            x: rx,
+            y: -0.25,
+            z: endSign * len * 0.35,
+            rx: Math.PI * 0.5 + endSign * (0.25 + (k % 2) * 0.18),
+            rz: (k - 1.5) * 0.22,
+            castShadow: false,
+          });
         }
       }
+
+      ruinedBatch.flush(ruinedGroup);
 
       // Rising animated dark smoke plumes over the destroyed bridge gap
       const smokePuffs = [];
@@ -1362,83 +1595,41 @@ export class PropsRenderer {
         smokePuffs.push({ mesh: puff, baseX: bxOff, baseZ: bzOff, phase: i * 0.63 });
       }
 
-      // --- TWO BRIDGE REPAIR HUTS (hutA & hutB) with Glowing Warning Beacons ---
+      // --- TWO BRIDGE REPAIR HUTS (static geometry merged globally + beacons instanced) ---
       const hutBeacons = [];
       const huts = [b.hutA, b.hutB].filter(Boolean);
-      const { halo } = this._getLampTextures();
 
       for (const h of huts) {
         const hy = this._heightAt(state, h.x, h.z);
-        const hutGroup = new THREE.Group();
-        hutGroup.position.set(h.x, hy, h.z);
-        hutGroup.rotation.y = yaw;
+        hutPos.set(h.x, hy, h.z);
+        hutQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+        hutMat4.compose(hutPos, hutQuat, hutScale);
 
-        // Concrete control booth body
-        const body = new THREE.Mesh(new THREE.BoxGeometry(2.4, 1.95, 2.2), concreteMat);
-        body.position.y = 0.975;
-        body.castShadow = true;
-        body.receiveShadow = true;
-        hutGroup.add(body);
+        const addHutPart = (geo, mat, lx, ly, lz, lrx = 0, lry = 0, lrz = 0, colorHex = null) => {
+          localPos.set(lx, ly, lz);
+          localEuler.set(lrx, lry, lrz, 'XYZ');
+          localQuat.setFromEuler(localEuler);
+          hutLocalMat4.compose(localPos, localQuat, hutScale);
+          hutCombinedMat4.multiplyMatrices(hutMat4, hutLocalMat4);
+          hutStaticBatch.add(geo, mat, {
+            matrix: hutCombinedMat4,
+            colorHex,
+            castShadow: false,
+            receiveShadow: true,
+          });
+        };
 
-        // Riveted sloped steel roof overhang
-        const roof = new THREE.Mesh(new THREE.BoxGeometry(2.75, 0.26, 2.55), steelMat);
-        roof.position.y = 2.04;
-        roof.rotation.z = 0.08;
-        roof.castShadow = true;
-        hutGroup.add(roof);
+        addHutPart(new THREE.BoxGeometry(2.4, 1.95, 2.2), concreteMat, 0, 0.975, 0);
+        addHutPart(new THREE.BoxGeometry(2.75, 0.26, 2.55), steelMat, 0, 2.04, 0, 0, 0, 0.08);
+        addHutPart(new THREE.BoxGeometry(0.86, 1.48, 0.08), steelMat, 0, 0.82, 1.11, 0, 0, 0, DARK_STEEL_TINT);
+        addHutPart(new THREE.BoxGeometry(0.42, 0.62, 0.22), steelMat, 1.26, 1.15, 0, 0, 0, 0, DARK_STEEL_TINT);
+        addHutPart(new THREE.BoxGeometry(2.48, 0.24, 2.28), paintMat, 0, 0.26, 0, 0, 0, 0, 0xe6ab22);
+        addHutPart(new THREE.CylinderGeometry(0.16, 0.22, 0.34, 8), steelMat, 0, 2.28, 0, 0, 0, 0, DARK_STEEL_TINT);
 
-        // Recessed steel service door + side electrical conduit box
-        const door = new THREE.Mesh(new THREE.BoxGeometry(0.86, 1.48, 0.08), darkSteelMat);
-        door.position.set(0, 0.82, 1.11);
-        hutGroup.add(door);
-
-        const conduit = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.62, 0.22), darkSteelMat);
-        conduit.position.set(1.26, 1.15, 0);
-        hutGroup.add(conduit);
-
-        // Yellow safety hazard bumper band
-        const trim = new THREE.Mesh(new THREE.BoxGeometry(2.48, 0.24, 2.28), hazardMat);
-        trim.position.y = 0.26;
-        hutGroup.add(trim);
-
-        // Beacon mast pedestal + glowing warning dome + additive halo glow
-        const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 0.34, 8), darkSteelMat);
-        pedestal.position.set(0, 2.28, 0);
-        hutGroup.add(pedestal);
-
-        const beaconMat = new THREE.MeshBasicMaterial({ color: 0x38ff80 });
-        const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.32, 12, 10), beaconMat);
-        beacon.position.set(0, 2.58, 0);
-        hutGroup.add(beacon);
-
-        const haloMat = new THREE.MeshBasicMaterial({
-          map: halo || null,
-          color: 0x38ff80,
-          transparent: true,
-          opacity: 0.55,
-          depthWrite: false,
-          blending: THREE.AdditiveBlending,
-          side: THREE.DoubleSide,
-        });
-        const haloMesh = new THREE.Mesh(new THREE.SphereGeometry(0.76, 10, 8), haloMat);
-        haloMesh.position.set(0, 2.58, 0);
-        hutGroup.add(haloMesh);
-
-        const ringMat = new THREE.MeshBasicMaterial({
-          color: 0xffaa22,
-          transparent: true,
-          opacity: 0,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-          blending: THREE.AdditiveBlending,
-        });
-        const alertRing = new THREE.Mesh(new THREE.RingGeometry(1.45, 2.0, 24), ringMat);
-        alertRing.rotation.x = -Math.PI / 2;
-        alertRing.position.y = 0.16;
-        hutGroup.add(alertRing);
-
-        this.root.add(hutGroup);
-        hutBeacons.push({ beacon, beaconMat, haloMesh, haloMat, alertRing, ringMat });
+        const hutIdx = allHuts.length;
+        const hutRec = { idx: hutIdx, x: h.x, y: hy, z: h.z };
+        allHuts.push(hutRec);
+        hutBeacons.push(hutRec);
       }
 
       const entry = {
@@ -1449,8 +1640,57 @@ export class PropsRenderer {
         smokePuffs,
         destroyed: !!b.destroyed,
       };
-      this._setBridgeState(entry, !!b.destroyed);
+      builtEntries.push(entry);
       this._bridgeEntries.set(b.id, entry);
+    }
+
+    // Flush all static repair hut meshes globally (3 draw calls for ALL bridges!)
+    hutStaticBatch.flush(this.root);
+
+    // Create 3 shared InstancedMeshes for all repair hut beacons, halos, and alert rings
+    if (allHuts.length > 0) {
+      const { halo } = this._getLampTextures();
+      const count = allHuts.length;
+
+      const beaconMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      this._hutBeaconInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.32, 10, 8), beaconMat, count);
+      this._hutBeaconInst.frustumCulled = false;
+      this._hutBeaconInst.castShadow = false;
+      this.root.add(this._hutBeaconInst);
+
+      const haloMat = new THREE.MeshBasicMaterial({
+        map: halo || null,
+        color: 0xffffff,
+        transparent: true,
+        opacity: 1.0,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+      this._hutHaloInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.76, 10, 8), haloMat, count);
+      this._hutHaloInst.frustumCulled = false;
+      this._hutHaloInst.castShadow = false;
+      this.root.add(this._hutHaloInst);
+
+      const ringGeo = new THREE.RingGeometry(1.45, 2.0, 24);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 1.0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      this._hutRingInst = new THREE.InstancedMesh(ringGeo, ringMat, count);
+      this._hutRingInst.frustumCulled = false;
+      this._hutRingInst.castShadow = false;
+      this._hutRingInst.visible = false;
+      this.root.add(this._hutRingInst);
+
+      for (const entry of builtEntries) {
+        this._setBridgeState(entry, entry.destroyed);
+      }
     }
   }
 
@@ -1458,125 +1698,191 @@ export class PropsRenderer {
     entry.destroyed = destroyed;
     entry.intactGroup.visible = !destroyed;
     entry.ruinedGroup.visible = destroyed;
+
+    if (!this._hutBeaconInst || !this._hutHaloInst || !this._hutRingInst) return;
+    const hex = destroyed ? 0xff9a18 : 0x34f078;
+    const haloScale = destroyed ? 1.25 : 0.92;
+    const haloBright = destroyed ? 0.85 : 0.42;
+
     for (const hb of entry.hutBeacons) {
-      const hex = destroyed ? 0xff9a18 : 0x34f078;
-      hb.beaconMat.color.setHex(hex);
-      hb.haloMat.color.setHex(hex);
-      hb.haloMat.opacity = destroyed ? 0.85 : 0.42;
-      hb.haloMesh.scale.setScalar(destroyed ? 1.25 : 0.92);
-      hb.beacon.scale.setScalar(1.0);
-      hb.ringMat.opacity = destroyed ? 0.8 : 0.0;
+      this._dummy.rotation.set(0, 0, 0);
+
+      // Beacon dome
+      this._dummy.position.set(hb.x, hb.y + 2.58, hb.z);
+      this._dummy.scale.setScalar(1.0);
+      this._dummy.updateMatrix();
+      this._hutBeaconInst.setMatrixAt(hb.idx, this._dummy.matrix);
+      this._colorTmp.setHex(hex);
+      this._hutBeaconInst.setColorAt(hb.idx, this._colorTmp);
+
+      // Halo orb
+      this._dummy.scale.setScalar(haloScale);
+      this._dummy.updateMatrix();
+      this._hutHaloInst.setMatrixAt(hb.idx, this._dummy.matrix);
+      this._colorTmp.setHex(hex).multiplyScalar(haloBright);
+      this._hutHaloInst.setColorAt(hb.idx, this._colorTmp);
+
+      // Ground alert ring (scaled out when bridge intact)
+      this._dummy.position.set(hb.x, hb.y + 0.16, hb.z);
+      this._dummy.scale.setScalar(destroyed ? 1.0 : 0.0001);
+      this._dummy.updateMatrix();
+      this._hutRingInst.setMatrixAt(hb.idx, this._dummy.matrix);
+      this._colorTmp.setHex(0xffaa22).multiplyScalar(destroyed ? 0.8 : 0.0);
+      this._hutRingInst.setColorAt(hb.idx, this._colorTmp);
     }
+
+    let anyDestroyed = false;
+    for (const e of this._bridgeEntries.values()) {
+      if (e.destroyed) {
+        anyDestroyed = true;
+        break;
+      }
+    }
+    this._hutRingInst.visible = anyDestroyed;
+
+    this._hutBeaconInst.instanceMatrix.needsUpdate = true;
+    this._hutHaloInst.instanceMatrix.needsUpdate = true;
+    this._hutRingInst.instanceMatrix.needsUpdate = true;
+    if (this._hutBeaconInst.instanceColor) this._hutBeaconInst.instanceColor.needsUpdate = true;
+    if (this._hutHaloInst.instanceColor) this._hutHaloInst.instanceColor.needsUpdate = true;
+    if (this._hutRingInst.instanceColor) this._hutRingInst.instanceColor.needsUpdate = true;
   }
 
   // ==========================================================================
-  // 3. URBAN GARRISONABLE BUILDINGS (Real Facade PBR, Rooftops, Bunkers & Ruins)
+  // 3. URBAN GARRISONABLE BUILDINGS (Batched PBR Facades, Rooftops, Bunkers & Ruins)
   // ==========================================================================
   _buildGarrisons(state) {
     const garrisons = state.garrisons || [];
     if (garrisons.length === 0) return;
 
-    const rebarMat = new THREE.MeshStandardMaterial({
-      color: 0x3b302a,
-      roughness: 0.72,
-      metalness: 0.68,
-    });
-    const darkGrillMat = new THREE.MeshStandardMaterial({
-      color: 0x161a1e,
-      roughness: 0.75,
-      metalness: 0.35,
-    });
-    const awningFabricMat = new THREE.MeshStandardMaterial({
-      color: 0x26323d,
-      roughness: 0.78,
-      metalness: 0.15,
-    });
     const sandbagMat = this._makePBRMat('rock', 1.4, 1.4, {
       color: 0xbda782,
       roughness: 0.94,
       metalness: 0.02,
       normalScale: 0.55,
     });
+    const charredRubbleMat = this._makePBRMat('rock', 2.0, 2.0, {
+      color: 0x5c5750,
+      roughness: 0.95,
+      metalness: 0.04,
+      normalScale: 1.3,
+    });
+    const charredSlabMat = this._makePBRMat('concrete', 1.2, 1.2, {
+      color: 0x625e58,
+      roughness: 0.92,
+      metalness: 0.06,
+      normalScale: 1.2,
+    });
+    const charredGirderMat = this._makePBRMat('steel', 1.4, 0.4, {
+      color: 0x3e3a38,
+      roughness: 0.72,
+      metalness: 0.62,
+      normalScale: 1.15,
+    });
+    const puffGeoShared = new THREE.DodecahedronGeometry(0.68, 1);
 
-    // Helper: add 4 crisp concrete rooftop parapet walls around a recessed roof deck
-    const addParapetRoof = (group, w, d, topY, parapetH, parapetT, concMat, roofMat) => {
-      // Recessed tar/concrete roof slab
-      const slab = new THREE.Mesh(new THREE.BoxGeometry(w - parapetT * 1.4, 0.14, d - parapetT * 1.4), roofMat);
-      slab.position.y = topY + 0.02;
-      slab.receiveShadow = true;
-      group.add(slab);
+    // Helper: add 4 crisp concrete rooftop parapet walls + recessed tar/steel roof slab into batch
+    const addParapetRoof = (batch, w, d, topY, parapetH, parapetT, concMat, roofMat, castWallShadow, roofTint = 0x4c4e52) => {
+      batch.add(new THREE.BoxGeometry(w - parapetT * 1.4, 0.14, d - parapetT * 1.4), roofMat, {
+        y: topY + 0.02,
+        colorHex: roofMat === concMat ? roofTint : null,
+        castShadow: false,
+        receiveShadow: true,
+      });
 
-      const frontBack = new THREE.BoxGeometry(w + 0.06, parapetH, parapetT);
+      const fbGeo = new THREE.BoxGeometry(w + 0.06, parapetH, parapetT);
       for (const sz of [-1, 1]) {
-        const wall = new THREE.Mesh(frontBack, concMat);
-        wall.position.set(0, topY + parapetH * 0.5, sz * (d * 0.5 - parapetT * 0.45));
-        wall.castShadow = true;
-        wall.receiveShadow = true;
-        group.add(wall);
+        batch.add(fbGeo, concMat, {
+          reuse: true,
+          y: topY + parapetH * 0.5,
+          z: sz * (d * 0.5 - parapetT * 0.45),
+          castShadow: castWallShadow,
+          receiveShadow: true,
+        });
       }
-      const leftRight = new THREE.BoxGeometry(parapetT, parapetH, d - parapetT * 1.4);
+      fbGeo.dispose();
+
+      const lrGeo = new THREE.BoxGeometry(parapetT, parapetH, d - parapetT * 1.4);
       for (const sx of [-1, 1]) {
-        const wall = new THREE.Mesh(leftRight, concMat);
-        wall.position.set(sx * (w * 0.5 - parapetT * 0.45), topY + parapetH * 0.5, 0);
-        wall.castShadow = true;
-        wall.receiveShadow = true;
-        group.add(wall);
+        batch.add(lrGeo, concMat, {
+          reuse: true,
+          x: sx * (w * 0.5 - parapetT * 0.45),
+          y: topY + parapetH * 0.5,
+          castShadow: castWallShadow,
+          receiveShadow: true,
+        });
       }
+      lrGeo.dispose();
     };
 
-    // Helper: add realistic rooftop HVAC unit (steel box + dark fan vent + exhaust duct)
-    const addHvacUnit = (group, x, y, z, scale, steelMat) => {
-      const hvac = new THREE.Group();
-      hvac.position.set(x, y, z);
-
-      const casing = new THREE.Mesh(new THREE.BoxGeometry(1.1 * scale, 0.58 * scale, 0.85 * scale), steelMat);
-      casing.position.y = 0.29 * scale;
-      casing.castShadow = true;
-      casing.receiveShadow = true;
-      hvac.add(casing);
-
-      const fanRing = new THREE.Mesh(new THREE.CylinderGeometry(0.28 * scale, 0.28 * scale, 0.08 * scale, 10), darkGrillMat);
-      fanRing.position.set(-0.2 * scale, 0.6 * scale, 0);
-      hvac.add(fanRing);
-
-      const ventLouver = new THREE.Mesh(new THREE.BoxGeometry(0.32 * scale, 0.34 * scale, 0.62 * scale), darkGrillMat);
-      ventLouver.position.set(0.45 * scale, 0.3 * scale, 0);
-      hvac.add(ventLouver);
-
-      const duct = new THREE.Mesh(new THREE.BoxGeometry(0.28 * scale, 0.22 * scale, 0.55 * scale), steelMat);
-      duct.position.set(0.22 * scale, 0.14 * scale, 0.52 * scale);
-      hvac.add(duct);
-
-      group.add(hvac);
+    // Helper: add realistic rooftop HVAC unit into batch
+    const addHvacUnit = (batch, x, y, z, scale, steelMat, concMat) => {
+      batch.add(new THREE.BoxGeometry(1.1 * scale, 0.58 * scale, 0.85 * scale), steelMat, {
+        x,
+        y: y + 0.29 * scale,
+        z,
+        castShadow: false,
+        receiveShadow: true,
+      });
+      batch.add(new THREE.CylinderGeometry(0.28 * scale, 0.28 * scale, 0.08 * scale, 10), concMat, {
+        x: x - 0.2 * scale,
+        y: y + 0.6 * scale,
+        z,
+        colorHex: 0x161a1e,
+        castShadow: false,
+      });
+      batch.add(new THREE.BoxGeometry(0.32 * scale, 0.34 * scale, 0.62 * scale), concMat, {
+        x: x + 0.45 * scale,
+        y: y + 0.3 * scale,
+        z,
+        colorHex: 0x161a1e,
+        castShadow: false,
+      });
+      batch.add(new THREE.BoxGeometry(0.28 * scale, 0.22 * scale, 0.55 * scale), steelMat, {
+        x: x + 0.22 * scale,
+        y: y + 0.14 * scale,
+        z: z + 0.52 * scale,
+        castShadow: false,
+      });
     };
 
-    // Helper: add projecting steel & canopy entry awning + dark doorway recess
-    const addEntryAwning = (group, w, d, steelMat) => {
+    // Helper: add projecting steel & canopy entry awning + dark doorway recess into batch
+    const addEntryAwning = (batch, w, d, steelMat, concMat) => {
       const doorW = Math.min(1.65, w * 0.38);
-      const door = new THREE.Mesh(new THREE.BoxGeometry(doorW, 1.38, 0.12), darkGrillMat);
-      door.position.set(0, 0.72, d * 0.5 + 0.02);
-      group.add(door);
+      batch.add(new THREE.BoxGeometry(doorW, 1.38, 0.12), concMat, {
+        y: 0.72,
+        z: d * 0.5 + 0.02,
+        colorHex: 0x161a1e,
+        castShadow: false,
+      });
+      batch.add(new THREE.BoxGeometry(doorW + 0.65, 0.14, 0.88), concMat, {
+        y: 1.54,
+        z: d * 0.5 + 0.44,
+        rx: 0.14,
+        colorHex: 0x2a3642,
+        castShadow: false,
+      });
+      batch.add(new THREE.BoxGeometry(doorW + 0.7, 0.07, 0.08), steelMat, {
+        y: 1.48,
+        z: d * 0.5 + 0.88,
+        castShadow: false,
+      });
 
-      const awning = new THREE.Mesh(new THREE.BoxGeometry(doorW + 0.65, 0.14, 0.88), awningFabricMat);
-      awning.position.set(0, 1.54, d * 0.5 + 0.44);
-      awning.rotation.x = 0.14;
-      awning.castShadow = true;
-      group.add(awning);
-
-      const awningRim = new THREE.Mesh(new THREE.BoxGeometry(doorW + 0.7, 0.07, 0.08), steelMat);
-      awningRim.position.set(0, 1.48, d * 0.5 + 0.88);
-      group.add(awningRim);
-
-      // Twin steel awning support columns
+      const colGeo = new THREE.CylinderGeometry(0.04, 0.045, 1.48, 6);
       for (const sx of [-1, 1]) {
-        const col = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.045, 1.48, 6), steelMat);
-        col.position.set(sx * (doorW * 0.5 + 0.22), 0.74, d * 0.5 + 0.8);
-        group.add(col);
+        batch.add(colGeo, steelMat, {
+          reuse: true,
+          x: sx * (doorW * 0.5 + 0.22),
+          y: 0.74,
+          z: d * 0.5 + 0.8,
+          castShadow: false,
+        });
       }
+      colGeo.dispose();
     };
 
-    // Helper: add recessed framed glowing garrison window bays on building facades
-    const addGarrisonWindowBays = (group, w, d, yBase, floorH, floors, windowMat, frameMat) => {
+    // Helper: add all recessed framed glowing garrison window bays into batch (24 panes -> 1 draw call!)
+    const addGarrisonWindowBays = (batch, w, d, yBase, floorH, floors, windowMat, frameMat) => {
       const bayGeoZ = new THREE.BoxGeometry(w * 0.22, floorH * 0.44, 0.09);
       const sillGeoZ = new THREE.BoxGeometry(w * 0.25, 0.08, 0.15);
       const bayGeoX = new THREE.BoxGeometry(0.09, floorH * 0.44, d * 0.22);
@@ -1584,31 +1890,61 @@ export class PropsRenderer {
 
       for (let f = 0; f < floors; f++) {
         const fy = yBase + (f + 0.52) * floorH;
-        // Front & Back recessed window lights (2 tactical bays per floor)
         for (const sz of [-1, 1]) {
           for (const bx of [-0.26, 0.26]) {
-            const pane = new THREE.Mesh(bayGeoZ, windowMat);
-            pane.position.set(bx * w, fy, sz * (d * 0.5 + 0.025));
-            group.add(pane);
-
-            const sill = new THREE.Mesh(sillGeoZ, frameMat);
-            sill.position.set(bx * w, fy - floorH * 0.25, sz * (d * 0.5 + 0.055));
-            group.add(sill);
+            batch.add(bayGeoZ, windowMat, {
+              reuse: true,
+              x: bx * w,
+              y: fy,
+              z: sz * (d * 0.5 + 0.025),
+              castShadow: false,
+            });
+            batch.add(sillGeoZ, frameMat, {
+              reuse: true,
+              x: bx * w,
+              y: fy - floorH * 0.25,
+              z: sz * (d * 0.5 + 0.055),
+              castShadow: false,
+            });
           }
         }
-        // Left & Right recessed window lights
         for (const sx of [-1, 1]) {
           for (const bz of [-0.26, 0.26]) {
-            const pane = new THREE.Mesh(bayGeoX, windowMat);
-            pane.position.set(sx * (w * 0.5 + 0.025), fy, bz * d);
-            group.add(pane);
-
-            const sill = new THREE.Mesh(sillGeoX, frameMat);
-            sill.position.set(sx * (w * 0.5 + 0.055), fy - floorH * 0.25, bz * d);
-            group.add(sill);
+            batch.add(bayGeoX, windowMat, {
+              reuse: true,
+              x: sx * (w * 0.5 + 0.025),
+              y: fy,
+              z: bz * d,
+              castShadow: false,
+            });
+            batch.add(sillGeoX, frameMat, {
+              reuse: true,
+              x: sx * (w * 0.5 + 0.055),
+              y: fy - floorH * 0.25,
+              z: bz * d,
+              castShadow: false,
+            });
           }
         }
       }
+
+      bayGeoZ.dispose();
+      sillGeoZ.dispose();
+      bayGeoX.dispose();
+      sillGeoX.dispose();
+    };
+
+    const allBeacons = [];
+    const allPips = [];
+
+    const toWorld = (gx, gy, gz, yaw, lx, ly, lz) => {
+      const c = Math.cos(yaw);
+      const s = Math.sin(yaw);
+      return {
+        x: gx + lx * c + lz * s,
+        y: gy + ly,
+        z: gz - lx * s + lz * c,
+      };
     };
 
     for (let idx = 0; idx < garrisons.length; idx++) {
@@ -1616,14 +1952,16 @@ export class PropsRenderer {
       const gy = g.y !== undefined ? g.y : this._heightAt(state, g.x, g.z);
       const style = g.urbanStyle ?? idx % 3;
       const r = g.radius || 3.2;
+      const yaw = g.yaw ?? (idx * 1.17) % (Math.PI * 2);
 
       const root = new THREE.Group();
       root.position.set(g.x, gy, g.z);
-      root.rotation.y = g.yaw ?? (idx * 1.17) % (Math.PI * 2);
+      root.rotation.y = yaw;
       this.root.add(root);
 
       const intactGroup = new THREE.Group();
       root.add(intactGroup);
+      const intactBatch = new GeoBatcher();
 
       // Per-garrison PBR materials so individual buildings darken/scorch independently when damaged!
       const damageMats = [];
@@ -1634,19 +1972,27 @@ export class PropsRenderer {
 
       const concBaseHex = 0xd0cdc5;
       const concMat = regDamageMat(
-        this._makePBRMat('concrete', 1.2, 1.2, { color: concBaseHex, roughness: 0.86, metalness: 0.06, normalScale: 1.05 }),
+        this._makePBRMat('concrete', 1.2, 1.2, {
+          color: concBaseHex,
+          roughness: 0.86,
+          metalness: 0.06,
+          normalScale: 1.05,
+          vertexColors: true,
+        }),
         concBaseHex
       );
-      const roofTarMat = regDamageMat(
-        this._makePBRMat('asphalt', 1.2, 1.2, { color: 0x626468, roughness: 0.92, metalness: 0.05, normalScale: 0.7 }),
-        0x626468
-      );
       const steelMat = regDamageMat(
-        this._makePBRMat('steel', 1.2, 1.2, { color: 0xa2acb4, roughness: 0.5, metalness: 0.68, normalScale: 1.1, envMapIntensity: 1.2 }),
+        this._makePBRMat('steel', 1.2, 1.2, {
+          color: 0xa2acb4,
+          roughness: 0.5,
+          metalness: 0.68,
+          normalScale: 1.1,
+          envMapIntensity: 1.2,
+        }),
         0xa2acb4
       );
 
-      // Recessed glowing garrison windows (dark reflective glass when empty, vibrant team glow when occupied)
+      // Recessed glowing garrison windows (1 merged mesh per building)
       const windowMat = new THREE.MeshStandardMaterial({
         color: 0x16202a,
         emissive: 0x081018,
@@ -1655,38 +2001,35 @@ export class PropsRenderer {
         metalness: 0.78,
         envMapIntensity: 1.4,
       });
-      const beaconMat = new THREE.MeshBasicMaterial({ color: 0x6a7888 });
-      const squadLights = [];
+
       let smokeBaseY = 3.2;
+      let beaconLocal = { x: 0, y: 3.55, z: 0 };
+      const pipLocals = [];
 
       if (style === 0 || style === 'office' || style === 'tower') {
-        // --- MULTI-STORY URBAN OFFICE TOWER (facade_albedo/normal 4x4 window grid per face) ---
+        // --- MULTI-STORY URBAN OFFICE TOWER (4 merged draw calls vs ~75!) ---
         const w = r * 1.42;
         const plinthH = 1.65;
         const bodyH = r * 1.95;
         const totalH = plinthH + bodyH;
         smokeBaseY = totalH * 0.78;
 
-        // Ground-floor reinforced concrete lobby plinth
-        const plinth = new THREE.Mesh(new THREE.BoxGeometry(w + 0.18, plinthH, w + 0.18), concMat);
-        plinth.position.y = plinthH * 0.5;
-        plinth.castShadow = true;
-        plinth.receiveShadow = true;
-        intactGroup.add(plinth);
+        intactBatch.add(new THREE.BoxGeometry(w + 0.18, plinthH, w + 0.18), concMat, {
+          y: plinthH * 0.5,
+          castShadow: true,
+          receiveShadow: true,
+        });
+        intactBatch.add(new THREE.BoxGeometry(w + 0.36, 0.22, w + 0.36), concMat, {
+          y: plinthH + 0.08,
+          castShadow: false,
+          receiveShadow: true,
+        });
 
-        // Projecting lobby cornice ledge
-        const cornice = new THREE.Mesh(new THREE.BoxGeometry(w + 0.36, 0.22, w + 0.36), concMat);
-        cornice.position.y = plinthH + 0.08;
-        cornice.castShadow = true;
-        intactGroup.add(cornice);
+        addEntryAwning(intactBatch, w, w + 0.18, steelMat, concMat);
 
-        // Entry awning + lobby doorway
-        addEntryAwning(intactGroup, w, w + 0.18, steelMat);
-
-        // Main 4-story facade tower using real facade_albedo/normal.webp (4 bays x 4 floors = 0.5 x 0.5 of 8x8 atlas)
         const facadeTint = idx % 2 === 0 ? 0xe4e0d8 : 0xd4dce2;
         const facadeMat = regDamageMat(
-          this._makePBRMat('facade', 0.5, 0.5, {
+          this._makePBRMat('facade', 1, 1, {
             color: facadeTint,
             roughness: 0.72,
             metalness: 0.14,
@@ -1695,69 +2038,71 @@ export class PropsRenderer {
           }),
           facadeTint
         );
-        const towerMats = [facadeMat, facadeMat, roofTarMat, concMat, facadeMat, facadeMat];
-        const main = new THREE.Mesh(new THREE.BoxGeometry(w, bodyH, w), towerMats);
-        main.position.y = plinthH + bodyH * 0.5;
-        main.castShadow = true;
-        main.receiveShadow = true;
-        intactGroup.add(main);
+        intactBatch.add(buildFacadeWallsGeometry(w, bodyH, w, 0.5, 0.5, 0.5, 0.5), facadeMat, {
+          y: plinthH + bodyH * 0.5,
+          castShadow: true,
+          receiveShadow: true,
+        });
 
-        // Crisp concrete corner pilasters framing the facade
+        const pilGeo = new THREE.BoxGeometry(0.32, bodyH + 0.12, 0.32);
         for (const sx of [-1, 1]) {
           for (const sz of [-1, 1]) {
-            const pilaster = new THREE.Mesh(new THREE.BoxGeometry(0.32, bodyH + 0.12, 0.32), concMat);
-            pilaster.position.set(sx * (w * 0.5 - 0.04), plinthH + bodyH * 0.5, sz * (w * 0.5 - 0.04));
-            intactGroup.add(pilaster);
+            intactBatch.add(pilGeo, concMat, {
+              reuse: true,
+              x: sx * (w * 0.5 - 0.04),
+              y: plinthH + bodyH * 0.5,
+              z: sz * (w * 0.5 - 0.04),
+              castShadow: false,
+              receiveShadow: true,
+            });
           }
         }
+        pilGeo.dispose();
 
-        // Recessed glowing garrison window lights aligned to upper 3 floors
-        addGarrisonWindowBays(intactGroup, w, w, plinthH + bodyH * 0.08, bodyH * 0.28, 3, windowMat, steelMat);
+        addGarrisonWindowBays(intactBatch, w, w, plinthH + bodyH * 0.08, bodyH * 0.28, 3, windowMat, steelMat);
+        addParapetRoof(intactBatch, w, w, totalH, 0.44, 0.26, concMat, concMat, true);
 
-        // Crisp rooftop concrete parapets
-        addParapetRoof(intactGroup, w, w, totalH, 0.44, 0.26, concMat, roofTarMat);
-
-        // Stepped mechanical penthouse + HVAC units + radio mast
         const pentW = w * 0.46;
         const pentH = 1.15;
-        const pent = new THREE.Mesh(new THREE.BoxGeometry(pentW, pentH, pentW), concMat);
-        pent.position.set(-w * 0.15, totalH + pentH * 0.5, -w * 0.14);
-        pent.castShadow = true;
-        intactGroup.add(pent);
+        intactBatch.add(new THREE.BoxGeometry(pentW, pentH, pentW), concMat, {
+          x: -w * 0.15,
+          y: totalH + pentH * 0.5,
+          z: -w * 0.14,
+          castShadow: true,
+          receiveShadow: true,
+        });
+        intactBatch.add(new THREE.BoxGeometry(pentW + 0.14, 0.12, pentW + 0.14), steelMat, {
+          x: -w * 0.15,
+          y: totalH + pentH + 0.06,
+          z: -w * 0.14,
+          castShadow: false,
+        });
 
-        const pentCap = new THREE.Mesh(new THREE.BoxGeometry(pentW + 0.14, 0.12, pentW + 0.14), steelMat);
-        pentCap.position.set(-w * 0.15, totalH + pentH + 0.06, -w * 0.14);
-        intactGroup.add(pentCap);
+        addHvacUnit(intactBatch, w * 0.22, totalH + 0.08, w * 0.14, 0.92, steelMat, concMat);
+        addHvacUnit(intactBatch, w * 0.22, totalH + 0.08, -w * 0.22, 0.72, steelMat, concMat);
 
-        addHvacUnit(intactGroup, w * 0.22, totalH + 0.08, w * 0.14, 0.92, steelMat);
-        addHvacUnit(intactGroup, w * 0.22, totalH + 0.08, -w * 0.22, 0.72, steelMat);
-
-        // Tall tactical radio mast with crossbars & glowing beacon
         const mastBaseY = totalH + pentH + 0.12;
-        const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.085, 2.75, 6), steelMat);
-        mast.position.set(-w * 0.15, mastBaseY + 1.37, -w * 0.14);
-        intactGroup.add(mast);
-
+        intactBatch.add(new THREE.CylinderGeometry(0.045, 0.085, 2.75, 6), steelMat, {
+          x: -w * 0.15,
+          y: mastBaseY + 1.37,
+          z: -w * 0.14,
+          castShadow: false,
+        });
         for (const cy of [0.85, 1.65]) {
-          const cross = new THREE.Mesh(new THREE.BoxGeometry(0.95 - cy * 0.22, 0.05, 0.05), steelMat);
-          cross.position.set(-w * 0.15, mastBaseY + cy, -w * 0.14);
-          intactGroup.add(cross);
+          intactBatch.add(new THREE.BoxGeometry(0.95 - cy * 0.22, 0.05, 0.05), steelMat, {
+            x: -w * 0.15,
+            y: mastBaseY + cy,
+            z: -w * 0.14,
+            castShadow: false,
+          });
         }
 
-        const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), beaconMat);
-        beacon.position.set(-w * 0.15, mastBaseY + 2.82, -w * 0.14);
-        intactGroup.add(beacon);
-
-        // 3 rooftop squad pip lights along front parapet
+        beaconLocal = { x: -w * 0.15, y: mastBaseY + 2.82, z: -w * 0.14 };
         for (let s = 0; s < 3; s++) {
-          const pipMat = new THREE.MeshBasicMaterial({ color: 0x2a323a });
-          const pip = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.24, 0.46), pipMat);
-          pip.position.set((s - 1) * 0.88, totalH + 0.56, w * 0.44);
-          intactGroup.add(pip);
-          squadLights.push(pipMat);
+          pipLocals.push({ x: (s - 1) * 0.88, y: totalH + 0.56, z: w * 0.44 });
         }
       } else if (style === 'apartment') {
-        // --- 3-STORY URBAN APARTMENT BLOCK (facade_albedo/normal 4x3 & 3x3 grid) ---
+        // --- 3-STORY URBAN APARTMENT BLOCK (4 merged draw calls vs ~55!) ---
         const w = r * 1.64;
         const d = r * 1.24;
         const plinthH = 1.25;
@@ -1765,17 +2110,16 @@ export class PropsRenderer {
         const totalH = plinthH + bodyH;
         smokeBaseY = totalH * 0.76;
 
-        const plinth = new THREE.Mesh(new THREE.BoxGeometry(w + 0.14, plinthH, d + 0.14), concMat);
-        plinth.position.y = plinthH * 0.5;
-        plinth.castShadow = true;
-        plinth.receiveShadow = true;
-        intactGroup.add(plinth);
-
-        addEntryAwning(intactGroup, w, d + 0.14, steelMat);
+        intactBatch.add(new THREE.BoxGeometry(w + 0.14, plinthH, d + 0.14), concMat, {
+          y: plinthH * 0.5,
+          castShadow: true,
+          receiveShadow: true,
+        });
+        addEntryAwning(intactBatch, w, d + 0.14, steelMat, concMat);
 
         const facadeTint = 0xddd6ca;
-        const facadeWideMat = regDamageMat(
-          this._makePBRMat('facade', 0.5, 0.375, {
+        const facadeMat = regDamageMat(
+          this._makePBRMat('facade', 1, 1, {
             color: facadeTint,
             roughness: 0.76,
             metalness: 0.12,
@@ -1783,134 +2127,109 @@ export class PropsRenderer {
           }),
           facadeTint
         );
-        const facadeSideMat = regDamageMat(
-          this._makePBRMat('facade', 0.375, 0.375, {
-            color: facadeTint,
-            roughness: 0.76,
-            metalness: 0.12,
-            normalScale: 1.2,
-          }),
-          facadeTint
-        );
-        const aptMats = [facadeSideMat, facadeSideMat, roofTarMat, concMat, facadeWideMat, facadeWideMat];
-        const body = new THREE.Mesh(new THREE.BoxGeometry(w, bodyH, d), aptMats);
-        body.position.y = plinthH + bodyH * 0.5;
-        body.castShadow = true;
-        body.receiveShadow = true;
-        intactGroup.add(body);
+        intactBatch.add(buildFacadeWallsGeometry(w, bodyH, d, 0.5, 0.375, 0.375, 0.375), facadeMat, {
+          y: plinthH + bodyH * 0.5,
+          castShadow: true,
+          receiveShadow: true,
+        });
 
-        // Recessed glowing garrison windows (2 main upper residential stories)
-        addGarrisonWindowBays(intactGroup, w, d, plinthH + bodyH * 0.1, bodyH * 0.42, 2, windowMat, steelMat);
+        addGarrisonWindowBays(intactBatch, w, d, plinthH + bodyH * 0.1, bodyH * 0.42, 2, windowMat, steelMat);
+        addParapetRoof(intactBatch, w, d, totalH, 0.4, 0.24, concMat, concMat, true);
 
-        // Rooftop concrete parapets + stairwell bulkhead + HVAC + radio mast
-        addParapetRoof(intactGroup, w, d, totalH, 0.4, 0.24, concMat, roofTarMat);
+        intactBatch.add(new THREE.BoxGeometry(1.4, 0.95, 1.3), concMat, {
+          x: -w * 0.22,
+          y: totalH + 0.48,
+          z: -d * 0.12,
+          castShadow: true,
+          receiveShadow: true,
+        });
+        addHvacUnit(intactBatch, w * 0.2, totalH + 0.08, 0.05, 0.85, steelMat, concMat);
+        intactBatch.add(new THREE.CylinderGeometry(0.04, 0.07, 2.2, 6), steelMat, {
+          x: -w * 0.22,
+          y: totalH + 2.05,
+          z: -d * 0.12,
+          castShadow: false,
+        });
 
-        const bulkhead = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.95, 1.3), concMat);
-        bulkhead.position.set(-w * 0.22, totalH + 0.48, -d * 0.12);
-        bulkhead.castShadow = true;
-        intactGroup.add(bulkhead);
-
-        addHvacUnit(intactGroup, w * 0.2, totalH + 0.08, 0.05, 0.85, steelMat);
-
-        const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.07, 2.2, 6), steelMat);
-        mast.position.set(-w * 0.22, totalH + 2.05, -d * 0.12);
-        intactGroup.add(mast);
-
-        const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.26, 8, 8), beaconMat);
-        beacon.position.set(-w * 0.22, totalH + 3.2, -d * 0.12);
-        intactGroup.add(beacon);
-
+        beaconLocal = { x: -w * 0.22, y: totalH + 3.2, z: -d * 0.12 };
         for (let s = 0; s < 3; s++) {
-          const pipMat = new THREE.MeshBasicMaterial({ color: 0x2a323a });
-          const pip = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.22, 0.45), pipMat);
-          pip.position.set((s - 1) * 0.9, totalH + 0.52, d * 0.42);
-          intactGroup.add(pip);
-          squadLights.push(pipMat);
+          pipLocals.push({ x: (s - 1) * 0.9, y: totalH + 0.52, z: d * 0.42 });
         }
       } else if (style === 1 || style === 'warehouse') {
-        // --- INDUSTRIAL CONCRETE & RIVETED STEEL WAREHOUSE ---
+        // --- INDUSTRIAL CONCRETE & RIVETED STEEL WAREHOUSE (3 merged draw calls vs ~35!) ---
         const w = r * 1.82;
         const d = r * 1.38;
         const h = r * 1.24;
         smokeBaseY = h * 0.85;
 
-        // Lower precast concrete hull + upper riveted steel cladding
         const lowerH = h * 0.54;
         const upperH = h * 0.46;
 
-        const lower = new THREE.Mesh(new THREE.BoxGeometry(w, lowerH, d), concMat);
-        lower.position.y = lowerH * 0.5;
-        lower.castShadow = true;
-        lower.receiveShadow = true;
-        intactGroup.add(lower);
+        intactBatch.add(new THREE.BoxGeometry(w, lowerH, d), concMat, {
+          y: lowerH * 0.5,
+          castShadow: true,
+          receiveShadow: true,
+        });
 
-        const upperSteelMat = regDamageMat(
-          this._makePBRMat('steel', 2.5, 0.75, {
-            color: 0xaab4bc,
-            roughness: 0.52,
-            metalness: 0.65,
-            normalScale: 1.15,
-          }),
-          0xaab4bc
-        );
-        const upper = new THREE.Mesh(new THREE.BoxGeometry(w - 0.06, upperH, d - 0.06), upperSteelMat);
-        upper.position.y = lowerH + upperH * 0.5;
-        upper.castShadow = true;
-        upper.receiveShadow = true;
-        intactGroup.add(upper);
+        intactBatch.add(new THREE.BoxGeometry(w - 0.06, upperH, d - 0.06), steelMat, {
+          y: lowerH + upperH * 0.5,
+          uvScaleX: 2.08,
+          uvScaleY: 0.625,
+          castShadow: true,
+          receiveShadow: true,
+        });
 
-        // Exterior structural steel I-columns
+        const colGeo = new THREE.BoxGeometry(0.24, h + 0.1, 0.24);
         for (const sz of [-1, 1]) {
           for (let c = -1; c <= 1; c++) {
-            const col = new THREE.Mesh(new THREE.BoxGeometry(0.24, h + 0.1, 0.24), steelMat);
-            col.position.set(c * w * 0.36, h * 0.5, sz * (d * 0.5 + 0.04));
-            col.castShadow = true;
-            intactGroup.add(col);
+            intactBatch.add(colGeo, steelMat, {
+              reuse: true,
+              x: c * w * 0.36,
+              y: h * 0.5,
+              z: sz * (d * 0.5 + 0.04),
+              castShadow: false,
+            });
           }
         }
+        colGeo.dispose();
 
-        // Loading dock bay door + steel rain awning
-        const bayDoor = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.9, 0.12), darkGrillMat);
-        bayDoor.position.set(0, 0.96, d * 0.5 + 0.04);
-        intactGroup.add(bayDoor);
+        intactBatch.add(new THREE.BoxGeometry(2.1, 1.9, 0.12), concMat, {
+          y: 0.96,
+          z: d * 0.5 + 0.04,
+          colorHex: 0x161a1e,
+          castShadow: false,
+        });
+        intactBatch.add(new THREE.BoxGeometry(2.7, 0.14, 0.95), steelMat, {
+          y: 2.08,
+          z: d * 0.5 + 0.48,
+          rx: 0.16,
+          castShadow: false,
+        });
 
-        const bayAwning = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.14, 0.95), steelMat);
-        bayAwning.position.set(0, 2.08, d * 0.5 + 0.48);
-        bayAwning.rotation.x = 0.16;
-        bayAwning.castShadow = true;
-        intactGroup.add(bayAwning);
+        intactBatch.add(new THREE.BoxGeometry(w * 0.78, 0.52, d + 0.06), windowMat, {
+          y: lowerH + upperH * 0.5,
+          castShadow: false,
+        });
+        intactBatch.add(new THREE.BoxGeometry(w + 0.06, 0.52, d * 0.72), windowMat, {
+          y: lowerH + upperH * 0.5,
+          castShadow: false,
+        });
 
-        // Recessed clerestory glowing garrison windows along upper steel walls
-        const winFront = new THREE.Mesh(new THREE.BoxGeometry(w * 0.78, 0.52, d + 0.06), windowMat);
-        winFront.position.y = lowerH + upperH * 0.5;
-        intactGroup.add(winFront);
+        addParapetRoof(intactBatch, w, d, h, 0.36, 0.22, concMat, steelMat, false);
+        addHvacUnit(intactBatch, -w * 0.24, h + 0.08, 0, 1.0, steelMat, concMat);
+        addHvacUnit(intactBatch, w * 0.24, h + 0.08, 0, 0.95, steelMat, concMat);
+        intactBatch.add(new THREE.CylinderGeometry(0.045, 0.075, 2.1, 6), steelMat, {
+          y: h + 1.15,
+          z: -d * 0.2,
+          castShadow: false,
+        });
 
-        const winSide = new THREE.Mesh(new THREE.BoxGeometry(w + 0.06, 0.52, d * 0.72), windowMat);
-        winSide.position.y = lowerH + upperH * 0.5;
-        intactGroup.add(winSide);
-
-        // Rooftop parapet + steel roof deck + twin industrial HVAC exhausts + radio mast
-        addParapetRoof(intactGroup, w, d, h, 0.36, 0.22, concMat, steelMat);
-        addHvacUnit(intactGroup, -w * 0.24, h + 0.08, 0, 1.0, steelMat);
-        addHvacUnit(intactGroup, w * 0.24, h + 0.08, 0, 0.95, steelMat);
-
-        const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.075, 2.1, 6), steelMat);
-        mast.position.set(0, h + 1.15, -d * 0.2);
-        intactGroup.add(mast);
-
-        const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), beaconMat);
-        beacon.position.set(0, h + 2.28, -d * 0.2);
-        intactGroup.add(beacon);
-
+        beaconLocal = { x: 0, y: h + 2.28, z: -d * 0.2 };
         for (let s = 0; s < 3; s++) {
-          const pipMat = new THREE.MeshBasicMaterial({ color: 0x2a323a });
-          const pip = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.22, 0.46), pipMat);
-          pip.position.set((s - 1) * 0.92, h + 0.48, d * 0.42);
-          intactGroup.add(pip);
-          squadLights.push(pipMat);
+          pipLocals.push({ x: (s - 1) * 0.92, y: h + 0.48, z: d * 0.42 });
         }
       } else {
-        // --- FORTIFIED CONCRETE MILITARY BUNKER (Concrete PBR + Riveted Steel Slits & Cupola + Sandbag Rim) ---
+        // --- FORTIFIED CONCRETE MILITARY BUNKER (4 merged draw calls vs ~50!, 0 shadow waste on sandbags!) ---
         smokeBaseY = 2.6;
         const bunkerConcMat = regDamageMat(
           this._makePBRMat('concrete', 3.0, 1.0, {
@@ -1932,91 +2251,105 @@ export class PropsRenderer {
           0x828b94
         );
 
-        // Heavy sloped octagonal concrete main hull
-        const base = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.98, r * 1.18, 2.15, 8), bunkerConcMat);
-        base.position.y = 1.075;
-        base.castShadow = true;
-        base.receiveShadow = true;
-        intactGroup.add(base);
+        intactBatch.add(new THREE.CylinderGeometry(r * 0.98, r * 1.18, 2.15, 8), bunkerConcMat, {
+          y: 1.075,
+          castShadow: false,
+          receiveShadow: true,
+        });
+        intactBatch.add(new THREE.CylinderGeometry(r * 0.94, r * 1.06, 0.44, 8), bunkerConcMat, {
+          y: 2.34,
+          castShadow: false,
+          receiveShadow: true,
+        });
 
-        // Thick overhanging concrete roof slab cap
-        const roofCap = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.94, r * 1.06, 0.44, 8), bunkerConcMat);
-        roofCap.position.y = 2.34;
-        roofCap.castShadow = true;
-        roofCap.receiveShadow = true;
-        intactGroup.add(roofCap);
+        intactBatch.add(new THREE.CylinderGeometry(r * 0.99, r * 1.02, 0.42, 8), windowMat, {
+          y: 1.56,
+          castShadow: false,
+        });
 
-        // Riveted steel armored firing-slit embrasure band + glowing team-colored interior firing slits
-        const slits = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.99, r * 1.02, 0.42, 8), windowMat);
-        slits.position.y = 1.56;
-        intactGroup.add(slits);
+        intactBatch.add(new THREE.CylinderGeometry(r * 1.04, r * 1.08, 0.22, 8), bunkerSteelMat, {
+          y: 1.88,
+          castShadow: false,
+        });
+        intactBatch.add(new THREE.CylinderGeometry(r * 1.06, r * 1.09, 0.18, 8), bunkerSteelMat, {
+          y: 1.26,
+          castShadow: false,
+        });
 
-        // Heavy riveted steel brow shields & corner armor buttresses framing the firing slits
-        const steelBrow = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.04, r * 1.08, 0.22, 8), bunkerSteelMat);
-        steelBrow.position.y = 1.88;
-        steelBrow.castShadow = true;
-        intactGroup.add(steelBrow);
-
-        const steelSill = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.06, r * 1.09, 0.18, 8), bunkerSteelMat);
-        steelSill.position.y = 1.26;
-        intactGroup.add(steelSill);
-
+        const mulGeo = new THREE.BoxGeometry(0.32, 0.62, 0.34);
         for (let k = 0; k < 8; k++) {
           const ang = (k / 8) * Math.PI * 2 + Math.PI / 8;
-          const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.62, 0.34), bunkerSteelMat);
-          mullion.position.set(Math.sin(ang) * r * 1.02, 1.56, Math.cos(ang) * r * 1.02);
-          mullion.rotation.y = ang;
-          intactGroup.add(mullion);
+          intactBatch.add(mulGeo, bunkerSteelMat, {
+            reuse: true,
+            x: Math.sin(ang) * r * 1.02,
+            y: 1.56,
+            z: Math.cos(ang) * r * 1.02,
+            ry: ang,
+            castShadow: false,
+          });
         }
+        mulGeo.dispose();
 
-        // Armored riveted steel cupola hatch + bolted lid + comms whip antenna
-        const cupola = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.48, r * 0.62, 0.68, 8), bunkerSteelMat);
-        cupola.position.y = 2.86;
-        cupola.castShadow = true;
-        intactGroup.add(cupola);
+        intactBatch.add(new THREE.CylinderGeometry(r * 0.48, r * 0.62, 0.68, 8), bunkerSteelMat, {
+          y: 2.86,
+          castShadow: false,
+        });
+        intactBatch.add(new THREE.CylinderGeometry(r * 0.36, r * 0.4, 0.16, 10), bunkerSteelMat, {
+          y: 3.24,
+          castShadow: false,
+        });
+        intactBatch.add(new THREE.CylinderGeometry(0.025, 0.04, 1.55, 5), bunkerSteelMat, {
+          x: r * 0.34,
+          y: 3.45,
+          z: -r * 0.2,
+          castShadow: false,
+        });
 
-        const hatchLid = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.36, r * 0.4, 0.16, 10), bunkerSteelMat);
-        hatchLid.position.y = 3.24;
-        hatchLid.castShadow = true;
-        intactGroup.add(hatchLid);
-
-        const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.04, 1.55, 5), steelMat);
-        antenna.position.set(r * 0.34, 3.45, -r * 0.2);
-        intactGroup.add(antenna);
-
-        const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.26, 10, 8), beaconMat);
-        beacon.position.y = 3.55;
-        intactGroup.add(beacon);
-
-        // Protective 2-course sandbag rim ringing the concrete bunker foundation
+        // Protective 2-course sandbag rim merged into 1 mesh, castShadow = false!
         const bagGeo = new THREE.BoxGeometry(0.82, 0.32, 0.46);
         const bagCount = 14;
         for (let layer = 0; layer < 2; layer++) {
           const ringR = r * 1.24 - layer * 0.05;
           for (let i = 0; i < bagCount; i++) {
             const ang = ((i + layer * 0.5) / bagCount) * Math.PI * 2;
-            const bag = new THREE.Mesh(bagGeo, sandbagMat);
-            bag.position.set(Math.cos(ang) * ringR, 0.16 + layer * 0.28, Math.sin(ang) * ringR);
-            bag.rotation.y = -ang + Math.PI * 0.5;
-            bag.castShadow = true;
-            bag.receiveShadow = true;
-            intactGroup.add(bag);
+            intactBatch.add(bagGeo, sandbagMat, {
+              reuse: true,
+              x: Math.cos(ang) * ringR,
+              y: 0.16 + layer * 0.28,
+              z: Math.sin(ang) * ringR,
+              ry: -ang + Math.PI * 0.5,
+              castShadow: false,
+              receiveShadow: true,
+            });
           }
         }
+        bagGeo.dispose();
 
+        beaconLocal = { x: 0, y: 3.55, z: 0 };
         for (let s = 0; s < 3; s++) {
-          const pipMat = new THREE.MeshBasicMaterial({ color: 0x2a323a });
-          const pip = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.22, 0.38), pipMat);
           const ang = (s - 1) * 0.55;
-          pip.position.set(Math.sin(ang) * r * 0.72, 2.62, Math.cos(ang) * r * 0.72);
-          intactGroup.add(pip);
-          squadLights.push(pipMat);
+          pipLocals.push({ x: Math.sin(ang) * r * 0.72, y: 2.62, z: Math.cos(ang) * r * 0.72 });
         }
+      }
+
+      intactBatch.flush(intactGroup);
+
+      // Record world-space beacon + squad pip instances for batched InstancedMeshes
+      const beaconWorld = toWorld(g.x, gy, g.z, yaw, beaconLocal.x, beaconLocal.y, beaconLocal.z);
+      const beaconIdx = allBeacons.length;
+      allBeacons.push({ pos: beaconWorld });
+
+      const pipIndices = [];
+      const pipWorlds = [];
+      for (const pl of pipLocals) {
+        const pw = toWorld(g.x, gy, g.z, yaw, pl.x, pl.y, pl.z);
+        pipIndices.push(allPips.length);
+        pipWorlds.push(pw);
+        allPips.push({ pos: pw, yaw });
       }
 
       // Damage dark smoke puffs (hidden until HP < 55%)
       const smokePuffs = [];
-      const puffGeo = new THREE.DodecahedronGeometry(0.68, 1);
       for (let i = 0; i < 4; i++) {
         const pm = new THREE.MeshBasicMaterial({
           color: 0x181513,
@@ -2024,7 +2357,7 @@ export class PropsRenderer {
           opacity: 0,
           depthWrite: false,
         });
-        const puff = new THREE.Mesh(puffGeo, pm);
+        const puff = new THREE.Mesh(puffGeoShared, pm);
         puff.visible = false;
         intactGroup.add(puff);
         smokePuffs.push({
@@ -2037,80 +2370,78 @@ export class PropsRenderer {
         });
       }
 
-      // --- COLLAPSED CONCRETE RUBBLE & REBAR RUIN PILE (shown when destroyed) ---
+      // --- COLLAPSED CONCRETE RUBBLE & REBAR RUIN PILE (3 merged meshes, castShadow = false!) ---
       const rubbleGroup = new THREE.Group();
       rubbleGroup.visible = false;
+      const rubbleBatch = new GeoBatcher();
 
-      const charredRubbleMat = this._makePBRMat('rock', 2.0, 2.0, {
-        color: 0x5c5750,
-        roughness: 0.95,
-        metalness: 0.04,
-        normalScale: 1.3,
-      });
-      const charredSlabMat = this._makePBRMat('concrete', 1.2, 1.2, {
-        color: 0x625e58,
-        roughness: 0.92,
-        metalness: 0.06,
-        normalScale: 1.2,
-      });
-      const charredGirderMat = this._makePBRMat('steel', 1.4, 0.4, {
-        color: 0x3e3a38,
-        roughness: 0.72,
-        metalness: 0.62,
-        normalScale: 1.15,
-      });
-
-      // Central shattered concrete rubble mound
       const moundGeo = applyTriplanarUVs(new THREE.DodecahedronGeometry(r * 0.98, 1), 0.55);
-      const mound = new THREE.Mesh(moundGeo, charredRubbleMat);
-      mound.scale.set(1.24, 0.42, 1.18);
-      mound.position.y = 0.34;
-      mound.castShadow = true;
-      mound.receiveShadow = true;
-      rubbleGroup.add(mound);
+      rubbleBatch.add(moundGeo, charredRubbleMat, {
+        y: 0.34,
+        sx: 1.24,
+        sy: 0.42,
+        sz: 1.18,
+        castShadow: false,
+        receiveShadow: true,
+      });
 
-      // Broken tilted concrete wall & floor slabs
       const slabs = [
         { w: r * 0.95, h: 0.32, d: r * 0.68, x: 0.55, y: 0.62, z: -0.25, rx: 0.32, ry: 0.58, rz: -0.28 },
         { w: r * 0.82, h: 0.28, d: r * 0.55, x: -0.72, y: 0.54, z: 0.38, rx: -0.26, ry: -0.72, rz: 0.36 },
         { w: 0.36, h: r * 0.62, d: r * 0.85, x: -r * 0.52, y: r * 0.28, z: -r * 0.42, rx: 0.08, ry: 0.18, rz: 0.16 },
       ];
       for (const sl of slabs) {
-        const slab = new THREE.Mesh(new THREE.BoxGeometry(sl.w, sl.h, sl.d), charredSlabMat);
-        slab.position.set(sl.x, sl.y, sl.z);
-        slab.rotation.set(sl.rx, sl.ry, sl.rz);
-        slab.castShadow = true;
-        slab.receiveShadow = true;
-        rubbleGroup.add(slab);
+        rubbleBatch.add(new THREE.BoxGeometry(sl.w, sl.h, sl.d), charredSlabMat, {
+          x: sl.x,
+          y: sl.y,
+          z: sl.z,
+          rx: sl.rx,
+          ry: sl.ry,
+          rz: sl.rz,
+          castShadow: false,
+          receiveShadow: true,
+        });
       }
 
-      // Snapped twisted steel girder jutting from rubble
-      const twistedBeam = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.26, r * 1.15), charredGirderMat);
-      twistedBeam.position.set(0.32, 0.86, 0.18);
-      twistedBeam.rotation.set(-0.48, 0.65, 0.25);
-      twistedBeam.castShadow = true;
-      rubbleGroup.add(twistedBeam);
+      rubbleBatch.add(new THREE.BoxGeometry(0.24, 0.26, r * 1.15), charredGirderMat, {
+        x: 0.32,
+        y: 0.86,
+        z: 0.18,
+        rx: -0.48,
+        ry: 0.65,
+        rz: 0.25,
+        castShadow: false,
+      });
 
-      // Protruding bent steel rebar rods
       for (let k = 0; k < 7; k++) {
         const a = (k / 7) * Math.PI * 2 + 0.4;
         const distR = r * (0.28 + (k % 3) * 0.18);
-        const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.034, 1.35 + (k % 2) * 0.45, 5), rebarMat);
-        rod.position.set(Math.cos(a) * distR, 0.72 + (k % 2) * 0.22, Math.sin(a) * distR);
-        rod.rotation.set((k % 2 === 0 ? 1 : -1) * 0.45, a, 0.38);
-        rubbleGroup.add(rod);
+        rubbleBatch.add(new THREE.CylinderGeometry(0.028, 0.034, 1.35 + (k % 2) * 0.45, 5), charredGirderMat, {
+          x: Math.cos(a) * distR,
+          y: 0.72 + (k % 2) * 0.22,
+          z: Math.sin(a) * distR,
+          rx: (k % 2 === 0 ? 1 : -1) * 0.45,
+          ry: a,
+          rz: 0.38,
+          castShadow: false,
+        });
       }
 
-      // Scattered satellite concrete debris blocks
       for (let k = 0; k < 5; k++) {
         const a = (k / 5) * Math.PI * 2 + 0.8;
-        const blk = new THREE.Mesh(new THREE.DodecahedronGeometry(0.38 + (k % 2) * 0.14, 0), charredSlabMat);
-        blk.scale.set(1.25, 0.55, 0.95);
-        blk.position.set(Math.cos(a) * r * 1.05, 0.18, Math.sin(a) * r * 1.05);
-        blk.receiveShadow = true;
-        rubbleGroup.add(blk);
+        rubbleBatch.add(new THREE.DodecahedronGeometry(0.38 + (k % 2) * 0.14, 0), charredSlabMat, {
+          x: Math.cos(a) * r * 1.05,
+          y: 0.18,
+          z: Math.sin(a) * r * 1.05,
+          sx: 1.25,
+          sy: 0.55,
+          sz: 0.95,
+          castShadow: false,
+          receiveShadow: true,
+        });
       }
 
+      rubbleBatch.flush(rubbleGroup);
       root.add(rubbleGroup);
 
       this._garrisonEntries.set(g.id, {
@@ -2118,8 +2449,11 @@ export class PropsRenderer {
         intactGroup,
         rubbleGroup,
         windowMat,
-        beaconMat,
-        squadLights,
+        beaconIdx,
+        beaconPos: beaconWorld,
+        pipIndices,
+        pipWorlds,
+        yaw,
         smokePuffs,
         damageMats,
         lastOwner: undefined,
@@ -2128,10 +2462,51 @@ export class PropsRenderer {
         lastScorchStep: -1,
       });
     }
+
+    // Build 2 shared InstancedMeshes for ALL garrison beacons and rooftop squad pips across the map
+    if (allBeacons.length > 0) {
+      const bMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      this._garrisonBeaconInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.27, 8, 6), bMat, allBeacons.length);
+      this._garrisonBeaconInst.frustumCulled = false;
+      this._garrisonBeaconInst.castShadow = false;
+      this._colorTmp.setHex(0x6a7888);
+      for (let i = 0; i < allBeacons.length; i++) {
+        const p = allBeacons[i].pos;
+        this._dummy.position.set(p.x, p.y, p.z);
+        this._dummy.rotation.set(0, 0, 0);
+        this._dummy.scale.setScalar(1);
+        this._dummy.updateMatrix();
+        this._garrisonBeaconInst.setMatrixAt(i, this._dummy.matrix);
+        this._garrisonBeaconInst.setColorAt(i, this._colorTmp);
+      }
+      this._garrisonBeaconInst.instanceMatrix.needsUpdate = true;
+      if (this._garrisonBeaconInst.instanceColor) this._garrisonBeaconInst.instanceColor.needsUpdate = true;
+      this.root.add(this._garrisonBeaconInst);
+    }
+
+    if (allPips.length > 0) {
+      const pMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      this._garrisonPipInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.44, 0.22, 0.44), pMat, allPips.length);
+      this._garrisonPipInst.frustumCulled = false;
+      this._garrisonPipInst.castShadow = false;
+      this._colorTmp.setHex(0x2a323a);
+      for (let i = 0; i < allPips.length; i++) {
+        const item = allPips[i];
+        this._dummy.position.set(item.pos.x, item.pos.y, item.pos.z);
+        this._dummy.rotation.set(0, item.yaw, 0);
+        this._dummy.scale.setScalar(1);
+        this._dummy.updateMatrix();
+        this._garrisonPipInst.setMatrixAt(i, this._dummy.matrix);
+        this._garrisonPipInst.setColorAt(i, this._colorTmp);
+      }
+      this._garrisonPipInst.instanceMatrix.needsUpdate = true;
+      if (this._garrisonPipInst.instanceColor) this._garrisonPipInst.instanceColor.needsUpdate = true;
+      this.root.add(this._garrisonPipInst);
+    }
   }
 
   // ==========================================================================
-  // 4. CAPTURABLE TIBERIUM SPIKES (PBR Concrete Pad + Steel Derrick + Pumping Arm)
+  // 4. CAPTURABLE TIBERIUM SPIKES (Frustum-Cullable Derricks + Instanced Rockers & Beacons)
   // ==========================================================================
   _buildSpikes(state) {
     const spikes = state.spikes || [];
@@ -2145,16 +2520,11 @@ export class PropsRenderer {
     });
     const steelMat = this._makePBRMat('steel', 1.4, 2.2, {
       color: 0x9aa4ae,
-      roughness: 0.44,
-      metalness: 0.76,
+      roughness: 0.46,
+      metalness: 0.74,
       normalScale: 1.15,
       envMapIntensity: 1.35,
-    });
-    const darkMat = this._makePBRMat('steel', 1.2, 1.2, {
-      color: 0x565d64,
-      roughness: 0.52,
-      metalness: 0.68,
-      normalScale: 1.1,
+      vertexColors: true,
     });
     const tibPipeMat = new THREE.MeshStandardMaterial({
       color: 0x22ff66,
@@ -2164,88 +2534,166 @@ export class PropsRenderer {
       metalness: 0.2,
     });
 
-    for (let idx = 0; idx < spikes.length; idx++) {
+    // Build shared local static geometries once (pad, derrick+tank, pipe) -> 3 draw calls per visible spike, 0 when offscreen!
+    const padGeo = new THREE.CylinderGeometry(2.3, 2.55, 0.45, 8);
+    padGeo.translate(0, 0.22, 0);
+
+    const pipeGeo = new THREE.CylinderGeometry(0.28, 0.34, 5.4, 8);
+    pipeGeo.translate(0, 2.8, 0);
+
+    const derrickBatch = new GeoBatcher();
+    const strutGeo = new THREE.CylinderGeometry(0.11, 0.16, 6.2, 6);
+    for (let leg = 0; leg < 4; leg++) {
+      const a = (leg / 4) * Math.PI * 2 + Math.PI * 0.25;
+      derrickBatch.add(strutGeo, steelMat, {
+        reuse: true,
+        x: Math.cos(a) * 0.85,
+        y: 3.2,
+        z: Math.sin(a) * 0.85,
+        rx: -Math.sin(a) * 0.16,
+        rz: Math.cos(a) * 0.16,
+      });
+    }
+    strutGeo.dispose();
+    derrickBatch.add(new THREE.CylinderGeometry(0.55, 0.55, 2.4, 10), steelMat, {
+      x: 1.25,
+      y: 1.55,
+      colorHex: 0x586068,
+    });
+    const derrickGeos = derrickBatch.buckets.get(steelMat).geos;
+    const derrickGeo = mergeGeometries(derrickGeos);
+    for (let i = 0; i < derrickGeos.length; i++) derrickGeos[i].dispose();
+    derrickBatch.buckets.clear();
+
+    // Merge rocker beam + head + counterweight into 1 single vertex-colored InstancedMesh!
+    const beamPart = paintGeoColor(new THREE.BoxGeometry(3.4, 0.36, 0.42), 0xffffff);
+    const headPart = paintGeoColor(new THREE.BoxGeometry(0.52, 1.05, 0.56), 0x586068);
+    headPart.translate(-1.62, -0.22, 0);
+    const cwPart = paintGeoColor(new THREE.BoxGeometry(0.75, 0.65, 0.72), 0x586068);
+    cwPart.translate(1.52, 0.06, 0);
+    const rockerMergedGeo = mergeGeometries([beamPart, headPart, cwPart]);
+    beamPart.dispose();
+    headPart.dispose();
+    cwPart.dispose();
+
+    const count = spikes.length;
+    const beaconGeo = new THREE.OctahedronGeometry(0.45, 0);
+    const beaconMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const ringGeo = new THREE.RingGeometry(2.65, 3.0, 24);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+
+    this._spikeBeamInst = new THREE.InstancedMesh(rockerMergedGeo, steelMat, count);
+    this._spikeBeamInst.castShadow = true;
+    this._spikeBeamInst.receiveShadow = false;
+    this._spikeBeamInst.frustumCulled = false;
+    this._spikeBeamInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this._spikeHeadInst = null;
+
+    this._spikeBeaconInst = new THREE.InstancedMesh(beaconGeo, beaconMat, count);
+    this._spikeBeaconInst.castShadow = false;
+    this._spikeBeaconInst.frustumCulled = false;
+    this._spikeBeaconInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+    this._spikeRingInst = new THREE.InstancedMesh(ringGeo, ringMat, count);
+    this._spikeRingInst.castShadow = false;
+    this._spikeRingInst.frustumCulled = false;
+
+    for (let idx = 0; idx < count; idx++) {
       const sp = spikes[idx];
       const sy = sp.y !== undefined ? sp.y : this._heightAt(state, sp.x, sp.z);
 
       const group = new THREE.Group();
       group.position.set(sp.x, sy, sp.z);
-      this.root.add(group);
 
-      const pad = new THREE.Mesh(new THREE.CylinderGeometry(2.3, 2.55, 0.45, 8), padMat);
-      pad.position.y = 0.22;
-      pad.castShadow = true;
+      const pad = new THREE.Mesh(padGeo, padMat);
+      pad.castShadow = false;
       pad.receiveShadow = true;
       group.add(pad);
 
-      for (let leg = 0; leg < 4; leg++) {
-        const a = (leg / 4) * Math.PI * 2 + Math.PI * 0.25;
-        const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.16, 6.2, 6), steelMat);
-        strut.position.set(Math.cos(a) * 0.85, 3.2, Math.sin(a) * 0.85);
-        strut.rotation.z = Math.cos(a) * 0.16;
-        strut.rotation.x = -Math.sin(a) * 0.16;
-        strut.castShadow = true;
-        group.add(strut);
-      }
+      const derrick = new THREE.Mesh(derrickGeo, steelMat);
+      derrick.castShadow = true;
+      derrick.receiveShadow = true;
+      group.add(derrick);
 
-      const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.34, 5.4, 8), tibPipeMat);
-      pipe.position.y = 2.8;
+      const pipe = new THREE.Mesh(pipeGeo, tibPipeMat);
+      pipe.castShadow = false;
       group.add(pipe);
 
-      const tank = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 2.4, 10), darkMat);
-      tank.position.set(1.25, 1.55, 0);
-      tank.castShadow = true;
-      group.add(tank);
+      this.root.add(group);
 
-      const rockerPivot = new THREE.Group();
-      rockerPivot.position.set(0, 5.65, 0);
-      group.add(rockerPivot);
+      // Initialize dynamic rocker, beacon & ring instances
+      this._dummy.position.set(sp.x, sy + 5.65, sp.z);
+      this._dummy.rotation.set(0, 0, 0);
+      this._dummy.scale.setScalar(1);
+      this._dummy.updateMatrix();
+      this._spikeBeamInst.setMatrixAt(idx, this._dummy.matrix);
 
-      const beam = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.36, 0.42), steelMat);
-      beam.castShadow = true;
-      rockerPivot.add(beam);
+      this._dummy.position.set(sp.x, sy + 6.85, sp.z);
+      this._dummy.updateMatrix();
+      this._spikeBeaconInst.setMatrixAt(idx, this._dummy.matrix);
+      this._colorTmp.setHex(0xd0dce8);
+      this._spikeBeaconInst.setColorAt(idx, this._colorTmp);
 
-      const head = new THREE.Mesh(new THREE.BoxGeometry(0.52, 1.05, 0.56), darkMat);
-      head.position.set(-1.62, -0.22, 0);
-      rockerPivot.add(head);
-
-      const counterWeight = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.65, 0.72), darkMat);
-      counterWeight.position.set(1.52, 0.06, 0);
-      rockerPivot.add(counterWeight);
-
-      const beaconMat = new THREE.MeshBasicMaterial({ color: 0xd0dce8 });
-      const beacon = new THREE.Mesh(new THREE.OctahedronGeometry(0.45, 0), beaconMat);
-      beacon.position.set(0, 6.85, 0);
-      group.add(beacon);
-
-      const ringMat = new THREE.MeshBasicMaterial({
-        color: 0xb0c0d0,
-        transparent: true,
-        opacity: 0.72,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
-      const ring = new THREE.Mesh(new THREE.RingGeometry(2.65, 3.0, 24), ringMat);
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.y = 0.12;
-      group.add(ring);
+      this._dummy.position.set(sp.x, sy + 0.12, sp.z);
+      this._dummy.updateMatrix();
+      this._spikeRingInst.setMatrixAt(idx, this._dummy.matrix);
+      this._colorTmp.setHex(0xb0c0d0).multiplyScalar(0.55);
+      this._spikeRingInst.setColorAt(idx, this._colorTmp);
 
       this._spikeEntries.set(sp.id, {
         spike: sp,
-        group,
-        rockerPivot,
-        beacon,
-        beaconMat,
-        ringMat,
+        idx,
+        x: sp.x,
+        y: sy,
+        z: sp.z,
         lastOwner: undefined,
         phase: idx * 1.7,
       });
     }
+
+    this._spikeBeamInst.instanceMatrix.needsUpdate = true;
+    this._spikeBeaconInst.instanceMatrix.needsUpdate = true;
+    this._spikeRingInst.instanceMatrix.needsUpdate = true;
+    if (this._spikeBeaconInst.instanceColor) this._spikeBeaconInst.instanceColor.needsUpdate = true;
+    if (this._spikeRingInst.instanceColor) this._spikeRingInst.instanceColor.needsUpdate = true;
+
+    this.root.add(this._spikeBeamInst);
+    this.root.add(this._spikeBeaconInst);
+    this.root.add(this._spikeRingInst);
   }
 
   // ==========================================================================
-  // 5. DYNAMIC RIFLEMAN FOXHOLES (Sandbag Bunker Rings)
+  // 5. DYNAMIC RIFLEMAN FOXHOLES (Merged Sandbag Bunker Rings, castShadow = false)
   // ==========================================================================
+  _getFoxholeSandbagGeo() {
+    if (!this._foxholeGeoCache) {
+      const baseR = 1.65;
+      const parts = [];
+      const bagGeo = new THREE.BoxGeometry(0.68, 0.28, 0.38);
+      const bagsPerRing = 10;
+      for (let layer = 0; layer < 2; layer++) {
+        for (let i = 0; i < bagsPerRing; i++) {
+          const ang = ((i + layer * 0.5) / bagsPerRing) * Math.PI * 2;
+          const g = bagGeo.clone();
+          g.rotateY(-ang + Math.PI * 0.5);
+          g.translate(Math.cos(ang) * baseR * 0.88, 0.16 + layer * 0.26, Math.sin(ang) * baseR * 0.88);
+          parts.push(g);
+        }
+      }
+      bagGeo.dispose();
+      this._foxholeGeoCache = mergeGeometries(parts);
+      for (let i = 0; i < parts.length; i++) parts[i].dispose();
+    }
+    return this._foxholeGeoCache;
+  }
+
   _buildFoxholeMesh(fh, state) {
     const group = new THREE.Group();
     const fy = fh.y !== undefined ? fh.y : this._heightAt(state, fh.x, fh.z);
@@ -2264,25 +2712,22 @@ export class PropsRenderer {
     const pit = new THREE.Mesh(new THREE.CircleGeometry(r * 0.85, 14), pitMat);
     pit.rotation.x = -Math.PI / 2;
     pit.position.y = 0.05;
+    pit.castShadow = false;
+    pit.receiveShadow = true;
     group.add(pit);
 
-    const bagGeo = new THREE.BoxGeometry(0.68, 0.28, 0.38);
-    const bagsPerRing = 10;
-    for (let layer = 0; layer < 2; layer++) {
-      for (let i = 0; i < bagsPerRing; i++) {
-        const ang = ((i + layer * 0.5) / bagsPerRing) * Math.PI * 2;
-        const bag = new THREE.Mesh(bagGeo, bagMat);
-        bag.position.set(Math.cos(ang) * r * 0.88, 0.16 + layer * 0.26, Math.sin(ang) * r * 0.88);
-        bag.rotation.y = -ang + Math.PI * 0.5;
-        bag.castShadow = true;
-        bag.receiveShadow = true;
-        group.add(bag);
-      }
-    }
+    // All 20 sandbags merged into 1 single draw call with castShadow = false!
+    const sandbags = new THREE.Mesh(this._getFoxholeSandbagGeo(), bagMat);
+    const scaleR = r / 1.65;
+    sandbags.scale.set(scaleR, 1, scaleR);
+    sandbags.castShadow = false;
+    sandbags.receiveShadow = true;
+    group.add(sandbags);
 
     const trim = new THREE.Mesh(new THREE.RingGeometry(r * 1.05, r * 1.2, 20), teamMat);
     trim.rotation.x = -Math.PI / 2;
     trim.position.y = 0.08;
+    trim.castShadow = false;
     group.add(trim);
 
     this.root.add(group);
@@ -2307,7 +2752,7 @@ export class PropsRenderer {
       if (!activeIds.has(id)) {
         this.root.remove(entry.group);
         entry.group.traverse((obj) => {
-          if (obj.geometry) obj.geometry.dispose();
+          if (obj.geometry && obj.geometry !== this._foxholeGeoCache) obj.geometry.dispose();
           if (obj.material) obj.material.dispose();
         });
         this._foxholeEntries.delete(id);
@@ -2333,7 +2778,7 @@ export class PropsRenderer {
       if (groups[a.kind]) groups[a.kind].push(a);
     }
 
-    const addInstanced = (items, geo, mat, castShadow = true, receiveShadow = true) => {
+    const addInstanced = (items, geo, mat, castShadow = false, receiveShadow = true) => {
       if (!items || items.length === 0 || !geo) return;
       const inst = new THREE.InstancedMesh(geo, mat, items.length);
       inst.castShadow = castShadow;
@@ -2352,7 +2797,7 @@ export class PropsRenderer {
       this.root.add(inst);
     };
 
-    // 1. Concrete Battlefield Ruins (concrete_albedo/normal + rebar)
+    // 1. Concrete Battlefield Ruins (castShadow = false to eliminate ground clutter shadow cost)
     if (groups.ruin.length) {
       const ruinMat = this._makePBRMat('concrete', 1, 1, {
         color: 0xc2beb5,
@@ -2361,10 +2806,10 @@ export class PropsRenderer {
         normalScale: 1.15,
         vertexColors: true,
       });
-      addInstanced(groups.ruin, buildRuinGeometry(), ruinMat, true, true);
+      addInstanced(groups.ruin, buildRuinGeometry(), ruinMat, false, true);
     }
 
-    // 2. Multi-Tiered Organic Trees (Textured Bark Trunks + Layered Organic Foliage Canopies)
+    // 2. Multi-Tiered Organic Trees (castShadow = true ONLY on big tree canopies!)
     if (groups.tree.length) {
       const zone = mapSpec.zoneType || 'yellow';
       const barkPBR = this._getBarkPBR();
@@ -2377,7 +2822,7 @@ export class PropsRenderer {
         metalness: 0.03,
         envMapIntensity: 0.65,
       });
-      addInstanced(groups.tree, buildTreeTrunkGeometry(zone), trunkMat, true, true);
+      addInstanced(groups.tree, buildTreeTrunkGeometry(zone), trunkMat, false, true);
 
       const foliageGeo = buildTreeFoliageGeometry(zone);
       if (foliageGeo) {
@@ -2392,7 +2837,7 @@ export class PropsRenderer {
       }
     }
 
-    // 3. Sculpted Displaced Rocky Boulders (rock_albedo/normal.webp PBR)
+    // 3. Sculpted Displaced Rocky Boulders (castShadow = false)
     if (groups.rock.length) {
       const rockMat = this._makePBRMat('rock', 1, 1, {
         color: 0xffffff,
@@ -2402,10 +2847,10 @@ export class PropsRenderer {
         vertexColors: true,
         envMapIntensity: 0.75,
       });
-      addInstanced(groups.rock, buildRockGeometry(mapSpec.zoneType), rockMat, true, true);
+      addInstanced(groups.rock, buildRockGeometry(mapSpec.zoneType), rockMat, false, true);
     }
 
-    // 4. Concrete Highway Jersey Barriers (concrete_albedo/normal.webp PBR)
+    // 4. Concrete Highway Jersey Barriers (castShadow = false)
     if (groups.barrier.length) {
       const barrierMat = this._makePBRMat('concrete', 1, 1, {
         color: 0xffffff,
@@ -2414,10 +2859,10 @@ export class PropsRenderer {
         normalScale: 1.0,
         vertexColors: true,
       });
-      addInstanced(groups.barrier, buildBarrierGeometry(), barrierMat, true, true);
+      addInstanced(groups.barrier, buildBarrierGeometry(), barrierMat, false, true);
     }
 
-    // 5. Highway Streetlamps with Warm Glowing Amber Luminaires, Halos & Ground Light Pools
+    // 5. Highway Streetlamps with Warm Glowing Amber Luminaires, Halos & Ground Light Pools (castShadow = false)
     if (groups.lamp.length) {
       const lampMetalMat = this._makePBRMat('steel', 1, 1, {
         color: 0xffffff,
@@ -2427,17 +2872,16 @@ export class PropsRenderer {
         vertexColors: true,
         envMapIntensity: 1.2,
       });
-      addInstanced(groups.lamp, buildLampGeometry(), lampMetalMat, true, true);
+      addInstanced(groups.lamp, buildLampGeometry(), lampMetalMat, false, false);
 
       const count = groups.lamp.length;
       const { halo, pool } = this._getLampTextures();
 
-      // Glowing amber luminaire glass bulb
       const bulbGeo = new THREE.BoxGeometry(0.42, 0.09, 0.22);
       const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffd57e });
       const bulbs = new THREE.InstancedMesh(bulbGeo, bulbMat, count);
+      bulbs.castShadow = false;
 
-      // Soft warm amber volumetric halo orb under each lamp hood
       const haloGeo = new THREE.SphereGeometry(0.85, 8, 6);
       const haloMat = new THREE.MeshBasicMaterial({
         map: halo || null,
@@ -2448,8 +2892,8 @@ export class PropsRenderer {
         blending: THREE.AdditiveBlending,
       });
       const halos = new THREE.InstancedMesh(haloGeo, haloMat, count);
+      halos.castShadow = false;
 
-      // Warm amber ground light pool decal disc illuminating the road shoulder beneath each lamp
       const poolGeo = new THREE.PlaneGeometry(6.8, 6.8);
       poolGeo.rotateX(-Math.PI / 2);
       const poolMat = new THREE.MeshBasicMaterial({
@@ -2461,6 +2905,7 @@ export class PropsRenderer {
         blending: THREE.AdditiveBlending,
       });
       const pools = new THREE.InstancedMesh(poolGeo, poolMat, count);
+      pools.castShadow = false;
       pools.renderOrder = 3;
 
       for (let i = 0; i < count; i++) {
@@ -2471,20 +2916,17 @@ export class PropsRenderer {
         const ox = Math.cos(yaw) * 1.22 * s;
         const oz = -Math.sin(yaw) * 1.22 * s;
 
-        // Bulb
         this._dummy.position.set(a.x + ox, y + 4.74 * s, a.z + oz);
         this._dummy.rotation.set(0, yaw, 0);
         this._dummy.scale.set(s, s, s);
         this._dummy.updateMatrix();
         bulbs.setMatrixAt(i, this._dummy.matrix);
 
-        // Volumetric halo
         this._dummy.position.set(a.x + ox, y + 4.58 * s, a.z + oz);
         this._dummy.scale.set(s, s * 0.72, s);
         this._dummy.updateMatrix();
         halos.setMatrixAt(i, this._dummy.matrix);
 
-        // Ground light pool (slightly shifted toward road under lamp head)
         const poolY = this._heightAt(state, a.x + ox, a.z + oz);
         this._dummy.position.set(a.x + ox, poolY + 0.09, a.z + oz);
         this._dummy.rotation.set(0, 0, 0);
@@ -2511,28 +2953,35 @@ export class PropsRenderer {
     this._time += step;
     const t = this._time;
 
-    // 1. Tiberium crystal scaling (harvesting & regrowth) + radiant core pulse
-    this._syncTiberiumMatrices();
+    // 1. Tiberium crystal scaling (dirty-checked!) + radiant core pulse + instanced shimmer rings
+    this._syncTiberiumMatrices(false);
     if (this._tibGreenMat) {
       this._tibGreenMat.emissiveIntensity = 0.78 + 0.22 * Math.sin(t * 2.2);
     }
     if (this._tibBlueMat) {
       this._tibBlueMat.emissiveIntensity = 0.95 + 0.28 * Math.sin(t * 2.7 + 1.2);
     }
-    for (let i = 0; i < this._tibLights.length; i++) {
-      const tl = this._tibLights[i];
-      tl.light.intensity = tl.baseIntensity * (0.82 + 0.22 * Math.sin(t * 2.1 + tl.phase));
-    }
-    for (let i = 0; i < this._tibFissureRings.length; i++) {
-      const fr = this._tibFissureRings[i];
-      const p = (t * 0.48 + fr.phase) % 1;
-      fr.mesh.position.y = 0.15 + p * 1.25;
-      const sc = 0.65 + p * 0.75;
-      fr.mesh.scale.set(sc, sc, sc);
-      fr.mat.opacity = Math.sin(p * Math.PI) * 0.42;
+    if (this._tibShimmerInst && this._tibFissureRings.length > 0) {
+      for (let i = 0; i < this._tibFissureRings.length; i++) {
+        const fr = this._tibFissureRings[i];
+        const p = (t * 0.48 + fr.phase) % 1;
+        const sc = 0.65 + p * 0.75;
+        this._dummy.position.set(fr.x, fr.y + 0.15 + p * 1.25, fr.z);
+        this._dummy.rotation.set(0, 0, 0);
+        this._dummy.scale.set(sc, sc, sc);
+        this._dummy.updateMatrix();
+        this._tibShimmerInst.setMatrixAt(i, this._dummy.matrix);
+        const fade = Math.sin(p * Math.PI) * 0.42;
+        this._colorTmp.copy(fr.baseColor).multiplyScalar(fade);
+        this._tibShimmerInst.setColorAt(i, this._colorTmp);
+      }
+      this._tibShimmerInst.instanceMatrix.needsUpdate = true;
+      if (this._tibShimmerInst.instanceColor) this._tibShimmerInst.instanceColor.needsUpdate = true;
     }
 
-    // 2. Destructible Bridges sync, repair hut pulsing warning beacons & destroyed smoke plumes
+    // 2. Destructible Bridges sync, instanced repair hut pulsing beacons & destroyed smoke plumes
+    let hutMatDirty = false;
+    let hutColDirty = false;
     for (const entry of this._bridgeEntries.values()) {
       const b = entry.bridge;
       const isDestroyed = !!b.destroyed;
@@ -2541,12 +2990,34 @@ export class PropsRenderer {
       }
       if (isDestroyed) {
         const pulse = 0.5 + 0.5 * Math.sin(t * 5.8);
-        for (const hb of entry.hutBeacons) {
-          hb.beacon.scale.setScalar(0.92 + pulse * 0.42);
-          hb.haloMesh.scale.setScalar(1.0 + pulse * 0.65);
-          hb.haloMat.opacity = 0.35 + pulse * 0.58;
-          hb.ringMat.opacity = 0.32 + pulse * 0.58;
-          hb.alertRing.scale.setScalar(0.92 + pulse * 0.22);
+        if (this._hutBeaconInst && this._hutHaloInst && this._hutRingInst) {
+          const bScale = 0.92 + pulse * 0.42;
+          const hScale = 1.0 + pulse * 0.65;
+          const hBright = 0.35 + pulse * 0.58;
+          const rScale = 0.92 + pulse * 0.22;
+          const rBright = 0.32 + pulse * 0.58;
+          this._dummy.rotation.set(0, 0, 0);
+          for (const hb of entry.hutBeacons) {
+            this._dummy.position.set(hb.x, hb.y + 2.58, hb.z);
+            this._dummy.scale.setScalar(bScale);
+            this._dummy.updateMatrix();
+            this._hutBeaconInst.setMatrixAt(hb.idx, this._dummy.matrix);
+
+            this._dummy.scale.setScalar(hScale);
+            this._dummy.updateMatrix();
+            this._hutHaloInst.setMatrixAt(hb.idx, this._dummy.matrix);
+            this._colorTmp.setHex(0xff9a18).multiplyScalar(hBright);
+            this._hutHaloInst.setColorAt(hb.idx, this._colorTmp);
+
+            this._dummy.position.set(hb.x, hb.y + 0.16, hb.z);
+            this._dummy.scale.setScalar(rScale);
+            this._dummy.updateMatrix();
+            this._hutRingInst.setMatrixAt(hb.idx, this._dummy.matrix);
+            this._colorTmp.setHex(0xffaa22).multiplyScalar(rBright);
+            this._hutRingInst.setColorAt(hb.idx, this._colorTmp);
+          }
+          hutMatDirty = true;
+          hutColDirty = true;
         }
         for (const sp of entry.smokePuffs) {
           const p = (t * 0.34 + sp.phase) % 1;
@@ -2558,16 +3029,31 @@ export class PropsRenderer {
           sp.mesh.scale.setScalar(0.65 + p * 1.65);
           sp.mesh.material.opacity = Math.sin(p * Math.PI) * 0.48;
         }
-      } else {
-        // Gentle steady operational beacon pulse on intact bridge repair huts
-        const idlePulse = 0.85 + 0.15 * Math.sin(t * 2.2);
+      } else if (this._hutHaloInst) {
+        const idleBright = 0.34 * (0.85 + 0.15 * Math.sin(t * 2.2));
+        this._colorTmp.setHex(0x34f078).multiplyScalar(idleBright);
         for (const hb of entry.hutBeacons) {
-          hb.haloMat.opacity = 0.34 * idlePulse;
+          this._hutHaloInst.setColorAt(hb.idx, this._colorTmp);
         }
+        hutColDirty = true;
       }
     }
+    if (hutMatDirty && this._hutBeaconInst && this._hutHaloInst && this._hutRingInst) {
+      this._hutBeaconInst.instanceMatrix.needsUpdate = true;
+      this._hutHaloInst.instanceMatrix.needsUpdate = true;
+      this._hutRingInst.instanceMatrix.needsUpdate = true;
+    }
+    if (hutColDirty && this._hutHaloInst) {
+      if (this._hutHaloInst.instanceColor) this._hutHaloInst.instanceColor.needsUpdate = true;
+      if (this._hutRingInst?.instanceColor) this._hutRingInst.instanceColor.needsUpdate = true;
+    }
 
-    // 3. Urban Garrisons (team-lit windows, squad pips, facade damage scorching, smoke & collapse)
+    // 3. Urban Garrisons (team-lit windows, instanced beacons/pips, facade scorching, smoke & collapse)
+    let garBeaconMatDirty = false;
+    let garBeaconColDirty = false;
+    let garPipMatDirty = false;
+    let garPipColDirty = false;
+
     for (const entry of this._garrisonEntries.values()) {
       const g = entry.garrison;
       const dead = !!g.dead || g.hp <= 0;
@@ -2575,6 +3061,26 @@ export class PropsRenderer {
         entry.lastDead = dead;
         entry.intactGroup.visible = !dead;
         entry.rubbleGroup.visible = dead;
+        const sc = dead ? 0.0001 : 1.0;
+        if (this._garrisonBeaconInst) {
+          this._dummy.position.set(entry.beaconPos.x, dead ? entry.beaconPos.y - 10 : entry.beaconPos.y, entry.beaconPos.z);
+          this._dummy.rotation.set(0, 0, 0);
+          this._dummy.scale.setScalar(sc);
+          this._dummy.updateMatrix();
+          this._garrisonBeaconInst.setMatrixAt(entry.beaconIdx, this._dummy.matrix);
+          garBeaconMatDirty = true;
+        }
+        if (this._garrisonPipInst) {
+          for (let i = 0; i < entry.pipIndices.length; i++) {
+            const pw = entry.pipWorlds[i];
+            this._dummy.position.set(pw.x, dead ? pw.y - 10 : pw.y, pw.z);
+            this._dummy.rotation.set(0, entry.yaw, 0);
+            this._dummy.scale.setScalar(sc);
+            this._dummy.updateMatrix();
+            this._garrisonPipInst.setMatrixAt(entry.pipIndices[i], this._dummy.matrix);
+          }
+          garPipMatDirty = true;
+        }
       }
       if (dead) continue;
 
@@ -2590,10 +3096,18 @@ export class PropsRenderer {
         entry.windowMat.color.setHex(owned ? hex : 0x16202a);
         entry.windowMat.emissive.setHex(glow);
         entry.windowMat.emissiveIntensity = owned ? 1.25 : 0.22;
-        entry.beaconMat.color.setHex(owned ? hex : 0x6a7888);
 
-        for (let i = 0; i < entry.squadLights.length; i++) {
-          entry.squadLights[i].color.setHex(i < squadCount ? hex : 0x262d34);
+        if (this._garrisonBeaconInst) {
+          this._colorTmp.setHex(owned ? hex : 0x6a7888);
+          this._garrisonBeaconInst.setColorAt(entry.beaconIdx, this._colorTmp);
+          garBeaconColDirty = true;
+        }
+        if (this._garrisonPipInst) {
+          for (let i = 0; i < entry.pipIndices.length; i++) {
+            this._colorTmp.setHex(i < squadCount ? hex : 0x262d34);
+            this._garrisonPipInst.setColorAt(entry.pipIndices[i], this._colorTmp);
+          }
+          garPipColDirty = true;
         }
       }
 
@@ -2627,24 +3141,53 @@ export class PropsRenderer {
       }
     }
 
-    // 4. Tiberium Spikes (animated pumping rocker arm + team beacon)
-    for (const entry of this._spikeEntries.values()) {
-      const sp = entry.spike;
-      const owner = sp.owner;
-      const owned = owner !== null && owner !== undefined && owner >= 0;
+    if (garBeaconMatDirty && this._garrisonBeaconInst) this._garrisonBeaconInst.instanceMatrix.needsUpdate = true;
+    if (garBeaconColDirty && this._garrisonBeaconInst?.instanceColor) this._garrisonBeaconInst.instanceColor.needsUpdate = true;
+    if (garPipMatDirty && this._garrisonPipInst) this._garrisonPipInst.instanceMatrix.needsUpdate = true;
+    if (garPipColDirty && this._garrisonPipInst?.instanceColor) this._garrisonPipInst.instanceColor.needsUpdate = true;
 
-      if (owner !== entry.lastOwner) {
-        entry.lastOwner = owner;
-        const hex = owned ? this._teamHex(state, owner) : 0xc6d2de;
-        entry.beaconMat.color.setHex(hex);
-        entry.ringMat.color.setHex(hex);
-        entry.ringMat.opacity = owned ? 0.88 : 0.45;
+    // 4. Tiberium Spikes (instanced pumping rocker arms + team beacons & rings)
+    if (this._spikeEntries.size > 0 && this._spikeBeamInst && this._spikeBeaconInst) {
+      let spikeColDirty = false;
+      for (const entry of this._spikeEntries.values()) {
+        const sp = entry.spike;
+        const owner = sp.owner;
+        const owned = owner !== null && owner !== undefined && owner >= 0;
+
+        if (owner !== entry.lastOwner) {
+          entry.lastOwner = owner;
+          const hex = owned ? this._teamHex(state, owner) : 0xc6d2de;
+          this._colorTmp.setHex(hex);
+          this._spikeBeaconInst.setColorAt(entry.idx, this._colorTmp);
+          if (this._spikeRingInst) {
+            this._colorTmp.setHex(hex).multiplyScalar(owned ? 1.0 : 0.55);
+            this._spikeRingInst.setColorAt(entry.idx, this._colorTmp);
+          }
+          spikeColDirty = true;
+        }
+
+        const pumpSpeed = owned ? 2.6 : 0.45;
+        const pumpAmp = owned ? 0.28 : 0.07;
+        const rz = Math.sin(t * pumpSpeed + entry.phase) * pumpAmp;
+
+        this._dummy.position.set(entry.x, entry.y + 5.65, entry.z);
+        this._dummy.rotation.set(0, 0, rz);
+        this._dummy.scale.setScalar(1);
+        this._dummy.updateMatrix();
+        this._spikeBeamInst.setMatrixAt(entry.idx, this._dummy.matrix);
+
+        this._dummy.position.set(entry.x, entry.y + 6.85, entry.z);
+        this._dummy.rotation.set(0, t * (owned ? 2.2 : 0.6), 0);
+        this._dummy.updateMatrix();
+        this._spikeBeaconInst.setMatrixAt(entry.idx, this._dummy.matrix);
       }
 
-      const pumpSpeed = owned ? 2.6 : 0.45;
-      const pumpAmp = owned ? 0.28 : 0.07;
-      entry.rockerPivot.rotation.z = Math.sin(t * pumpSpeed + entry.phase) * pumpAmp;
-      entry.beacon.rotation.y = t * (owned ? 2.2 : 0.6);
+      this._spikeBeamInst.instanceMatrix.needsUpdate = true;
+      this._spikeBeaconInst.instanceMatrix.needsUpdate = true;
+      if (spikeColDirty) {
+        if (this._spikeBeaconInst.instanceColor) this._spikeBeaconInst.instanceColor.needsUpdate = true;
+        if (this._spikeRingInst?.instanceColor) this._spikeRingInst.instanceColor.needsUpdate = true;
+      }
     }
 
     // 5. Dynamic Rifleman Foxholes
@@ -2655,6 +3198,11 @@ export class PropsRenderer {
     for (const unsub of this._unsubs) unsub();
     this._unsubs.length = 0;
     this._clearProps();
+
+    if (this._foxholeGeoCache) {
+      this._foxholeGeoCache.dispose();
+      this._foxholeGeoCache = null;
+    }
 
     for (const set of this._pbrVariants.values()) {
       set.albedo.dispose();
