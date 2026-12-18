@@ -1,0 +1,2610 @@
+// ============================================================================
+// TIBERIUM WATCH V2 — Upgraded 3D Model System, Articulated Animations,
+// High-Detail Procedural V2 Structures & Lazy 3D Studio Portrait Generator
+// ============================================================================
+import * as THREE from '../../vendor/three.module.min.js';
+import { FACTION_THEME, GRID_RES, MAP_HALF, MAP_SIZE } from '../core/constants.js';
+import { angDiff, clamp, damp, lerp } from '../core/math.js';
+import { BUILDINGS, UNITS, getBuildingSpec } from '../core/factions.js';
+
+const CACHE_NAME = 'tw-v2-models-v1';
+const MODEL_SCALE_BOOST = 1.48; // V2 180x180 world scale vs V1 manifest scale
+
+const WAVE1_UNIT_RE = /(harv|rifle|militant|predator|scorpion|eng|pitbull|bike|missile|rocket)$/;
+const WAVE1_BLDG_RE = /:(cyard|power|refinery|barracks|factory|outpost)$/;
+
+// Shared reusable math objects (zero per-frame GC)
+const _v3A = new THREE.Vector3();
+const _v3B = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);
+const _qSlope = new THREE.Quaternion();
+const _qYaw = new THREE.Quaternion();
+const _qTarget = new THREE.Quaternion();
+const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+// ----------------------------------------------------------------------------
+// GLB + EXT_meshopt_compression Binary Parser -> Enhanced PBR Geometry Parts
+// ----------------------------------------------------------------------------
+async function decodeGLBTexture(bin, json, texIdx, isSRGB) {
+  if (texIdx === undefined || !json.textures || !json.textures[texIdx]) return null;
+  const tdef = json.textures[texIdx];
+  const imgDef = json.images && json.images[tdef.source];
+  if (!imgDef || imgDef.bufferView === undefined) return null;
+  const bv = json.bufferViews[imgDef.bufferView];
+  const off = bin.byteOffset + (bv.byteOffset || 0);
+  const slice = new Uint8Array(bin.buffer, off, bv.byteLength);
+  const blob = new Blob([slice], { type: imgDef.mimeType || 'image/png' });
+  const img = await new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const el = new Image();
+    el.onload = () => { URL.revokeObjectURL(url); resolve(el); };
+    el.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+    el.src = url;
+  });
+  const tex = new THREE.Texture(img);
+  tex.flipY = false;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+async function parseGLBToPBRParts(buf, targetSpan = 3.5) {
+  const dv = new DataView(buf);
+  if (dv.byteLength < 20 || dv.getUint32(0, true) !== 0x46546c67) {
+    throw new Error('Invalid GLB header');
+  }
+  let off = 12;
+  let json = null;
+  let bin = null;
+  while (off + 8 <= dv.byteLength) {
+    const len = dv.getUint32(off, true);
+    const type = dv.getUint32(off + 4, true);
+    off += 8;
+    if (type === 0x4e4f534a) {
+      json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, off, len)));
+    } else if (type === 0x004e4942) {
+      bin = new Uint8Array(buf, off, len);
+    }
+    off += len;
+  }
+  if (!json || !bin || !json.meshes) throw new Error('GLB missing meshes');
+
+  const compSize = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
+  const typeCount = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
+  const bvCache = {};
+  const hasMeshopt = (json.bufferViews || []).some(
+    (bv) => bv.extensions && bv.extensions.EXT_meshopt_compression
+  );
+  const decoder = typeof window !== 'undefined' ? window.MeshoptDecoder : undefined;
+  if (hasMeshopt && decoder && decoder.ready) {
+    await decoder.ready;
+  }
+
+  const getBV = (bvIdx) => {
+    if (bvCache[bvIdx]) return bvCache[bvIdx];
+    const bv = json.bufferViews[bvIdx];
+    const ext = bv.extensions && bv.extensions.EXT_meshopt_compression;
+    if (ext) {
+      if (!decoder) throw new Error('MeshoptDecoder unavailable');
+      const src = new Uint8Array(bin.buffer, bin.byteOffset + (ext.byteOffset || 0), ext.byteLength);
+      const dst = new Uint8Array(ext.count * ext.byteStride);
+      decoder.decodeGltfBuffer(dst, ext.count, ext.byteStride, src, ext.mode, ext.filter || 'NONE');
+      bvCache[bvIdx] = { dv: new DataView(dst.buffer, dst.byteOffset, dst.byteLength), base: 0 };
+    } else {
+      bvCache[bvIdx] = { dv, base: bin.byteOffset + (bv.byteOffset || 0) };
+    }
+    return bvCache[bvIdx];
+  };
+
+  const readAcc = (idx) => {
+    const acc = json.accessors[idx];
+    const bv = json.bufferViews[acc.bufferView];
+    const { dv: bdv, base: bvBase } = getBV(acc.bufferView);
+    const cnt = acc.count;
+    const nc = typeCount[acc.type] || 1;
+    const cs = compSize[acc.componentType] || 4;
+    const stride = bv.byteStride || nc * cs;
+    const base = bvBase + (acc.byteOffset || 0);
+    const ct = acc.componentType;
+    const norm = !!acc.normalized;
+    const nScale = norm
+      ? (ct === 5120 ? 1 / 127 : ct === 5121 ? 1 / 255 : ct === 5122 ? 1 / 32767 : 1 / 65535)
+      : 1;
+    const out = new Float32Array(cnt * nc);
+    for (let i = 0; i < cnt; i++) {
+      const p = base + i * stride;
+      for (let j = 0; j < nc; j++) {
+        const q = p + j * cs;
+        let v = 0;
+        if (ct === 5126) v = bdv.getFloat32(q, true);
+        else if (ct === 5123) v = bdv.getUint16(q, true);
+        else if (ct === 5122) v = bdv.getInt16(q, true);
+        else if (ct === 5120) v = bdv.getInt8(q);
+        else if (ct === 5121) v = bdv.getUint8(q);
+        else if (ct === 5125) v = bdv.getUint32(q, true);
+        if (norm) v = ct === 5120 || ct === 5122 ? Math.max(-1, v * nScale) : v * nScale;
+        out[i * nc + j] = v;
+      }
+    }
+    return { data: out, count: cnt, nc };
+  };
+
+  const readIdx = (idx) => {
+    const acc = json.accessors[idx];
+    const bv = json.bufferViews[acc.bufferView];
+    const { dv: bdv, base: bvBase } = getBV(acc.bufferView);
+    const cnt = acc.count;
+    const ct = acc.componentType;
+    const cs = compSize[ct] || 2;
+    const stride = bv.byteStride || cs;
+    const base = bvBase + (acc.byteOffset || 0);
+    const out = new Uint32Array(cnt);
+    for (let i = 0; i < cnt; i++) {
+      const q = base + i * stride;
+      out[i] =
+        ct === 5123 ? bdv.getUint16(q, true) : ct === 5125 ? bdv.getUint32(q, true) : bdv.getUint8(q);
+    }
+    return out;
+  };
+
+  const texCache = {};
+  const getTex = async (texInfo, srgb) => {
+    if (!texInfo || texInfo.index === undefined) return null;
+    const idx = texInfo.index;
+    const tt = texInfo.extensions && texInfo.extensions.KHR_texture_transform;
+    const ck = `${idx}_${srgb ? 's' : 'l'}${tt ? '_' + JSON.stringify(tt) : ''}`;
+    if (texCache[ck] === undefined) {
+      const tex = await decodeGLBTexture(bin, json, idx, srgb);
+      if (tex && tt) {
+        if (tt.offset) tex.offset.set(tt.offset[0], tt.offset[1]);
+        if (tt.scale) tex.repeat.set(tt.scale[0], tt.scale[1]);
+        if (tt.rotation) tex.rotation = -tt.rotation;
+      }
+      texCache[ck] = tex;
+    }
+    return texCache[ck];
+  };
+
+  const matCache = {};
+  const getMat = async (mi) => {
+    const key = mi === undefined ? -1 : mi;
+    if (matCache[key]) return matCache[key];
+    const mt = mi !== undefined && json.materials ? json.materials[mi] : null;
+    const pbr = (mt && mt.pbrMetallicRoughness) || {};
+    const bc = pbr.baseColorFactor || [1, 1, 1, 1];
+    const map = pbr.baseColorTexture ? await getTex(pbr.baseColorTexture, true) : null;
+    const mrTex = pbr.metallicRoughnessTexture ? await getTex(pbr.metallicRoughnessTexture, false) : null;
+    const nrmTex = mt && mt.normalTexture ? await getTex(mt.normalTexture, false) : null;
+    const emTex = mt && mt.emissiveTexture ? await getTex(mt.emissiveTexture, true) : null;
+    const ef = (mt && mt.emissiveFactor) || (emTex ? [1, 1, 1] : [0, 0, 0]);
+
+    // Next-Gen Material Upgrade: crisp roughness/metalness clamp & rich HDR environment response
+    const rawRough = pbr.roughnessFactor !== undefined ? pbr.roughnessFactor : 0.65;
+    const rawMetal = pbr.metallicFactor !== undefined ? pbr.metallicFactor : 0.42;
+    const mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(bc[0], bc[1], bc[2]),
+      map,
+      roughnessMap: mrTex,
+      metalnessMap: mrTex,
+      normalMap: nrmTex,
+      emissiveMap: emTex,
+      emissive: new THREE.Color(ef[0], ef[1], ef[2]),
+      emissiveIntensity: emTex ? 2.25 : 1.0,
+      roughness: mrTex ? clamp(rawRough, 0.35, 0.92) : clamp(rawRough, 0.24, 0.84),
+      metalness: mrTex ? clamp(rawMetal, 0.2, 0.92) : clamp(rawMetal, 0.16, 0.85),
+      envMapIntensity: 1.35,
+      side: mt && mt.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+    });
+    mat.userData.baseEmissiveIntensity = mat.emissiveIntensity;
+    matCache[key] = mat;
+    return mat;
+  };
+
+  const buckets = new Map();
+  const mat4 = new THREE.Matrix4();
+  const nMat = new THREE.Matrix3();
+  const v3 = new THREE.Vector3();
+  const n3 = new THREE.Vector3();
+  const gbb = new THREE.Box3();
+
+  const walkNode = (ni, parentM) => {
+    const nd = json.nodes[ni];
+    if (!nd) return;
+    const lm = new THREE.Matrix4();
+    if (nd.matrix) {
+      lm.fromArray(nd.matrix);
+    } else {
+      const tr = nd.translation ? new THREE.Vector3(...nd.translation) : new THREE.Vector3();
+      const rq = nd.rotation ? new THREE.Quaternion(...nd.rotation) : new THREE.Quaternion();
+      const sc = nd.scale ? new THREE.Vector3(...nd.scale) : new THREE.Vector3(1, 1, 1);
+      lm.compose(tr, rq, sc);
+    }
+    const wm = new THREE.Matrix4().multiplyMatrices(parentM, lm);
+    nMat.getNormalMatrix(wm);
+    if (nd.mesh !== undefined) {
+      const mesh = json.meshes[nd.mesh];
+      for (const prim of mesh.primitives || []) {
+        if (prim.attributes.POSITION === undefined) continue;
+        const mi = prim.material !== undefined ? prim.material : -1;
+        if (!buckets.has(mi)) buckets.set(mi, { chunks: [], vTotal: 0, iTotal: 0 });
+        const bk = buckets.get(mi);
+        const pos = readAcc(prim.attributes.POSITION);
+        const nrm = prim.attributes.NORMAL !== undefined ? readAcc(prim.attributes.NORMAL) : null;
+        const uv = prim.attributes.TEXCOORD_0 !== undefined ? readAcc(prim.attributes.TEXCOORD_0) : null;
+        const ind = prim.indices !== undefined ? readIdx(prim.indices) : null;
+        const vc = pos.count;
+        const P = new Float32Array(vc * 3);
+        const N = nrm ? new Float32Array(vc * 3) : null;
+        const U = new Float32Array(vc * 2);
+        for (let i = 0; i < vc; i++) {
+          v3.set(pos.data[i * 3], pos.data[i * 3 + 1], pos.data[i * 3 + 2]).applyMatrix4(wm);
+          P[i * 3] = v3.x;
+          P[i * 3 + 1] = v3.y;
+          P[i * 3 + 2] = v3.z;
+          gbb.expandByPoint(v3);
+          if (nrm) {
+            n3.set(nrm.data[i * 3], nrm.data[i * 3 + 1], nrm.data[i * 3 + 2])
+              .applyMatrix3(nMat)
+              .normalize();
+            N[i * 3] = n3.x;
+            N[i * 3 + 1] = n3.y;
+            N[i * 3 + 2] = n3.z;
+          }
+          if (uv) {
+            U[i * 2] = uv.data[i * 2];
+            U[i * 2 + 1] = uv.data[i * 2 + 1];
+          }
+        }
+        const ic = ind ? ind.length : vc;
+        bk.chunks.push({ P, N, U, ind, vc, ic });
+        bk.vTotal += vc;
+        bk.iTotal += ic;
+      }
+    }
+    if (nd.children) {
+      for (const c of nd.children) walkNode(c, wm);
+    }
+  };
+
+  const scene = json.scenes && json.scenes[json.scene || 0];
+  const roots = scene && scene.nodes ? scene.nodes : json.nodes.map((_, i) => i);
+  for (const r of roots) walkNode(r, mat4.identity());
+
+  const sz = new THREE.Vector3();
+  const ctr = new THREE.Vector3();
+  gbb.getSize(sz);
+  gbb.getCenter(ctr);
+  const span = Math.max(sz.x, sz.y, sz.z, 0.001);
+  const sc = targetSpan / span;
+
+  const parts = [];
+  const normBox = new THREE.Box3();
+  for (const [mi, bk] of buckets.entries()) {
+    const P = new Float32Array(bk.vTotal * 3);
+    const hasN = bk.chunks.every((c) => c.N !== null);
+    const N = hasN ? new Float32Array(bk.vTotal * 3) : null;
+    const U = new Float32Array(bk.vTotal * 2);
+    const use16 = bk.vTotal < 65536;
+    const I = use16 ? new Uint16Array(bk.iTotal) : new Uint32Array(bk.iTotal);
+    let vOff = 0;
+    let iOff = 0;
+    for (const c of bk.chunks) {
+      for (let i = 0; i < c.vc; i++) {
+        const d3 = (vOff + i) * 3;
+        const s3 = i * 3;
+        P[d3] = (c.P[s3] - ctr.x) * sc;
+        P[d3 + 1] = (c.P[s3 + 1] - gbb.min.y) * sc;
+        P[d3 + 2] = (c.P[s3 + 2] - ctr.z) * sc;
+      }
+      if (hasN) N.set(c.N, vOff * 3);
+      U.set(c.U, vOff * 2);
+      if (c.ind) {
+        for (let i = 0; i < c.ic; i++) I[iOff + i] = c.ind[i] + vOff;
+      } else {
+        for (let i = 0; i < c.ic; i++) I[iOff + i] = vOff + i;
+      }
+      vOff += c.vc;
+      iOff += c.ic;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(P, 3));
+    if (hasN) g.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(U, 2));
+    g.setIndex(new THREE.BufferAttribute(I, 1));
+    if (!hasN) g.computeVertexNormals();
+    g.computeBoundingBox();
+    g.computeBoundingSphere();
+    normBox.union(g.boundingBox);
+    const mat = await getMat(mi === -1 ? undefined : mi);
+    parts.push({ geo: g, mat });
+  }
+  const height = Math.max(0.5, normBox.max.y - normBox.min.y);
+  return { parts, height, bbox: normBox };
+}
+
+// ----------------------------------------------------------------------------
+// Shared Procedural Materials & Grounded Contact Shadow / Overlay Textures
+// ----------------------------------------------------------------------------
+function createContactShadowTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = 128;
+  cv.height = 128;
+  const ctx = cv.getContext('2d');
+  const g = ctx.createRadialGradient(64, 64, 8, 64, 64, 62);
+  g.addColorStop(0, 'rgba(0, 0, 0, 0.62)');
+  g.addColorStop(0.52, 'rgba(0, 0, 0, 0.36)');
+  g.addColorStop(0.82, 'rgba(0, 0, 0, 0.12)');
+  g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createWrenchBeaconTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = 128;
+  cv.height = 128;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, 128, 128);
+  // Outer glowing tactical ring
+  ctx.strokeStyle = '#ffd858';
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.arc(64, 64, 52, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(18, 28, 40, 0.82)';
+  ctx.beginPath();
+  ctx.arc(64, 64, 48, 0, Math.PI * 2);
+  ctx.fill();
+  // Stylized wrench silhouette
+  ctx.save();
+  ctx.translate(64, 64);
+  ctx.rotate(-Math.PI / 4);
+  ctx.fillStyle = '#4cc3ff';
+  ctx.fillRect(-8, -28, 16, 56);
+  ctx.beginPath();
+  ctx.arc(0, -28, 18, 0.45, Math.PI * 2 - 0.45);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(18, 28, 40, 1)';
+  ctx.fillRect(-7, -44, 14, 20);
+  ctx.fillStyle = '#ffd858';
+  ctx.beginPath();
+  ctx.arc(0, 28, 11, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createLowPowerTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = 96;
+  cv.height = 96;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, 96, 96);
+  ctx.fillStyle = 'rgba(20, 12, 12, 0.85)';
+  ctx.beginPath();
+  ctx.arc(48, 48, 38, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#ff4444';
+  ctx.lineWidth = 5;
+  ctx.stroke();
+  ctx.fillStyle = '#ffd238';
+  ctx.beginPath();
+  ctx.moveTo(54, 18);
+  ctx.lineTo(30, 52);
+  ctx.lineTo(46, 52);
+  ctx.lineTo(40, 78);
+  ctx.lineTo(66, 44);
+  ctx.lineTo(50, 44);
+  ctx.closePath();
+  ctx.fill();
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createSelectionRingTexture(hexStr) {
+  const cv = document.createElement('canvas');
+  cv.width = 128;
+  cv.height = 128;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, 128, 128);
+  const g = ctx.createRadialGradient(64, 64, 42, 64, 64, 62);
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(0.55, hexStr + 'aa');
+  g.addColorStop(0.8, hexStr + 'ff');
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(64, 64, 62, 0, Math.PI * 2);
+  ctx.fill();
+  // Crisp tactical ring ticks
+  ctx.strokeStyle = hexStr;
+  ctx.lineWidth = 4;
+  for (let i = 0; i < 4; i++) {
+    const a0 = i * Math.PI * 0.5 + 0.16;
+    const a1 = (i + 1) * Math.PI * 0.5 - 0.16;
+    ctx.beginPath();
+    ctx.arc(64, 64, 54, a0, a1);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createBuildingFrameTexture(hexStr) {
+  const cv = document.createElement('canvas');
+  cv.width = 128;
+  cv.height = 128;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, 128, 128);
+  ctx.strokeStyle = hexStr;
+  ctx.lineWidth = 8;
+  const m = 10;
+  const L = 30;
+  const corners = [
+    [m, m, 1, 1],
+    [128 - m, m, -1, 1],
+    [m, 128 - m, 1, -1],
+    [128 - m, 128 - m, -1, -1],
+  ];
+  for (const [x, y, sx, sy] of corners) {
+    ctx.beginPath();
+    ctx.moveTo(x + sx * L, y);
+    ctx.lineTo(x, y);
+    ctx.lineTo(x, y + sy * L);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = hexStr + '55';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(m + 2, m + 2, 128 - 2 * m - 4, 128 - 2 * m - 4);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createVetBadgeTexture(vet, faction) {
+  const cv = document.createElement('canvas');
+  cv.width = 96;
+  cv.height = 40;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, 96, 40);
+  const color = vet >= 3 ? '#ff4444' : faction === 'nod' ? '#ff6464' : '#ffd84d';
+  const stroke = '#0b0e14';
+  const count = clamp(vet, 1, 3);
+  const spacing = 26;
+  const startX = 48 - ((count - 1) * spacing) / 2;
+  for (let i = 0; i < count; i++) {
+    const cx = startX + i * spacing;
+    const cy = 20;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.beginPath();
+    for (let p = 0; p < 10; p++) {
+      const r = p % 2 === 0 ? 12 : 5.2;
+      const a = (p * Math.PI) / 5 - Math.PI / 2;
+      if (p === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+      else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = stroke;
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.restore();
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createPalette(faction) {
+  const isGdi = faction !== 'nod';
+  return {
+    armor: new THREE.MeshStandardMaterial({
+      color: isGdi ? 0xc29b4d : 0x363e4a,
+      roughness: isGdi ? 0.46 : 0.36,
+      metalness: isGdi ? 0.56 : 0.68,
+      envMapIntensity: 1.45,
+    }),
+    darkMetal: new THREE.MeshStandardMaterial({
+      color: isGdi ? 0x3b444f : 0x242a34,
+      roughness: 0.48,
+      metalness: 0.65,
+      envMapIntensity: 1.4,
+    }),
+    trim: new THREE.MeshStandardMaterial({
+      color: isGdi ? 0x737d87 : 0x8e222e,
+      roughness: 0.40,
+      metalness: 0.58,
+      envMapIntensity: 1.4,
+    }),
+    concrete: new THREE.MeshStandardMaterial({
+      color: isGdi ? 0x62676c : 0x3f444d,
+      roughness: 0.84,
+      metalness: 0.14,
+      envMapIntensity: 1.2,
+    }),
+    glow: new THREE.MeshStandardMaterial({
+      color: isGdi ? 0x4cc3ff : 0xff2838,
+      emissive: isGdi ? 0x34b8ff : 0xff1e30,
+      emissiveIntensity: 2.2,
+      roughness: 0.25,
+      metalness: 0.2,
+      envMapIntensity: 1.35,
+    }),
+    hazard: new THREE.MeshStandardMaterial({
+      color: isGdi ? 0xf2b830 : 0xd62434,
+      emissive: isGdi ? 0x664408 : 0x440810,
+      emissiveIntensity: 0.75,
+      roughness: 0.4,
+      metalness: 0.35,
+      envMapIntensity: 1.35,
+    }),
+    tibGlass: new THREE.MeshStandardMaterial({
+      color: 0x24ff68,
+      emissive: 0x1ee85c,
+      emissiveIntensity: 1.9,
+      roughness: 0.18,
+      metalness: 0.15,
+      transparent: true,
+      opacity: 0.88,
+      envMapIntensity: 1.5,
+    }),
+    glass: new THREE.MeshStandardMaterial({
+      color: isGdi ? 0x1e5c84 : 0x68141e,
+      emissive: isGdi ? 0x164a6c : 0x480c14,
+      emissiveIntensity: 1.1,
+      roughness: 0.15,
+      metalness: 0.85,
+      envMapIntensity: 1.6,
+    }),
+  };
+}
+
+// ----------------------------------------------------------------------------
+// High-Detail Procedural V2 Structures (Crane, Silo, Airfield, Armory, TechCenter, AA)
+// + Crisp Procedural Fallback for any GLB while still streaming
+// ----------------------------------------------------------------------------
+function buildProceduralStructure(modelKey, faction, radius, palettes) {
+  const pal = palettes[faction] || palettes.gdi;
+  const isGdi = faction !== 'nod';
+  const bType = modelKey.includes(':') ? modelKey.split(':')[1] : modelKey;
+  const root = new THREE.Group();
+  const animParts = { rotators: [], radars: [], turret: null, beacons: [], emissiveMats: [pal.glow] };
+
+  const addMesh = (parent, geo, mat, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    return m;
+  };
+
+  if (bType === 'crane') {
+    const R = radius || 3.4;
+    // Reinforced concrete & armor octagonal pad
+    addMesh(root, new THREE.CylinderGeometry(R * 0.94, R * 1.0, 0.55, 8), pal.concrete, 0, 0.275, 0);
+    addMesh(root, new THREE.BoxGeometry(R * 1.35, 0.75, R * 1.15), pal.darkMetal, 0, 0.82, 0);
+    // Control bunker cab on side
+    addMesh(root, new THREE.BoxGeometry(R * 0.65, 1.3, R * 0.55), pal.armor, -R * 0.36, 1.55, R * 0.28);
+    addMesh(root, new THREE.BoxGeometry(R * 0.45, 0.35, 0.12), pal.glow, -R * 0.36, 1.82, R * 0.56);
+    // Heavy gantry pedestal
+    addMesh(root, new THREE.CylinderGeometry(0.95, 1.3, 1.4, 8), pal.darkMetal, 0.35, 1.75, -0.2);
+    // Rotating articulated crane mast & jib
+    const jibPivot = new THREE.Group();
+    jibPivot.position.set(0.35, 2.45, -0.2);
+    root.add(jibPivot);
+    animParts.rotators.push({ obj: jibPivot, speed: 0.48, axis: 'y' });
+
+    // Vertical tower lattice column
+    addMesh(jibPivot, new THREE.BoxGeometry(0.95, 3.8, 0.95), pal.armor, 0, 1.9, 0);
+    addMesh(jibPivot, new THREE.BoxGeometry(1.12, 0.28, 1.12), pal.hazard, 0, 1.1, 0);
+    addMesh(jibPivot, new THREE.BoxGeometry(1.12, 0.28, 1.12), pal.hazard, 0, 2.7, 0);
+    // Operator glass pod
+    addMesh(jibPivot, new THREE.BoxGeometry(1.15, 0.9, 1.25), pal.armor, 0.52, 3.2, 0.2);
+    addMesh(jibPivot, new THREE.BoxGeometry(0.75, 0.45, 0.85), pal.glass, 0.82, 3.25, 0.42);
+    // Long cantilevered crane boom arm
+    addMesh(jibPivot, new THREE.BoxGeometry(0.62, 0.62, 5.4), pal.armor, 0, 3.9, 1.85);
+    addMesh(jibPivot, new THREE.BoxGeometry(0.76, 0.18, 5.1), pal.hazard, 0, 4.24, 1.85);
+    // Counterweight block on back
+    addMesh(jibPivot, new THREE.BoxGeometry(1.25, 0.95, 1.65), pal.darkMetal, 0, 3.8, -1.55);
+    // Tension struts from apex
+    addMesh(jibPivot, new THREE.CylinderGeometry(0.14, 0.35, 1.2, 6), pal.trim, 0, 4.7, 0);
+    addMesh(jibPivot, new THREE.CylinderGeometry(0.05, 0.05, 3.6, 5), pal.darkMetal, 0, 4.65, 1.6, 1.24, 0, 0);
+    // Trolley & suspended hook
+    addMesh(jibPivot, new THREE.BoxGeometry(0.85, 0.35, 0.9), pal.darkMetal, 0, 3.45, 3.6);
+    addMesh(jibPivot, new THREE.CylinderGeometry(0.04, 0.04, 1.8, 5), pal.trim, 0, 2.45, 3.6);
+    addMesh(jibPivot, new THREE.BoxGeometry(0.55, 0.35, 0.55), pal.hazard, 0, 1.45, 3.6);
+    // Flashing hazard beacon atop mast
+    const beacon = addMesh(jibPivot, new THREE.SphereGeometry(0.28, 10, 8), pal.glow, 0, 5.42, 0);
+    animParts.beacons.push(beacon);
+    // Accent light strips on base
+    addMesh(root, new THREE.BoxGeometry(R * 1.2, 0.12, 0.14), pal.glow, 0, 1.15, R * 0.58);
+  } else if (bType === 'silo') {
+    const R = radius || 2.3;
+    // Containment base pad
+    addMesh(root, new THREE.BoxGeometry(R * 1.9, 0.45, R * 1.65), pal.concrete, 0, 0.225, 0);
+    addMesh(root, new THREE.BoxGeometry(R * 1.72, 0.3, R * 1.48), pal.darkMetal, 0, 0.56, 0);
+    // Twin cylindrical Tiberium storage tanks with glowing green sight-gauges
+    for (const sx of [-R * 0.44, R * 0.44]) {
+      addMesh(root, new THREE.CylinderGeometry(0.88, 0.94, 2.65, 14), pal.armor, sx, 1.95, 0);
+      // Ribbed reinforcing collars
+      addMesh(root, new THREE.CylinderGeometry(0.98, 0.98, 0.2, 14), pal.darkMetal, sx, 1.05, 0);
+      addMesh(root, new THREE.CylinderGeometry(0.98, 0.98, 0.2, 14), pal.darkMetal, sx, 1.95, 0);
+      addMesh(root, new THREE.CylinderGeometry(0.98, 0.98, 0.2, 14), pal.darkMetal, sx, 2.85, 0);
+      // Domed top cap
+      addMesh(root, new THREE.SphereGeometry(0.86, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.5), pal.trim, sx, 3.25, 0);
+      // Glowing emerald Tiberium glass sight-gauges (front & back!)
+      const gFront = addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, 0.85);
+      const gBack = addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, -0.85);
+      animParts.beacons.push(gFront, gBack);
+    }
+    // Manifold intake pipe bridge connecting tanks
+    addMesh(root, new THREE.CylinderGeometry(0.24, 0.24, R * 0.95, 8), pal.darkMetal, 0, 3.05, 0, 0, 0, Math.PI / 2);
+    addMesh(root, new THREE.BoxGeometry(0.6, 0.5, 0.9), pal.hazard, 0, 0.95, 0);
+    addMesh(root, new THREE.BoxGeometry(0.32, 0.16, 0.16), pal.glow, 0, 3.35, 0);
+  } else if (bType === 'airfield') {
+    const R = radius || 4.8;
+    // Wide armored tarmac flight deck
+    addMesh(root, new THREE.BoxGeometry(R * 1.96, 0.42, R * 1.96), pal.concrete, 0, 0.21, 0);
+    addMesh(root, new THREE.BoxGeometry(R * 1.88, 0.14, R * 1.88), pal.darkMetal, 0, 0.46, 0);
+    // 4 clearly marked VTOL landing pads (matching 4 pads!)
+    const padCoords = [
+      [-R * 0.46, -R * 0.44],
+      [R * 0.46, -R * 0.44],
+      [-R * 0.46, R * 0.46],
+      [R * 0.46, R * 0.46],
+    ];
+    for (const [px, pz] of padCoords) {
+      addMesh(root, new THREE.CylinderGeometry(1.62, 1.72, 0.12, 8), pal.trim, px, 0.56, pz);
+      addMesh(root, new THREE.CylinderGeometry(1.36, 1.36, 0.14, 8), pal.darkMetal, px, 0.58, pz);
+      // Painted H / tactical pad crossbars
+      addMesh(root, new THREE.BoxGeometry(1.5, 0.05, 0.22), pal.hazard, px, 0.66, pz);
+      addMesh(root, new THREE.BoxGeometry(0.22, 0.05, 1.2), pal.hazard, px - 0.65, 0.66, pz);
+      addMesh(root, new THREE.BoxGeometry(0.22, 0.05, 1.2), pal.hazard, px + 0.65, 0.66, pz);
+      // Corner glowing approach beacons
+      for (const [bx, bz] of [[-1.35, -1.35], [1.35, -1.35], [-1.35, 1.35], [1.35, 1.35]]) {
+        const b = addMesh(root, new THREE.CylinderGeometry(0.11, 0.14, 0.24, 6), pal.glow, px + bx, 0.68, pz + bz);
+        animParts.beacons.push(b);
+      }
+    }
+    // Control Tower on back edge
+    if (isGdi) {
+      // GDI Armored Airfield ATC Bunker + Hangar bay
+      addMesh(root, new THREE.BoxGeometry(2.6, 2.2, 1.8), pal.armor, 0, 1.55, -R * 0.82);
+      addMesh(root, new THREE.BoxGeometry(1.9, 1.6, 1.5), pal.armor, 0, 3.2, -R * 0.82);
+      addMesh(root, new THREE.BoxGeometry(1.75, 0.55, 0.22), pal.glass, 0, 3.45, -R * 0.82 + 0.72);
+      addMesh(root, new THREE.BoxGeometry(2.2, 0.18, 0.22), pal.glow, 0, 2.55, -R * 0.82 + 0.86);
+    } else {
+      // Nod Obsidian Air Tower Spire
+      addMesh(root, new THREE.CylinderGeometry(1.0, 1.65, 3.2, 6), pal.armor, 0, 2.05, -R * 0.8);
+      addMesh(root, new THREE.CylinderGeometry(0.55, 1.05, 1.9, 6), pal.darkMetal, 0, 4.2, -R * 0.8);
+      addMesh(root, new THREE.BoxGeometry(0.26, 2.8, 1.6), pal.glow, 0, 2.7, -R * 0.8);
+    }
+    // Spinning radar dish on tower roof
+    const radar = new THREE.Group();
+    radar.position.set(0, isGdi ? 4.35 : 5.35, -R * 0.82);
+    root.add(radar);
+    addMesh(radar, new THREE.CylinderGeometry(0.12, 0.16, 0.6, 6), pal.darkMetal, 0, 0.25, 0);
+    addMesh(radar, new THREE.BoxGeometry(1.8, 0.52, 0.16), pal.trim, 0, 0.65, 0);
+    addMesh(radar, new THREE.BoxGeometry(1.6, 0.14, 0.2), pal.glow, 0, 0.65, 0.06);
+    animParts.radars.push({ obj: radar, speed: 2.1 });
+  } else if (bType === 'armory') {
+    const R = radius || 3.4;
+    addMesh(root, new THREE.CylinderGeometry(R * 0.92, R * 0.98, 0.45, 8), pal.concrete, 0, 0.225, 0);
+    if (isGdi) {
+      // GDI Fortified Armory Bunker
+      addMesh(root, new THREE.BoxGeometry(R * 1.45, 1.95, R * 1.25), pal.armor, 0, 1.38, 0);
+      addMesh(root, new THREE.BoxGeometry(R * 1.12, 0.95, R * 0.95), pal.trim, 0, 2.75, -0.2);
+      // Recessed bay door + overhead hazard header
+      addMesh(root, new THREE.BoxGeometry(1.85, 1.35, 0.25), pal.darkMetal, 0, 1.15, R * 0.62);
+      addMesh(root, new THREE.BoxGeometry(2.1, 0.22, 0.3), pal.hazard, 0, 1.92, R * 0.64);
+      // Glowing cyan tactical strips
+      addMesh(root, new THREE.BoxGeometry(R * 1.48, 0.14, 0.16), pal.glow, 0, 2.25, R * 0.62);
+      addMesh(root, new THREE.BoxGeometry(0.16, 0.14, R * 1.28), pal.glow, R * 0.72, 2.25, 0);
+      addMesh(root, new THREE.BoxGeometry(0.16, 0.14, R * 1.28), pal.glow, -R * 0.72, 2.25, 0);
+      // Roof comms array
+      const radar = new THREE.Group();
+      radar.position.set(0.8, 3.25, -0.3);
+      root.add(radar);
+      addMesh(radar, new THREE.CylinderGeometry(0.1, 0.14, 0.9, 6), pal.darkMetal, 0, 0.45, 0);
+      addMesh(radar, new THREE.CylinderGeometry(0.75, 0.2, 0.35, 8), pal.trim, 0, 0.95, 0.2, 0.9, 0, 0);
+      animParts.radars.push({ obj: radar, speed: 1.5 });
+    } else {
+      // Nod Secret Shrine — angular dark obsidian temple with crimson spires
+      addMesh(root, new THREE.CylinderGeometry(R * 0.68, R * 0.88, 2.2, 6), pal.armor, 0, 1.5, 0);
+      addMesh(root, new THREE.ConeGeometry(R * 0.52, 2.4, 6), pal.darkMetal, 0, 3.7, 0);
+      // Glowing crimson ritual fins & core
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2;
+        const fin = new THREE.Group();
+        fin.rotation.y = a;
+        root.add(fin);
+        addMesh(fin, new THREE.BoxGeometry(0.32, 3.1, 0.85), pal.darkMetal, 0, 2.0, R * 0.66, -0.18, 0, 0);
+        const strip = addMesh(fin, new THREE.BoxGeometry(0.14, 2.4, 0.16), pal.glow, 0, 2.1, R * 0.85, -0.18, 0, 0);
+        animParts.beacons.push(strip);
+      }
+      const orb = addMesh(root, new THREE.OctahedronGeometry(0.55, 0), pal.glow, 0, 5.15, 0);
+      animParts.rotators.push({ obj: orb, speed: 1.6, axis: 'y' });
+      animParts.beacons.push(orb);
+    }
+  } else if (bType === 'techcenter') {
+    const R = radius || 4.4;
+    addMesh(root, new THREE.CylinderGeometry(R * 0.94, R * 1.0, 0.5, 8), pal.concrete, 0, 0.25, 0);
+    if (isGdi) {
+      // GDI High-Tech Command Complex
+      addMesh(root, new THREE.BoxGeometry(R * 1.55, 2.1, R * 1.38), pal.armor, 0, 1.5, 0);
+      addMesh(root, new THREE.BoxGeometry(R * 1.15, 1.35, R * 1.05), pal.trim, 0, 3.15, -0.2);
+      // Cantilevered upper lab deck with glowing cyan windows
+      addMesh(root, new THREE.BoxGeometry(R * 1.32, 0.65, R * 0.9), pal.armor, 0, 4.05, 0.35);
+      addMesh(root, new THREE.BoxGeometry(R * 1.18, 0.38, 0.16), pal.glow, 0, 4.05, 0.82);
+      addMesh(root, new THREE.BoxGeometry(R * 1.46, 0.42, 0.16), pal.glass, 0, 2.0, R * 0.7);
+      // Twin armored buttresses
+      for (const sx of [-R * 0.68, R * 0.68]) {
+        addMesh(root, new THREE.BoxGeometry(0.75, 2.8, R * 1.15), pal.darkMetal, sx, 1.85, 0);
+        addMesh(root, new THREE.BoxGeometry(0.22, 0.18, R * 1.05), pal.glow, sx, 3.3, 0);
+      }
+      // Large spinning satellite uplink dish
+      const radar = new THREE.Group();
+      radar.position.set(0, 4.45, -0.35);
+      root.add(radar);
+      addMesh(radar, new THREE.CylinderGeometry(0.24, 0.34, 1.0, 8), pal.darkMetal, 0, 0.45, 0);
+      addMesh(radar, new THREE.CylinderGeometry(1.45, 0.3, 0.55, 12), pal.armor, 0, 1.25, 0.25, 0.85, 0, 0);
+      const emitter = addMesh(radar, new THREE.SphereGeometry(0.24, 8, 8), pal.glow, 0, 1.45, 0.65);
+      animParts.radars.push({ obj: radar, speed: 1.15 });
+      animParts.beacons.push(emitter);
+    } else {
+      // Nod Obsidian Tech Lab — faceted monolith + glowing crimson core & orbiting ring
+      addMesh(root, new THREE.CylinderGeometry(R * 0.72, R * 0.92, 2.0, 6), pal.darkMetal, 0, 1.45, 0);
+      addMesh(root, new THREE.CylinderGeometry(R * 0.55, R * 0.74, 2.4, 6), pal.armor, 0, 3.4, 0);
+      // Glowing crimson Tiberium research containment core
+      const core = addMesh(root, new THREE.CylinderGeometry(0.95, 0.95, 3.8, 10), pal.glow, 0, 3.1, 0);
+      animParts.beacons.push(core);
+      // 4 angled obsidian containment claws
+      for (let i = 0; i < 4; i++) {
+        const g = new THREE.Group();
+        g.rotation.y = i * Math.PI * 0.5 + Math.PI * 0.25;
+        root.add(g);
+        addMesh(g, new THREE.BoxGeometry(0.65, 4.2, 1.1), pal.armor, 0, 2.7, R * 0.55, -0.22, 0, 0);
+        addMesh(g, new THREE.BoxGeometry(0.18, 3.5, 0.18), pal.glow, 0, 2.8, R * 0.78, -0.22, 0, 0);
+      }
+      // Spinning emitter halo on roof
+      const halo = new THREE.Group();
+      halo.position.set(0, 5.15, 0);
+      root.add(halo);
+      addMesh(halo, new THREE.TorusGeometry(1.55, 0.14, 8, 18), pal.trim, 0, 0, 0, Math.PI / 2, 0, 0);
+      addMesh(halo, new THREE.BoxGeometry(3.2, 0.16, 0.22), pal.glow, 0, 0, 0);
+      animParts.rotators.push({ obj: halo, speed: 1.45, axis: 'y' });
+    }
+  } else if (bType === 'aa') {
+    const R = radius || 2.1;
+    // Armored octagonal AA emplacement
+    addMesh(root, new THREE.CylinderGeometry(R * 0.92, R * 1.0, 0.55, 8), pal.concrete, 0, 0.275, 0);
+    addMesh(root, new THREE.CylinderGeometry(R * 0.72, R * 0.84, 0.85, 8), pal.darkMetal, 0, 0.95, 0);
+    // Rotating turret assembly (tracks targets via building.turretYaw!)
+    const turret = new THREE.Group();
+    turret.position.set(0, 1.42, 0);
+    root.add(turret);
+    animParts.turret = turret;
+
+    if (isGdi) {
+      // GDI Twin Flak Autocannon Battery
+      addMesh(turret, new THREE.BoxGeometry(1.7, 1.05, 1.9), pal.armor, 0, 0.55, -0.1);
+      addMesh(turret, new THREE.BoxGeometry(1.3, 0.22, 0.25), pal.glow, 0, 1.12, 0.45);
+      // Twin elevated flak barrels
+      for (const sx of [-0.46, 0.46]) {
+        addMesh(turret, new THREE.CylinderGeometry(0.13, 0.17, 2.35, 8), pal.darkMetal, sx, 1.15, 1.15, 1.12, 0, 0);
+        addMesh(turret, new THREE.CylinderGeometry(0.2, 0.2, 0.32, 8), pal.hazard, sx, 1.62, 2.15, 1.12, 0, 0);
+      }
+      // Side target acquisition radar
+      const dish = addMesh(turret, new THREE.BoxGeometry(0.18, 0.85, 0.9), pal.trim, 1.02, 0.95, -0.2);
+      animParts.radars.push({ obj: dish, speed: 3.5 });
+    } else {
+      // Nod SAM Turret — stealth quad missile pod
+      addMesh(turret, new THREE.BoxGeometry(1.85, 0.95, 1.95), pal.armor, 0, 0.52, -0.05);
+      for (const sx of [-0.62, 0.62]) {
+        const pod = new THREE.Group();
+        pod.position.set(sx, 0.95, 0.15);
+        pod.rotation.x = -0.52;
+        turret.add(pod);
+        addMesh(pod, new THREE.BoxGeometry(0.68, 0.72, 1.95), pal.darkMetal, 0, 0, 0);
+        addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, -0.16, 0.16, 0.98, Math.PI / 2, 0, 0);
+        addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, 0.16, 0.16, 0.98, Math.PI / 2, 0, 0);
+        addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, -0.16, -0.16, 0.98, Math.PI / 2, 0, 0);
+        addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, 0.16, -0.16, 0.98, Math.PI / 2, 0, 0);
+      }
+      addMesh(turret, new THREE.BoxGeometry(0.42, 0.26, 0.75), pal.glow, 0, 1.15, 0.25);
+    }
+  } else {
+    // Graceful tactical fallback structure while GLB is streaming
+    const R = radius || 3.4;
+    addMesh(root, new THREE.CylinderGeometry(R * 0.9, R * 0.96, 0.45, 8), pal.concrete, 0, 0.225, 0);
+    addMesh(root, new THREE.BoxGeometry(R * 1.35, 1.85, R * 1.25), pal.armor, 0, 1.35, 0);
+    addMesh(root, new THREE.BoxGeometry(R * 0.95, 0.9, R * 0.9), pal.trim, 0, 2.65, 0);
+    addMesh(root, new THREE.BoxGeometry(R * 1.2, 0.18, 0.2), pal.glow, 0, 2.1, R * 0.64);
+  }
+
+  root.userData.animParts = animParts;
+  root.userData.isProcedural = true;
+  return root;
+}
+
+// Graceful procedural unit fallback while GLB streams
+function buildProceduralUnit(spec, palettes) {
+  const pal = palettes[spec.faction] || palettes.gdi;
+  const g = new THREE.Group();
+  const isInf = (spec.squadSize || 1) > 1 || spec.armor === 'inf' || spec.armor === 'heavy_inf';
+  if (isInf) {
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.65, 4, 8), pal.armor);
+    body.position.y = 0.68;
+    body.castShadow = true;
+    g.add(body);
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.14, 0.24), pal.glow);
+    visor.position.set(0, 1.08, 0.16);
+    g.add(visor);
+  } else if (spec.air) {
+    const fuse = new THREE.Mesh(new THREE.ConeGeometry(0.75, 2.8, 6), pal.armor);
+    fuse.rotation.x = Math.PI / 2;
+    fuse.position.y = 0.55;
+    fuse.castShadow = true;
+    g.add(fuse);
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.16, 1.1), pal.trim);
+    wing.position.set(0, 0.55, -0.2);
+    wing.castShadow = true;
+    g.add(wing);
+    const cockpit = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.35, 0.9), pal.glow);
+    cockpit.position.set(0, 0.72, 0.45);
+    g.add(cockpit);
+  } else {
+    const r = spec.rad || 1.6;
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(r * 1.45, r * 0.55, r * 1.9), pal.armor);
+    hull.position.y = r * 0.38;
+    hull.castShadow = true;
+    hull.receiveShadow = true;
+    g.add(hull);
+    if (spec.turret) {
+      const tur = new THREE.Mesh(new THREE.BoxGeometry(r * 0.9, r * 0.42, r * 0.95), pal.trim);
+      tur.position.y = r * 0.82;
+      tur.castShadow = true;
+      g.add(tur);
+      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, r * 1.4, 8), pal.darkMetal);
+      barrel.rotation.x = Math.PI / 2;
+      barrel.position.set(0, r * 0.84, r * 0.85);
+      g.add(barrel);
+    }
+    const accent = new THREE.Mesh(new THREE.BoxGeometry(r * 1.1, 0.14, 0.18), pal.glow);
+    accent.position.set(0, r * 0.65, r * 0.95);
+    g.add(accent);
+  }
+  g.userData.isProcedural = true;
+  return g;
+}
+
+// Distinct procedural attachments for units sharing a manifest modelKey (Firehawk, Vertigo, APC, Shadow)
+function attachUnitVariantDetails(unitType, container, palettes) {
+  const pal = palettes[unitType.startsWith('nod') ? 'nod' : 'gdi'];
+  if (unitType === 'gdi_firehawk') {
+    // Swept supersonic delta wings + twin afterburners
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.14, 1.35), pal.armor);
+    wing.position.set(0, 0.85, -0.35);
+    wing.castShadow = true;
+    container.add(wing);
+    for (const sx of [-0.75, 0.75]) {
+      const thr = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 1.1, 8), pal.darkMetal);
+      thr.rotation.x = Math.PI / 2;
+      thr.position.set(sx, 0.75, -1.45);
+      container.add(thr);
+      const gl = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 6), pal.glow);
+      gl.position.set(sx, 0.75, -2.0);
+      container.add(gl);
+    }
+  } else if (unitType === 'nod_vertigo') {
+    // Sleek stealth flying-wing bomber fins
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.12, 1.5), pal.darkMetal);
+    wing.position.set(0, 0.85, -0.2);
+    wing.castShadow = true;
+    container.add(wing);
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(4.3, 0.08, 0.14), pal.glow);
+    strip.position.set(0, 0.92, -0.92);
+    container.add(strip);
+  } else if (unitType === 'gdi_apc') {
+    // Rear armored troop bay canopy with side firing ports
+    const bay = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.82, 1.85), pal.armor);
+    bay.position.set(0, 1.02, -0.45);
+    bay.castShadow = true;
+    container.add(bay);
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(1.82, 0.14, 1.5), pal.glow);
+    stripe.position.set(0, 1.15, -0.45);
+    container.add(stripe);
+  } else if (unitType === 'nod_shadow') {
+    // Compact dark glider pack on shoulders
+    const pack = new THREE.Mesh(new THREE.BoxGeometry(1.25, 0.1, 0.42), pal.darkMetal);
+    pack.position.set(0, 1.15, -0.26);
+    container.add(pack);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Stylized Instant SVG Fallback Portrait (shown on Frame 1 before GLB snap)
+// ----------------------------------------------------------------------------
+function buildFallbackPortraitSVG(label, faction, isBuilding) {
+  const isGdi = faction !== 'nod';
+  const bg0 = isGdi ? '#2a3748' : '#35141c';
+  const bg1 = isGdi ? '#0d141d' : '#0f0a0e';
+  const accent = isGdi ? '#f2b830' : '#ff3242';
+  const hi = isGdi ? '#4cc3ff' : '#ff707c';
+  const shortText = String(label || '')
+    .replace(/^(GDI|Nod)\s+/i, '')
+    .slice(0, 11)
+    .toUpperCase();
+  const shape = isBuilding
+    ? `<polygon points="32,82 32,46 48,34 80,34 96,46 96,82" fill="${accent}" fill-opacity="0.24" stroke="${accent}" stroke-width="2.5"/>
+       <rect x="46" y="48" width="36" height="22" fill="${hi}" fill-opacity="0.22" stroke="${hi}" stroke-width="1.8"/>`
+    : `<polygon points="28,72 42,46 86,46 100,72" fill="${accent}" fill-opacity="0.24" stroke="${accent}" stroke-width="2.5"/>
+       <circle cx="64" cy="48" r="14" fill="${hi}" fill-opacity="0.25" stroke="${hi}" stroke-width="2"/>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+    <defs><radialGradient id="g" cx="50%" cy="38%" r="65%"><stop offset="0%" stop-color="${bg0}"/><stop offset="100%" stop-color="${bg1}"/></radialGradient></defs>
+    <rect width="128" height="128" fill="url(#g)"/>
+    <g stroke="rgba(255,255,255,0.06)" stroke-width="1">
+      <line x1="0" y1="24" x2="128" y2="24"/><line x1="0" y1="56" x2="128" y2="56"/><line x1="0" y1="88" x2="128" y2="88"/>
+      <line x1="32" y1="0" x2="32" y2="128"/><line x1="64" y1="0" x2="64" y2="128"/><line x1="96" y1="0" x2="96" y2="128"/>
+    </g>
+    ${shape}
+    <path d="M8,22 L8,8 L22,8 M106,8 L120,8 L120,22 M8,106 L8,120 L22,120 M106,120 L120,120 L120,106" fill="none" stroke="${accent}" stroke-width="2.5"/>
+    <text x="64" y="109" text-anchor="middle" fill="#e8eef6" font-family="monospace" font-size="11" font-weight="700" letter-spacing="1">${shortText}</text>
+  </svg>`;
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
+// ============================================================================
+// ModelManager — Streaming GLB Loader, Living Entity Sync & 3D Portrait Studio
+// ============================================================================
+export class ModelManager {
+  constructor(sceneRenderer, bus) {
+    this.sceneRenderer = sceneRenderer;
+    this.scene = sceneRenderer.scene;
+    this.renderer = sceneRenderer.renderer;
+    this.camera = sceneRenderer.camera;
+    this.bus = bus;
+
+    this.manifest = null;
+    this._manifestPromise = null;
+    this._cache = null;
+    this._inflight = new Map();
+
+    // Parsed GLB asset templates
+    this.unitTemplates = new Map();     // modelKey -> { parts, rotY, yOff, height, bbox }
+    this.buildingTemplates = new Map(); // modelKey -> { parts, rotY, yOff, height, bbox }
+
+    // Live world scene graphs keyed by entity ID
+    this.buildingNodes = new Map();
+    this.unitNodes = new Map();
+    this.huskNodes = new Map();
+
+    // Shared root containers
+    this.rootGroup = new THREE.Group();
+    this.rootGroup.name = 'EntityModelsRoot';
+    this.scene.add(this.rootGroup);
+
+    // Shared procedural palettes & tactical assets
+    this.palettes = {
+      gdi: createPalette('gdi'),
+      nod: createPalette('nod'),
+    };
+    this._sharedGeo = {
+      shadowPlane: new THREE.PlaneGeometry(1, 1),
+      hpBg: new THREE.PlaneGeometry(1, 0.14),
+      hpFill: new THREE.PlaneGeometry(1, 0.11),
+      pip: new THREE.PlaneGeometry(0.2, 0.2),
+      selRing: new THREE.PlaneGeometry(1, 1),
+      obeliskOrb: new THREE.SphereGeometry(0.45, 12, 10),
+      smokePuff: new THREE.PlaneGeometry(1, 1),
+    };
+    this._sharedTex = {
+      contactShadow: createContactShadowTexture(),
+      wrenchBeacon: createWrenchBeaconTexture(),
+      lowPower: createLowPowerTexture(),
+      selGdi: createSelectionRingTexture('#f2b830'),
+      selNod: createSelectionRingTexture('#ff3848'),
+      frameGdi: createBuildingFrameTexture('#4cc3ff'),
+      frameNod: createBuildingFrameTexture('#ff3848'),
+      vetGdi: [null, createVetBadgeTexture(1, 'gdi'), createVetBadgeTexture(2, 'gdi'), createVetBadgeTexture(3, 'gdi')],
+      vetNod: [null, createVetBadgeTexture(1, 'nod'), createVetBadgeTexture(2, 'nod'), createVetBadgeTexture(3, 'nod')],
+    };
+    this._sharedMat = {
+      contactShadow: new THREE.MeshBasicMaterial({
+        map: this._sharedTex.contactShadow,
+        transparent: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+      }),
+      selGdi: new THREE.MeshBasicMaterial({
+        map: this._sharedTex.selGdi,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+      selNod: new THREE.MeshBasicMaterial({
+        map: this._sharedTex.selNod,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+      frameGdi: new THREE.MeshBasicMaterial({
+        map: this._sharedTex.frameGdi,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+      frameNod: new THREE.MeshBasicMaterial({
+        map: this._sharedTex.frameNod,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+      hpBg: new THREE.MeshBasicMaterial({ color: 0x090d14, transparent: true, opacity: 0.85, depthTest: false }),
+      wrench: new THREE.SpriteMaterial({ map: this._sharedTex.wrenchBeacon, transparent: true, depthTest: false }),
+      lowPower: new THREE.SpriteMaterial({ map: this._sharedTex.lowPower, transparent: true, depthTest: false }),
+      charred: new THREE.MeshStandardMaterial({
+        color: 0x1e1d1c,
+        roughness: 0.92,
+        metalness: 0.38,
+        emissive: 0x260d04,
+        emissiveIntensity: 0.45,
+        envMapIntensity: 0.8,
+      }),
+      stealthGdi: new THREE.MeshStandardMaterial({
+        color: 0x58c8ff,
+        emissive: 0x1a78b8,
+        emissiveIntensity: 0.75,
+        roughness: 0.15,
+        metalness: 0.8,
+        transparent: true,
+        opacity: 0.34,
+        depthWrite: false,
+      }),
+      stealthNod: new THREE.MeshStandardMaterial({
+        color: 0x90a8c8,
+        emissive: 0x581628,
+        emissiveIntensity: 0.72,
+        roughness: 0.15,
+        metalness: 0.85,
+        transparent: true,
+        opacity: 0.32,
+        depthWrite: false,
+      }),
+      scaffoldGdi: new THREE.MeshBasicMaterial({
+        color: 0x4cc3ff,
+        wireframe: true,
+        transparent: true,
+        opacity: 0.55,
+      }),
+      scaffoldNod: new THREE.MeshBasicMaterial({
+        color: 0xff2c3c,
+        wireframe: true,
+        transparent: true,
+        opacity: 0.55,
+      }),
+      cargoGreen: new THREE.MeshStandardMaterial({
+        color: 0x28ff6c,
+        emissive: 0x1ee058,
+        emissiveIntensity: 1.9,
+        roughness: 0.2,
+        metalness: 0.25,
+      }),
+      cargoBlue: new THREE.MeshStandardMaterial({
+        color: 0x38d0ff,
+        emissive: 0x189cff,
+        emissiveIntensity: 2.3,
+        roughness: 0.15,
+        metalness: 0.3,
+      }),
+    };
+
+    // Portrait studio state (lazy 128x128 WebGL offscreen rendering)
+    this.portraits = new Map();
+    this._portraitQueue = [];
+    this._portraitQueuedSet = new Set();
+    this._portraitFallback = new Map();
+    this._studio = null;
+
+    // Optional external visibility callback
+    this._visibilityFn = null;
+    this._elapsed = 0;
+
+    // Bus listeners
+    this._unsubs = [];
+    if (this.bus) {
+      this._unsubs.push(
+        this.bus.on('match:start', (payload) => {
+          this.clearEntities();
+          const st = payload && payload.state;
+          if (st && st.teams) {
+            const facs = [...new Set(st.teams.map((t) => t.faction).filter(Boolean))];
+            if (facs.length) this.loadManifest(facs);
+          }
+        }),
+        this.bus.on('weapon:fired', (ev) => {
+          if (!ev || !ev.src) return;
+          const uNode = this.unitNodes.get(ev.src.id);
+          if (uNode) uNode.fireRecoil = Math.min(1, uNode.fireRecoil + 0.85);
+          const bNode = this.buildingNodes.get(ev.src.id);
+          if (bNode) bNode.fireRecoil = Math.min(1, bNode.fireRecoil + 0.85);
+        })
+      );
+    }
+
+    // Begin streaming active GDI & Nod GLBs right away
+    this.loadManifest(['gdi', 'nod']);
+  }
+
+  setVisibilityFn(fn) {
+    this._visibilityFn = fn;
+  }
+
+  // --------------------------------------------------------------------------
+  // Manifest & Meshopt-Compressed GLB Streaming with Cache API (`tw-v2-models-v1`)
+  // --------------------------------------------------------------------------
+  async _ensureManifest() {
+    if (this.manifest) return this.manifest;
+    if (this._manifestPromise) return this._manifestPromise;
+    this._manifestPromise = (async () => {
+      try {
+        const res = await fetch('./assets/models/manifest.json', { cache: 'no-cache' });
+        if (!res.ok) return null;
+        this.manifest = await res.json();
+        if (typeof caches !== 'undefined' && typeof location !== 'undefined' && location.protocol.startsWith('http')) {
+          try {
+            this._cache = await caches.open(CACHE_NAME);
+          } catch (_) {
+            this._cache = null;
+          }
+        }
+        return this.manifest;
+      } catch (_) {
+        return null;
+      }
+    })();
+    return this._manifestPromise;
+  }
+
+  async _fetchGLBCached(file) {
+    const url = './assets/models/' + file;
+    if (this._cache) {
+      try {
+        const hit = await this._cache.match(url);
+        if (hit) return await hit.arrayBuffer();
+      } catch (_) {}
+    }
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    if (this._cache) {
+      try {
+        await this._cache.put(url, res.clone());
+      } catch (_) {}
+    }
+    return await res.arrayBuffer();
+  }
+
+  _computeTargetSpan(kind, key, cfg) {
+    const manifestScale = (cfg && cfg.scale) || (kind === 'bldg' ? 4.4 : 2.2);
+    if (kind === 'bldg') {
+      // Match building spec radius in V2 180x180 world
+      let matchedRadius = 0;
+      for (const b of Object.values(BUILDINGS)) {
+        if ((b.gdi && b.gdi.modelKey === key) || (b.nod && b.nod.modelKey === key)) {
+          matchedRadius = b.radius;
+          break;
+        }
+      }
+      return Math.max(manifestScale * MODEL_SCALE_BOOST, matchedRadius * 1.78);
+    }
+    // Units: infantry vs vehicles
+    const spec = UNITS[key];
+    if (spec && ((spec.squadSize || 1) > 1 || spec.armor === 'inf' || spec.armor === 'heavy_inf')) {
+      return manifestScale * 1.45;
+    }
+    const radTarget = spec && spec.rad ? spec.rad * 2.05 : 0;
+    return Math.max(manifestScale * 1.45, radTarget);
+  }
+
+  async _loadEntry(kind, key, cfg) {
+    const map = kind === 'bldg' ? this.buildingTemplates : this.unitTemplates;
+    if (map.has(key)) return true;
+    const inflightId = `${kind}:${key}`;
+    if (this._inflight.has(inflightId)) return this._inflight.get(inflightId);
+
+    const promise = (async () => {
+      try {
+        const file = typeof cfg === 'string' ? cfg : cfg.file;
+        const buf = await this._fetchGLBCached(file);
+        if (!buf) return false;
+        const targetSpan = this._computeTargetSpan(kind, key, cfg);
+        const parsed = await parseGLBToPBRParts(buf, targetSpan);
+        map.set(key, {
+          parts: parsed.parts,
+          height: parsed.height,
+          bbox: parsed.bbox,
+          rotY: (cfg && cfg.rotY) || 0,
+          yOff: (cfg && cfg.yOff) || 0,
+        });
+        this._onTemplateLoaded(kind, key);
+        return true;
+      } catch (err) {
+        console.warn('[ModelManager] GLB load failed:', kind, key, err);
+        return false;
+      }
+    })();
+
+    this._inflight.set(inflightId, promise);
+    return promise;
+  }
+
+  async loadManifest(activeFactions = ['gdi', 'nod']) {
+    const p = (async () => {
+      const man = await this._ensureManifest();
+      if (!man) return;
+      const activeSet = new Set(activeFactions && activeFactions.length ? activeFactions : ['gdi', 'nod']);
+      const wave1 = [];
+      const wave2 = [];
+
+      const entryFaction = (k) => (k.startsWith('gdi') ? 'gdi' : k.startsWith('nod') ? 'nod' : 'other');
+
+      for (const [k, cfg] of Object.entries(man.buildings || {})) {
+        if (!activeSet.has(entryFaction(k))) continue;
+        if (WAVE1_BLDG_RE.test(k)) wave1.push(['bldg', k, cfg]);
+        else wave2.push(['bldg', k, cfg]);
+      }
+      for (const [k, cfg] of Object.entries(man.units || {})) {
+        if (!activeSet.has(entryFaction(k))) continue;
+        if (WAVE1_UNIT_RE.test(k)) wave1.push(['unit', k, cfg]);
+        else wave2.push(['unit', k, cfg]);
+      }
+
+      // Stream Wave 1 first (limited concurrency so frame rate stays silky smooth)
+      const runPool = async (items, concurrency = 4) => {
+        let idx = 0;
+        const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+          while (idx < items.length) {
+            const item = items[idx++];
+            await this._loadEntry(item[0], item[1], item[2]);
+          }
+        });
+        await Promise.all(workers);
+      };
+
+      await runPool(wave1, 4);
+      await runPool(wave2, 3);
+    })();
+    this._lastLoadPromise = p;
+    return p;
+  }
+
+  // Seamlessly hot-swap live procedural placeholders when their GLB arrives + refresh portraits!
+  _onTemplateLoaded(kind, modelKey) {
+    if (kind === 'bldg') {
+      for (const node of this.buildingNodes.values()) {
+        if (node.modelKey === modelKey && node.usingPlaceholder) {
+          this._rebuildBuildingVisual(node);
+        }
+      }
+      // Queue portrait upgrades for any matching building keys
+      const [fac, bSub] = modelKey.split(':');
+      this._enqueuePortrait(modelKey, fac);
+      for (const [bId, bSpec] of Object.entries(BUILDINGS)) {
+        if ((bSpec.gdi && bSpec.gdi.modelKey === modelKey) || (bSpec.nod && bSpec.nod.modelKey === modelKey)) {
+          this._enqueuePortrait(`${fac}:${bId}`, fac);
+        }
+      }
+    } else {
+      for (const node of this.unitNodes.values()) {
+        if (node.modelKey === modelKey && node.usingPlaceholder) {
+          this._rebuildUnitVisual(node);
+        }
+      }
+      for (const node of this.huskNodes.values()) {
+        if (node.modelKey === modelKey && node.usingPlaceholder) {
+          this._rebuildHuskVisual(node);
+        }
+      }
+      // Queue portrait upgrades for all units using this modelKey
+      for (const [uId, uSpec] of Object.entries(UNITS)) {
+        if (uSpec.modelKey === modelKey) {
+          this._enqueuePortrait(uId, uSpec.faction);
+        }
+      }
+    }
+  }
+
+  _instantiateGLBTemplate(tmpl, overrideMat = null) {
+    const g = new THREE.Group();
+    for (const p of tmpl.parts) {
+      const m = new THREE.Mesh(p.geo, overrideMat || p.mat);
+      m.rotation.y = tmpl.rotY;
+      m.position.y = tmpl.yOff;
+      m.castShadow = true;
+      m.receiveShadow = true;
+      m.userData.sharedGeo = true;
+      m.userData.origMat = p.mat;
+      g.add(m);
+    }
+    return g;
+  }
+
+  // --------------------------------------------------------------------------
+  // Visibility Helper (Fog of War + Enemy Stealth Detection)
+  // --------------------------------------------------------------------------
+  _isVisible(entity, state, externalFn) {
+    if (!entity || entity.dead) return false;
+    if (externalFn) {
+      try {
+        return !!externalFn(entity);
+      } catch (_) {}
+    }
+    if (this._visibilityFn) {
+      try {
+        return !!this._visibilityFn(entity);
+      } catch (_) {}
+    }
+    const playerTeam = state.playerTeam ?? 0;
+    if (entity.team === playerTeam) return true;
+    if (entity.kind === 'unit' && entity.cloaked && (entity.revealTimer || 0) <= 0) {
+      return false;
+    }
+    if (!state.fogEnabled || !state.fog) return true;
+    const gx = clamp(Math.floor(((entity.x + MAP_HALF) / MAP_SIZE) * GRID_RES), 0, GRID_RES - 1);
+    const gz = clamp(Math.floor(((entity.z + MAP_HALF) / MAP_SIZE) * GRID_RES), 0, GRID_RES - 1);
+    const fogVal = state.fog[gz * GRID_RES + gx];
+    if (entity.kind === 'building' || entity.kind === 'husk') return fogVal >= 1;
+    return fogVal >= 2;
+  }
+
+  // --------------------------------------------------------------------------
+  // Tactical Overlays (HP Bars, Selection Rings, Vet Chevrons, Ammo & APC Pips)
+  // --------------------------------------------------------------------------
+  _createTacticalOverlay(isBuilding, radius, faction, spec = null) {
+    const isGdi = faction !== 'nod';
+    const overlay = {
+      selMesh: null,
+      hpGroup: new THREE.Group(),
+      hpFill: null,
+      hpFillMat: new THREE.MeshBasicMaterial({ color: 0x38e868, depthTest: false }),
+      vetSprite: null,
+      ammoPips: [],
+      passPips: [],
+      rageRing: null,
+    };
+
+    // Ground selection highlight (corner bracket frame for buildings, tactical ring for units)
+    const selMat = isBuilding
+      ? (isGdi ? this._sharedMat.frameGdi : this._sharedMat.frameNod)
+      : (isGdi ? this._sharedMat.selGdi : this._sharedMat.selNod);
+    const selMesh = new THREE.Mesh(this._sharedGeo.selRing, selMat);
+    selMesh.rotation.x = -Math.PI / 2;
+    selMesh.position.y = 0.08;
+    const selScale = isBuilding ? radius * 2.25 : Math.max(2.0, radius * 2.35);
+    selMesh.scale.set(selScale, selScale, 1);
+    selMesh.visible = false;
+    selMesh.renderOrder = 2;
+    overlay.selMesh = selMesh;
+
+    // World-space billboarded HP bar
+    const barW = isBuilding ? clamp(radius * 1.15, 2.6, 5.2) : clamp(radius * 1.4, 1.5, 3.6);
+    const bg = new THREE.Mesh(this._sharedGeo.hpBg, this._sharedMat.hpBg);
+    bg.scale.set(barW + 0.12, 1.3, 1);
+    bg.renderOrder = 10;
+    overlay.hpGroup.add(bg);
+
+    const fill = new THREE.Mesh(this._sharedGeo.hpFill, overlay.hpFillMat);
+    fill.position.z = 0.01;
+    fill.scale.set(barW, 1, 1);
+    fill.renderOrder = 11;
+    overlay.hpGroup.add(fill);
+    overlay.hpFill = fill;
+    overlay.barW = barW;
+    overlay.hpGroup.visible = false;
+
+    // Veterancy star sprite (hidden until vet >= 1)
+    const vetMat = new THREE.SpriteMaterial({ transparent: true, depthTest: false });
+    const vetSpr = new THREE.Sprite(vetMat);
+    vetSpr.scale.set(1.25, 0.52, 1);
+    vetSpr.position.set(barW * 0.5 + 0.72, 0.02, 0.02);
+    vetSpr.visible = false;
+    vetSpr.renderOrder = 12;
+    overlay.hpGroup.add(vetSpr);
+    overlay.vetSprite = vetSpr;
+    overlay.lastVet = 0;
+
+    // Aircraft ammo pips (Orca / Firehawk / Vertigo)
+    if (!isBuilding && spec && spec.maxAmmo > 0) {
+      const count = spec.maxAmmo;
+      const step = 0.28;
+      const startX = -((count - 1) * step) / 2;
+      for (let i = 0; i < count; i++) {
+        const pm = new THREE.MeshBasicMaterial({ color: 0x4cc3ff, depthTest: false });
+        const pip = new THREE.Mesh(this._sharedGeo.pip, pm);
+        pip.position.set(startX + i * step, -0.22, 0.02);
+        pip.renderOrder = 12;
+        overlay.hpGroup.add(pip);
+        overlay.ammoPips.push({ mesh: pip, mat: pm });
+      }
+    }
+
+    // APC passenger indicator pips
+    if (!isBuilding && spec && spec.transportCap > 0) {
+      for (let i = 0; i < spec.transportCap; i++) {
+        const pm = new THREE.MeshBasicMaterial({ color: 0x38ff78, depthTest: false });
+        const pip = new THREE.Mesh(this._sharedGeo.pip, pm);
+        pip.scale.set(1.3, 1.3, 1);
+        pip.position.set(0, -0.24, 0.02);
+        pip.renderOrder = 12;
+        overlay.hpGroup.add(pip);
+        overlay.passPips.push({ mesh: pip, mat: pm });
+      }
+    }
+
+    return overlay;
+  }
+
+  _updateOverlay(overlay, hpFrac, selected, heightOffset, camQuat, entity, faction) {
+    const showHp = selected || hpFrac < 0.995 || (entity.vet || 0) > 0 || (entity.passengers && entity.passengers.length > 0);
+    overlay.selMesh.visible = selected;
+    overlay.hpGroup.visible = showHp;
+    if (!showHp) return;
+
+    overlay.hpGroup.position.y = heightOffset;
+    overlay.hpGroup.quaternion.copy(camQuat);
+
+    const frac = clamp(hpFrac, 0.01, 1);
+    overlay.hpFill.scale.x = overlay.barW * frac;
+    overlay.hpFill.position.x = -overlay.barW * 0.5 * (1 - frac);
+    if (frac > 0.55) overlay.hpFillMat.color.setHex(0x36e86c);
+    else if (frac > 0.28) overlay.hpFillMat.color.setHex(0xf6be32);
+    else overlay.hpFillMat.color.setHex(0xff3840);
+
+    // Veterancy badge
+    const vet = clamp(entity.vet || 0, 0, 3);
+    if (vet !== overlay.lastVet) {
+      overlay.lastVet = vet;
+      if (vet > 0) {
+        const texArr = faction === 'nod' ? this._sharedTex.vetNod : this._sharedTex.vetGdi;
+        overlay.vetSprite.material.map = texArr[vet];
+        overlay.vetSprite.material.needsUpdate = true;
+        overlay.vetSprite.visible = true;
+      } else {
+        overlay.vetSprite.visible = false;
+      }
+    }
+
+    // Ammo pips
+    if (overlay.ammoPips.length > 0) {
+      const ammo = entity.ammo ?? 0;
+      for (let i = 0; i < overlay.ammoPips.length; i++) {
+        overlay.ammoPips[i].mat.color.setHex(i < ammo ? 0x4ce2ff : 0x2a3342);
+      }
+    }
+
+    // APC passenger pips
+    if (overlay.passPips.length > 0) {
+      const nPass = entity.passengers ? entity.passengers.length : 0;
+      for (let i = 0; i < overlay.passPips.length; i++) {
+        overlay.passPips[i].mat.color.setHex(i < nPass ? 0x38ff7c : 0x26323a);
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Building Node Creation & Live Sync
+  // --------------------------------------------------------------------------
+  _createBuildingNode(b) {
+    const root = new THREE.Group();
+    const bodyHolder = new THREE.Group();
+    root.add(bodyHolder);
+
+    // Grounded contact shadow
+    const shadow = new THREE.Mesh(this._sharedGeo.shadowPlane, this._sharedMat.contactShadow);
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.04;
+    const sScale = b.radius * 2.4;
+    shadow.scale.set(sScale, sScale, 1);
+    root.add(shadow);
+
+    // Construction scaffolding cage (visible while constructProg < 1)
+    const scafMat = b.faction === 'nod' ? this._sharedMat.scaffoldNod : this._sharedMat.scaffoldGdi;
+    const scaffold = new THREE.Mesh(
+      new THREE.BoxGeometry(b.radius * 1.75, Math.max(2.6, b.radius * 1.15), b.radius * 1.75, 2, 2, 2),
+      scafMat
+    );
+    scaffold.position.y = Math.max(1.3, b.radius * 0.58);
+    scaffold.visible = b.constructProg < 1;
+    root.add(scaffold);
+
+    // Obelisk / Sonic Emitter apex charging glow orb
+    let chargeOrb = null;
+    if (b.type === 'def_heavy') {
+      const orbMat = new THREE.MeshBasicMaterial({
+        color: b.faction === 'nod' ? 0xff2c3c : 0x4ce2ff,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      chargeOrb = new THREE.Mesh(this._sharedGeo.obeliskOrb, orbMat);
+      chargeOrb.position.set(0, b.faction === 'nod' ? 5.65 : 4.2, 0);
+      chargeOrb.visible = false;
+      root.add(chargeOrb);
+    }
+
+    // Tactical selection frame & HP bar
+    const overlay = this._createTacticalOverlay(true, b.radius, b.faction);
+    root.add(overlay.selMesh);
+    root.add(overlay.hpGroup);
+
+    // Offline / low-power bolt indicator sprite
+    const powerOffSpr = new THREE.Sprite(this._sharedMat.lowPower);
+    powerOffSpr.scale.set(1.5, 1.5, 1);
+    powerOffSpr.visible = false;
+    powerOffSpr.renderOrder = 14;
+    root.add(powerOffSpr);
+
+    const node = {
+      id: b.id,
+      type: b.type,
+      faction: b.faction,
+      radius: b.radius,
+      modelKey: (b.spec && b.spec.modelKey) || `${b.faction}:${b.type}`,
+      root,
+      bodyHolder,
+      shadow,
+      scaffold,
+      chargeOrb,
+      powerOffSpr,
+      overlay,
+      animParts: null,
+      turretTrackWhole: false,
+      usingPlaceholder: false,
+      visualHeight: b.radius * 1.3,
+      fireRecoil: 0,
+      smokeTimer: 0,
+      weldTimer: 0,
+      isDimmed: false,
+    };
+
+    this._rebuildBuildingVisual(node);
+    root.position.set(b.x, b.y, b.z);
+    root.rotation.y = b.yaw;
+    this.rootGroup.add(root);
+    this.buildingNodes.set(b.id, node);
+    return node;
+  }
+
+  _rebuildBuildingVisual(node) {
+    while (node.bodyHolder.children.length > 0) {
+      const child = node.bodyHolder.children[0];
+      node.bodyHolder.remove(child);
+      this._disposeNonShared(child);
+    }
+
+    const tmpl = this.buildingTemplates.get(node.modelKey);
+    const isV2ProceduralKey = /:(crane|silo|airfield|armory|techcenter|aa)$/.test(node.modelKey);
+
+    if (tmpl && !isV2ProceduralKey) {
+      const g = this._instantiateGLBTemplate(tmpl);
+      node.bodyHolder.add(g);
+      node.animParts = null;
+      node.usingPlaceholder = false;
+      node.visualHeight = Math.max(2.6, tmpl.height);
+      // GLB defense turrets rotate whole turret mesh cleanly while base shadow stays put
+      node.turretTrackWhole = node.type === 'def_antiinf' || node.type === 'def_antiveh';
+      if (node.chargeOrb) {
+        node.chargeOrb.position.y = tmpl.height * 0.92;
+      }
+    } else {
+      const g = buildProceduralStructure(node.modelKey, node.faction, node.radius, this.palettes);
+      node.bodyHolder.add(g);
+      node.animParts = g.userData.animParts || null;
+      node.usingPlaceholder = !isV2ProceduralKey;
+      node.turretTrackWhole = false;
+      node.visualHeight = node.type === 'silo' ? 3.9 : node.type === 'crane' ? 6.0 : Math.max(3.2, node.radius * 1.15);
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Unit Node Creation & Live Sync (Multi-Soldier Squads, Vehicles, Aircraft)
+  // --------------------------------------------------------------------------
+  _createUnitNode(u) {
+    const root = new THREE.Group();
+    const spec = u.spec || UNITS[u.type] || {};
+    const squadSize = u.members ? u.members.length : (spec.squadSize || 1);
+    const isSquad = squadSize > 1;
+
+    // Grounded contact shadow
+    const shadow = new THREE.Mesh(this._sharedGeo.shadowPlane, this._sharedMat.contactShadow);
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.04;
+    const sScale = isSquad ? Math.max(2.2, u.radius * 2.5) : Math.max(1.8, u.radius * 2.25);
+    shadow.scale.set(sScale, sScale, 1);
+    root.add(shadow);
+
+    const tiltGroup = new THREE.Group();
+    root.add(tiltGroup);
+
+    const memberHolders = [];
+    for (let i = 0; i < squadSize; i++) {
+      const mh = new THREE.Group();
+      tiltGroup.add(mh);
+      memberHolders.push(mh);
+    }
+
+    // Harvester glowing Tiberium cargo hopper
+    let cargoMesh = null;
+    if (spec.harvester) {
+      const cGeo = new THREE.BoxGeometry(1.55, 0.95, 1.95);
+      cargoMesh = new THREE.Mesh(cGeo, this._sharedMat.cargoGreen);
+      cargoMesh.position.set(0, 1.55, -0.85);
+      cargoMesh.scale.set(1, 0.05, 1);
+      cargoMesh.visible = false;
+      tiltGroup.add(cargoMesh);
+    }
+
+    // Avatar Commandeer visual add-on pods
+    let avatarAddons = null;
+    if (u.type === 'nod_avatar' || spec.canCommandeer) {
+      const pal = this.palettes.nod;
+      avatarAddons = {};
+      // Flame nozzle pod on left arm
+      const flamePod = new THREE.Group();
+      flamePod.position.set(-1.35, 2.75, 0.45);
+      const fpBody = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 1.25, 8), pal.darkMetal);
+      fpBody.rotation.x = Math.PI / 2;
+      flamePod.add(fpBody);
+      const fpGlow = new THREE.Mesh(
+        new THREE.SphereGeometry(0.26, 8, 6),
+        new THREE.MeshBasicMaterial({ color: 0xff6e20 })
+      );
+      fpGlow.position.z = 0.68;
+      flamePod.add(fpGlow);
+      flamePod.visible = false;
+      tiltGroup.add(flamePod);
+      avatarAddons.flame = flamePod;
+
+      // Stealth sensor dish on shoulder
+      const detectPod = new THREE.Group();
+      detectPod.position.set(0.95, 4.15, -0.2);
+      const dDish = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.15, 0.28, 8), pal.glow);
+      dDish.rotation.x = 0.8;
+      detectPod.add(dDish);
+      detectPod.visible = false;
+      tiltGroup.add(detectPod);
+      avatarAddons.detect = detectPod;
+
+      // Stealth field fins
+      const stealthPod = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.22, 0.55), pal.glow);
+      stealthPod.position.set(0, 3.6, -0.85);
+      stealthPod.visible = false;
+      tiltGroup.add(stealthPod);
+      avatarAddons.stealth = stealthPod;
+    }
+
+    // Scorpion Tank Dozer Blade upgrade mesh
+    let dozerMesh = null;
+    if (u.type === 'nod_scorpion') {
+      const pal = this.palettes.nod;
+      dozerMesh = new THREE.Mesh(new THREE.BoxGeometry(2.65, 0.72, 0.35), pal.trim);
+      dozerMesh.position.set(0, 0.48, 1.95);
+      dozerMesh.rotation.x = -0.28;
+      dozerMesh.visible = false;
+      tiltGroup.add(dozerMesh);
+    }
+
+    // Tactical selection ring, HP bar, vet stars, ammo/passenger pips
+    const overlay = this._createTacticalOverlay(false, u.radius, u.faction, spec);
+    root.add(overlay.selMesh);
+    root.add(overlay.hpGroup);
+
+    const node = {
+      id: u.id,
+      type: u.type,
+      faction: u.faction,
+      spec,
+      modelKey: spec.modelKey || u.type,
+      isSquad,
+      root,
+      tiltGroup,
+      shadow,
+      memberHolders,
+      cargoMesh,
+      avatarAddons,
+      dozerMesh,
+      overlay,
+      usingPlaceholder: false,
+      visualHeight: spec.air ? 2.1 : isSquad ? 1.85 : Math.max(2.0, u.radius * 1.45),
+      walkPhase: Math.random() * Math.PI * 2,
+      bankRoll: 0,
+      pitchTilt: 0,
+      altitude: spec.air ? (u.landed ? 0.25 : 7.0) : 0,
+      fireRecoil: 0,
+      isStealthVisual: false,
+      smokeTimer: 0,
+    };
+
+    this._rebuildUnitVisual(node);
+    root.position.set(u.x, u.y, u.z);
+    tiltGroup.rotation.y = u.yaw;
+    this.rootGroup.add(root);
+    this.unitNodes.set(u.id, node);
+    return node;
+  }
+
+  _rebuildUnitVisual(node) {
+    const tmpl = this.unitTemplates.get(node.modelKey);
+    node.usingPlaceholder = !tmpl;
+    node.isStealthVisual = false;
+
+    for (let i = 0; i < node.memberHolders.length; i++) {
+      const mh = node.memberHolders[i];
+      while (mh.children.length > 0) {
+        const ch = mh.children[0];
+        mh.remove(ch);
+        this._disposeNonShared(ch);
+      }
+      if (tmpl) {
+        const g = this._instantiateGLBTemplate(tmpl);
+        mh.add(g);
+        if (!node.isSquad) attachUnitVariantDetails(node.type, g, this.palettes);
+        else if (node.type === 'nod_shadow') attachUnitVariantDetails(node.type, g, this.palettes);
+        node.visualHeight = Math.max(1.65, tmpl.height);
+      } else {
+        const g = buildProceduralUnit(node.spec, this.palettes);
+        mh.add(g);
+      }
+    }
+  }
+
+  _setUnitStealthAppearance(node, active) {
+    if (node.isStealthVisual === active) return;
+    node.isStealthVisual = active;
+    const stealthMat = node.faction === 'nod' ? this._sharedMat.stealthNod : this._sharedMat.stealthGdi;
+    for (const mh of node.memberHolders) {
+      mh.traverse((o) => {
+        if (!o.isMesh) return;
+        if (active) {
+          if (!o.userData.savedMat) o.userData.savedMat = o.material;
+          o.material = stealthMat;
+        } else if (o.userData.savedMat) {
+          o.material = o.userData.savedMat;
+        }
+      });
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Walker Husk Node Creation & Live Sync (Collapsed Charred Wreck + Wrench Beacon)
+  // --------------------------------------------------------------------------
+  _createHuskNode(h) {
+    const spec = UNITS[h.unitType] || {};
+    const root = new THREE.Group();
+    const wreckHolder = new THREE.Group();
+    // Collapsed, slumped angle on the battlefield
+    wreckHolder.rotation.set(0.32, 0.25, -0.46);
+    wreckHolder.position.y = -0.25;
+    root.add(wreckHolder);
+
+    const shadow = new THREE.Mesh(this._sharedGeo.shadowPlane, this._sharedMat.contactShadow);
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.04;
+    shadow.scale.set(h.radius * 2.5, h.radius * 2.5, 1);
+    root.add(shadow);
+
+    // Capturable Wrench Beacon floating above husk
+    const beaconSpr = new THREE.Sprite(this._sharedMat.wrench);
+    beaconSpr.scale.set(2.1, 2.1, 1);
+    beaconSpr.position.set(0, 4.2, 0);
+    beaconSpr.renderOrder = 15;
+    root.add(beaconSpr);
+
+    // Pulsing ground capture ring
+    const ring = new THREE.Mesh(this._sharedGeo.selRing, this._sharedMat.selGdi);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.08;
+    ring.scale.set(h.radius * 2.5, h.radius * 2.5, 1);
+    root.add(ring);
+
+    const node = {
+      id: h.id,
+      unitType: h.unitType,
+      faction: h.faction,
+      modelKey: spec.modelKey || h.unitType,
+      root,
+      wreckHolder,
+      beaconSpr,
+      ring,
+      usingPlaceholder: false,
+      sparkTimer: 0,
+    };
+
+    this._rebuildHuskVisual(node);
+    root.position.set(h.x, h.y, h.z);
+    root.rotation.y = h.yaw || 0;
+    this.rootGroup.add(root);
+    this.huskNodes.set(h.id, node);
+    return node;
+  }
+
+  _rebuildHuskVisual(node) {
+    while (node.wreckHolder.children.length > 0) {
+      const ch = node.wreckHolder.children[0];
+      node.wreckHolder.remove(ch);
+      this._disposeNonShared(ch);
+    }
+    const tmpl = this.unitTemplates.get(node.modelKey);
+    if (tmpl) {
+      const g = this._instantiateGLBTemplate(tmpl, this._sharedMat.charred);
+      node.wreckHolder.add(g);
+      node.usingPlaceholder = false;
+    } else {
+      const g = new THREE.Group();
+      const torso = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.8, 2.6), this._sharedMat.charred);
+      torso.position.y = 1.1;
+      torso.castShadow = true;
+      g.add(torso);
+      const leg1 = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.42, 2.1, 6), this._sharedMat.charred);
+      leg1.position.set(-1.1, 0.7, 0.5);
+      leg1.rotation.z = 0.6;
+      g.add(leg1);
+      const leg2 = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.42, 2.1, 6), this._sharedMat.charred);
+      leg2.position.set(1.1, 0.6, -0.5);
+      leg2.rotation.z = -0.8;
+      g.add(leg2);
+      node.wreckHolder.add(g);
+      node.usingPlaceholder = true;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Living Entity Sync (`update(dt, state, interpAlpha)`)
+  // --------------------------------------------------------------------------
+  update(dt, state, interpAlpha = 1, isEntityVisible = null) {
+    if (!state) return;
+    const safeDt = Math.min(dt || 0.016, 0.1);
+    this._elapsed += safeDt;
+    const t = this._elapsed;
+    const alpha = clamp(interpAlpha, 0, 1);
+
+    // Lazily process up to 2 queued 3D studio portraits per frame (zero hitch!)
+    if (this._portraitQueue.length > 0) {
+      this._processPortraitQueue(2);
+    }
+
+    const selSet = new Set(state.selection || []);
+    const camQuat = this.camera ? this.camera.quaternion : new THREE.Quaternion();
+    const map = state.map;
+
+    // Gentle stealth shimmer opacity modulation
+    this._sharedMat.stealthGdi.opacity = 0.34 + 0.08 * Math.sin(t * 7.2);
+    this._sharedMat.stealthNod.opacity = 0.30 + 0.08 * Math.sin(t * 7.2 + 1.1);
+
+    // ================= 1. SYNC BUILDINGS =================
+    const activeBldgIds = new Set();
+    for (const b of state.buildings || []) {
+      if (b.dead) continue;
+      activeBldgIds.add(b.id);
+      let node = this.buildingNodes.get(b.id);
+      if (!node) node = this._createBuildingNode(b);
+
+      const vis = this._isVisible(b, state, isEntityVisible);
+      node.root.visible = vis;
+      if (!vis) continue;
+
+      node.root.position.set(b.x, b.y, b.z);
+      node.root.rotation.y = b.yaw || 0;
+
+      // Construction unfold animation (0 -> 1)
+      const prog = clamp(b.constructProg ?? 1, 0, 1);
+      if (prog < 1) {
+        const sy = lerp(0.14, 1.0, prog);
+        node.bodyHolder.scale.set(lerp(0.85, 1, prog), sy, lerp(0.85, 1, prog));
+        node.bodyHolder.position.y = (prog - 1) * 0.4;
+        node.scaffold.visible = true;
+        node.scaffold.scale.y = lerp(0.3, 1.05, prog);
+        node.scaffold.rotation.y = Math.sin(t * 1.2) * 0.04;
+        node.weldTimer -= safeDt;
+        if (node.weldTimer <= 0 && this.bus) {
+          node.weldTimer = 0.22 + Math.random() * 0.25;
+          const a = Math.random() * Math.PI * 2;
+          const r = b.radius * 0.65;
+          this.bus.emit('vfx:spark', {
+            x: b.x + Math.cos(a) * r,
+            y: b.y + 0.6 + prog * node.visualHeight * 0.75,
+            z: b.z + Math.sin(a) * r,
+            color: b.faction === 'nod' ? 0xff4252 : 0x58d8ff,
+          });
+        }
+      } else {
+        node.bodyHolder.scale.set(1, 1, 1);
+        node.bodyHolder.position.y = 0;
+        node.scaffold.visible = false;
+      }
+
+      // Power status dimming & offline indicator
+      const team = state.teams && state.teams[b.team];
+      const lowPower = !!(b.poweredDown || (team && team.lowPower));
+      node.fireRecoil = Math.max(0, node.fireRecoil - safeDt * 4.5);
+      if (node.powerOffSpr) {
+        const showOff = prog >= 1 && (b.poweredDown || (team && team.lowPower && (b.spec && (b.spec.power < 0 || b.spec.needsPower))));
+        node.powerOffSpr.visible = !!showOff;
+        if (showOff) {
+          const pScale = 1.45 + Math.sin(t * 6.5 + b.id) * 0.2;
+          node.powerOffSpr.position.y = node.visualHeight + 0.35;
+          node.powerOffSpr.scale.set(pScale, pScale, 1);
+        }
+      }
+
+      // Animated procedural sub-parts (radars, cranes, AA turrets, beacons)
+      if (node.animParts) {
+        const powerMult = lowPower ? 0.15 : 1.0;
+        for (const r of node.animParts.radars) {
+          r.obj.rotation.y += safeDt * r.speed * powerMult;
+        }
+        for (const rot of node.animParts.rotators) {
+          rot.obj.rotation[rot.axis || 'y'] += safeDt * rot.speed * powerMult;
+        }
+        if (node.animParts.turret) {
+          const targetLocalYaw = angDiff(b.turretYaw ?? b.yaw ?? 0, b.yaw || 0);
+          node.animParts.turret.rotation.y = damp(node.animParts.turret.rotation.y, targetLocalYaw, 12, safeDt);
+          node.animParts.turret.position.z = -node.fireRecoil * 0.28;
+        }
+        for (const bc of node.animParts.beacons) {
+          const pulse = lowPower ? 0.2 : 0.75 + 0.35 * Math.sin(t * 5.5 + b.id);
+          bc.scale.setScalar(clamp(pulse, 0.5, 1.15));
+        }
+      } else if (node.turretTrackWhole) {
+        // Rotate GLB defense turret cleanly toward turretYaw
+        const localYaw = angDiff(b.turretYaw ?? b.yaw ?? 0, b.yaw || 0);
+        node.bodyHolder.rotation.y = damp(node.bodyHolder.rotation.y, localYaw, 10, safeDt);
+        node.bodyHolder.position.z = -node.fireRecoil * 0.22;
+      }
+
+      // Obelisk of Light / Sonic Emitter charge glow orb
+      if (node.chargeOrb) {
+        const charging = (b.chargeT || 0) > 0;
+        node.chargeOrb.visible = charging || (!lowPower && b.constructProg >= 1);
+        const chargeFrac = charging ? clamp(b.chargeT / 0.9, 0.1, 1.4) : 0.18 + 0.06 * Math.sin(t * 3.5);
+        const s = charging ? 0.55 + chargeFrac * 1.45 : 0.45 * chargeFrac + 0.28;
+        node.chargeOrb.scale.setScalar(s);
+        node.chargeOrb.material.opacity = charging ? 0.95 : 0.45;
+      }
+
+      // Damage smoke at < 50% HP
+      const hpFrac = b.maxHp > 0 ? b.hp / b.maxHp : 1;
+      if (hpFrac < 0.5 && prog >= 1) {
+        node.smokeTimer -= safeDt;
+        if (node.smokeTimer <= 0 && this.bus) {
+          node.smokeTimer = hpFrac < 0.25 ? 0.18 : 0.36;
+          this.bus.emit('vfx:smoke', {
+            x: b.x + (Math.random() - 0.5) * b.radius * 0.9,
+            y: b.y + node.visualHeight * 0.65,
+            z: b.z + (Math.random() - 0.5) * b.radius * 0.9,
+            scale: b.radius * 0.55,
+            fire: hpFrac < 0.28,
+          });
+        }
+      }
+
+      // Repair pulse visual feedback
+      if (b.repairing) {
+        node.bodyHolder.position.y = Math.sin(t * 14) * 0.03;
+      }
+
+      // Tactical overlay
+      this._updateOverlay(
+        node.overlay,
+        hpFrac,
+        selSet.has(b.id),
+        node.visualHeight + 1.1,
+        camQuat,
+        b,
+        b.faction
+      );
+    }
+
+    // Cleanup dead/removed buildings
+    for (const [id, node] of this.buildingNodes.entries()) {
+      if (!activeBldgIds.has(id)) {
+        this._disposeNode(node.root);
+        this.buildingNodes.delete(id);
+      }
+    }
+
+    // ================= 2. SYNC UNITS =================
+    const activeUnitIds = new Set();
+    for (const u of state.units || []) {
+      if (u.dead) continue;
+      activeUnitIds.add(u.id);
+      let node = this.unitNodes.get(u.id);
+      if (!node) node = this._createUnitNode(u);
+
+      const vis = this._isVisible(u, state, isEntityVisible);
+      node.root.visible = vis;
+      if (!vis) continue;
+
+      // Smooth position & yaw interpolation
+      const ix = lerp(u.prevX ?? u.x, u.x, alpha);
+      const iz = lerp(u.prevZ ?? u.z, u.z, alpha);
+      const baseTerrainY = map && map.heightAt ? map.heightAt(ix, iz) : lerp(u.prevY ?? u.y, u.y, alpha);
+      const iy = lerp(u.prevY ?? baseTerrainY, u.y ?? baseTerrainY, alpha);
+      const prevYaw = u.prevYaw ?? u.yaw ?? 0;
+      const curYaw = u.yaw ?? 0;
+      const iyaw = prevYaw + angDiff(curYaw, prevYaw) * alpha;
+      const speed = Math.hypot(u.vx || 0, u.vz || 0);
+
+      node.root.position.set(ix, baseTerrainY, iz);
+
+      // Stealth visual translucency for friendly cloaked units (or detected units)
+      const isStealthed = !!(u.cloaked && (u.revealTimer || 0) <= 0);
+      this._setUnitStealthAppearance(node, isStealthed);
+
+      // Decay visual recoil
+      const recoil = Math.max(u.recoil || 0, node.fireRecoil);
+      node.fireRecoil = Math.max(0, node.fireRecoil - safeDt * 5.2);
+
+      // Aircraft altitude, banking & airfield landing vs ground vehicles & squads
+      if (node.spec.air) {
+        const targetAlt = u.landed ? 0.35 : 7.2 + Math.sin(t * 2.2 + u.id) * 0.25;
+        node.altitude = damp(node.altitude, targetAlt, u.landed ? 5.5 : 3.5, safeDt);
+        const turnRate = angDiff(curYaw, prevYaw) / Math.max(0.016, safeDt);
+        const targetRoll = u.landed ? 0 : clamp(-turnRate * 0.22, -0.58, 0.58);
+        const targetPitch = u.landed ? 0 : clamp(speed * 0.012, 0, 0.18);
+        node.bankRoll = damp(node.bankRoll, targetRoll, 7, safeDt);
+        node.pitchTilt = damp(node.pitchTilt, targetPitch, 6, safeDt);
+
+        node.tiltGroup.position.set(0, node.altitude, 0);
+        _euler.set(node.pitchTilt, iyaw, node.bankRoll, 'YXZ');
+        node.tiltGroup.quaternion.setFromEuler(_euler);
+
+        // Ground shadow scales & fades with altitude
+        const shScale = lerp(u.radius * 2.3, u.radius * 1.4, clamp(node.altitude / 9, 0, 1));
+        node.shadow.scale.set(shScale, shScale, 1);
+      } else if (node.isSquad && u.members) {
+        // True Multi-Soldier Squad rendering!
+        const jumpAlt = (u.jumpTimer || 0) > 0 ? Math.sin(clamp(u.jumpTimer, 0, 1.2) * Math.PI / 1.2) * 5.5 : 0;
+        node.tiltGroup.position.set(0, jumpAlt, 0);
+        node.tiltGroup.rotation.set(0, 0, 0);
+
+        if (speed > 0.25) node.walkPhase += safeDt * (7.5 + speed * 0.9);
+        const count = Math.min(node.memberHolders.length, u.members.length);
+        for (let i = 0; i < count; i++) {
+          const m = u.members[i];
+          const mh = node.memberHolders[i];
+          mh.visible = !!m.alive;
+          if (!m.alive) continue;
+          const bob = speed > 0.25 && jumpAlt < 0.2
+            ? Math.abs(Math.sin(node.walkPhase + i * 1.35)) * 0.16
+            : 0;
+          const mRecoil = Math.max(m.recoil || 0, recoil * 0.5);
+          const rx = -Math.sin(iyaw) * mRecoil * 0.16;
+          const rz = -Math.cos(iyaw) * mRecoil * 0.16;
+          const localTerrainOff = map && map.heightAt
+            ? map.heightAt(ix + m.ox, iz + m.oz) - baseTerrainY
+            : 0;
+          mh.position.set(m.ox + rx, localTerrainOff + bob, m.oz + rz);
+          mh.rotation.y = iyaw;
+          mh.rotation.x = -mRecoil * 0.14;
+        }
+      } else {
+        // Ground vehicle, walker, or single-hero infantry
+        const jumpAlt = (u.jumpTimer || 0) > 0 ? Math.sin(clamp(u.jumpTimer, 0, 1.2) * Math.PI / 1.2) * 5.2 : 0;
+        const isWalker = u.type === 'gdi_jugg' || u.type === 'nod_avatar' || u.type === 'nod_redeemer';
+        if (speed > 0.25) node.walkPhase += safeDt * (isWalker ? 5.6 : 8.0);
+        const strideBob = isWalker && speed > 0.25 ? Math.abs(Math.sin(node.walkPhase)) * 0.24 : 0;
+        const strideSway = isWalker && speed > 0.25 ? Math.sin(node.walkPhase) * 0.055 : 0;
+
+        // Tank recoil kickback along negative facing vector
+        const kick = recoil * 0.34;
+        node.tiltGroup.position.set(
+          -Math.sin(iyaw) * kick,
+          (iy - baseTerrainY) + jumpAlt + strideBob,
+          -Math.cos(iyaw) * kick
+        );
+
+        // Subtle hull tilt conforming to terrain slope normal
+        _qYaw.setFromAxisAngle(_up, iyaw);
+        if (map && map.normalAt && jumpAlt < 0.2) {
+          const n = map.normalAt(ix, iz);
+          if (n) {
+            const nx = Array.isArray(n) ? n[0] : (n.x ?? 0);
+            const ny = Array.isArray(n) ? n[1] : (n.y ?? 1);
+            const nz = Array.isArray(n) ? n[2] : (n.z ?? 0);
+            if (Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nz)) {
+              _v3A.set(nx, ny, nz).normalize();
+              // Soften slope tilt so vehicles look heavy & stable
+              _v3B.copy(_up).lerp(_v3A, 0.72).normalize();
+              _qSlope.setFromUnitVectors(_up, _v3B);
+              _qTarget.multiplyQuaternions(_qSlope, _qYaw);
+            } else {
+              _qTarget.copy(_qYaw);
+            }
+          } else {
+            _qTarget.copy(_qYaw);
+          }
+        } else {
+          _qTarget.copy(_qYaw);
+        }
+
+        // Apply firing pitch kick & walker sway
+        if (kick > 0.01 || Math.abs(strideSway) > 0.001) {
+          _euler.set(-kick * 0.18, 0, strideSway, 'YXZ');
+          _qSlope.setFromEuler(_euler);
+          _qTarget.multiply(_qSlope);
+        }
+        node.tiltGroup.quaternion.slerp(_qTarget, 1 - Math.exp(-12 * safeDt));
+      }
+
+      // Harvester glowing crystal cargo hopper
+      if (node.cargoMesh) {
+        const cap = (node.spec && node.spec.cap) || 1400;
+        const fillFrac = clamp((u.cargo || 0) / cap, 0, 1);
+        node.cargoMesh.visible = fillFrac > 0.03;
+        if (node.cargoMesh.visible) {
+          node.cargoMesh.scale.set(1, 0.12 + fillFrac * 0.95, 1);
+          node.cargoMesh.position.y = 1.15 + fillFrac * 0.48;
+          node.cargoMesh.material = u.cargoBlue ? this._sharedMat.cargoBlue : this._sharedMat.cargoGreen;
+        }
+      }
+
+      // Avatar Commandeer visual upgrades
+      if (node.avatarAddons && u.avatarMods) {
+        node.avatarAddons.flame.visible = !!u.avatarMods.flame;
+        node.avatarAddons.detect.visible = !!u.avatarMods.detect;
+        if (u.avatarMods.detect) node.avatarAddons.detect.rotation.y += safeDt * 2.6;
+        node.avatarAddons.stealth.visible = !!u.avatarMods.stealth;
+      }
+
+      // Scorpion Dozer Blade upgrade
+      if (node.dozerMesh) {
+        const team = state.teams && state.teams[u.team];
+        node.dozerMesh.visible = !!(team && team.upgrades && team.upgrades.nod_dozer);
+      }
+
+      // Damaged vehicle smoke (< 45% HP)
+      const hpFrac = u.maxHp > 0 ? u.hp / u.maxHp : 1;
+      if (!node.isSquad && hpFrac < 0.45) {
+        node.smokeTimer -= safeDt;
+        if (node.smokeTimer <= 0 && this.bus) {
+          node.smokeTimer = hpFrac < 0.22 ? 0.22 : 0.44;
+          this.bus.emit('vfx:smoke', {
+            x: ix,
+            y: baseTerrainY + (node.spec.air ? node.altitude : node.visualHeight * 0.65),
+            z: iz,
+            scale: u.radius * 0.52,
+            fire: hpFrac < 0.22,
+          });
+        }
+      }
+
+      // Tactical overlays (selection ring, HP bar, vet stars, ammo/APC pips)
+      const overlayY = (node.spec.air ? node.altitude : 0) + node.visualHeight + 0.85;
+      this._updateOverlay(
+        node.overlay,
+        hpFrac,
+        selSet.has(u.id),
+        overlayY,
+        camQuat,
+        u,
+        u.faction
+      );
+    }
+
+    // Cleanup dead/removed units
+    for (const [id, node] of this.unitNodes.entries()) {
+      if (!activeUnitIds.has(id)) {
+        this._disposeNode(node.root);
+        this.unitNodes.delete(id);
+      }
+    }
+
+    // ================= 3. SYNC WALKER HUSKS =================
+    const activeHuskIds = new Set();
+    for (const h of state.husks || []) {
+      if (h.dead) continue;
+      activeHuskIds.add(h.id);
+      let node = this.huskNodes.get(h.id);
+      if (!node) node = this._createHuskNode(h);
+
+      const vis = this._isVisible(h, state, isEntityVisible);
+      node.root.visible = vis;
+      if (!vis) continue;
+
+      node.root.position.set(h.x, h.y, h.z);
+      // Pulsing wrench capture beacon & ground ring
+      const pulse = 1 + 0.14 * Math.sin(t * 4.5 + h.id);
+      node.beaconSpr.position.y = 4.1 + Math.sin(t * 3.0 + h.id) * 0.35;
+      node.beaconSpr.scale.set(2.05 * pulse, 2.05 * pulse, 1);
+      node.ring.rotation.z = t * 0.85;
+
+      // Occasional rising wreck sparks & dark smoke
+      node.sparkTimer -= safeDt;
+      if (node.sparkTimer <= 0 && this.bus) {
+        node.sparkTimer = 0.45 + Math.random() * 0.55;
+        this.bus.emit('vfx:smoke', {
+          x: h.x + (Math.random() - 0.5) * 1.2,
+          y: h.y + 1.2,
+          z: h.z + (Math.random() - 0.5) * 1.2,
+          scale: 1.15,
+          fire: Math.random() < 0.35,
+        });
+      }
+    }
+
+    for (const [id, node] of this.huskNodes.entries()) {
+      if (!activeHuskIds.has(id)) {
+        this._disposeNode(node.root);
+        this.huskNodes.delete(id);
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Lazy 128x128 3D WebGL Studio Portrait Generator (`getPortrait(key, faction)`)
+  // --------------------------------------------------------------------------
+  _ensureStudio() {
+    if (this._studio || !this.renderer) return this._studio;
+    const W = 128;
+    const H = 128;
+    const rt = new THREE.WebGLRenderTarget(W, H, {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+    });
+    const sc = new THREE.Scene();
+    if (this.scene && this.scene.environment) sc.environment = this.scene.environment;
+    sc.add(new THREE.HemisphereLight(0xdceaff, 0x3b3128, 1.9));
+    const keyLight = new THREE.DirectionalLight(0xfff4dd, 3.3);
+    keyLight.position.set(5, 9, 7);
+    sc.add(keyLight);
+    const rimLight = new THREE.DirectionalLight(0x4cc3ff, 2.2);
+    rimLight.position.set(-7, 4, -5);
+    sc.add(rimLight);
+    const cam = new THREE.PerspectiveCamera(34, 1, 0.1, 120);
+    const px = new Uint8Array(W * H * 4);
+    const cv = document.createElement('canvas');
+    cv.width = W;
+    cv.height = H;
+    const tmpCv = document.createElement('canvas');
+    tmpCv.width = W;
+    tmpCv.height = H;
+
+    this._studio = { W, H, rt, sc, keyLight, rimLight, cam, px, cv, tmpCv };
+    return this._studio;
+  }
+
+  _resolvePortraitMeta(key, faction) {
+    // Handles unit IDs ('gdi_predator'), 'gdi:cyard', or building IDs ('cyard', 'crane', 'def_aa') + faction
+    if (UNITS[key]) {
+      const u = UNITS[key];
+      return {
+        cacheKey: key,
+        isBuilding: false,
+        faction: faction || u.faction,
+        modelKey: u.modelKey || key,
+        unitType: key,
+        label: u.name,
+        spec: u,
+      };
+    }
+    if (key.includes(':')) {
+      const [fac, bSub] = key.split(':');
+      let spec = getBuildingSpec(bSub, fac);
+      let modelKey = key;
+      if (spec && spec.modelKey) modelKey = spec.modelKey;
+      return {
+        cacheKey: key,
+        isBuilding: true,
+        faction: faction || fac,
+        modelKey,
+        bType: bSub,
+        label: (spec && spec.name) || bSub,
+        spec,
+      };
+    }
+    const fac = faction || 'gdi';
+    const bSpec = getBuildingSpec(key, fac);
+    if (bSpec) {
+      return {
+        cacheKey: `${fac}:${key}`,
+        isBuilding: true,
+        faction: fac,
+        modelKey: bSpec.modelKey || `${fac}:${key}`,
+        bType: key,
+        label: bSpec.name,
+        spec: bSpec,
+      };
+    }
+    return {
+      cacheKey: `${fac}:${key}`,
+      isBuilding: false,
+      faction: fac,
+      modelKey: key,
+      label: key,
+      spec: null,
+    };
+  }
+
+  _enqueuePortrait(key, faction) {
+    const meta = this._resolvePortraitMeta(key, faction);
+    if (this._portraitQueuedSet.has(meta.cacheKey)) return;
+    this._portraitQueuedSet.add(meta.cacheKey);
+    this._portraitQueue.push(meta);
+  }
+
+  _processPortraitQueue(maxPerFrame = 2) {
+    let done = 0;
+    while (done < maxPerFrame && this._portraitQueue.length > 0) {
+      const meta = this._portraitQueue.shift();
+      this._portraitQueuedSet.delete(meta.cacheKey);
+      const url = this._renderPortrait3D(meta);
+      if (url) {
+        this.portraits.set(meta.cacheKey, url);
+        if (this.bus) this.bus.emit('portraits:updated', { key: meta.cacheKey });
+      }
+      done++;
+    }
+  }
+
+  _renderPortrait3D(meta) {
+    const studio = this._ensureStudio();
+    if (!studio) return null;
+
+    let obj = null;
+    if (meta.isBuilding) {
+      const isV2Proc = /:(crane|silo|airfield|armory|techcenter|aa)$/.test(meta.modelKey);
+      const tmpl = this.buildingTemplates.get(meta.modelKey);
+      if (tmpl && !isV2Proc) {
+        obj = this._instantiateGLBTemplate(tmpl);
+      } else if (isV2Proc) {
+        obj = buildProceduralStructure(meta.modelKey, meta.faction, (meta.spec && meta.spec.radius) || 3.4, this.palettes);
+      } else {
+        // Wait until GLB arrives (don't waste a 3D snapshot on generic box fallback)
+        return null;
+      }
+    } else {
+      const tmpl = this.unitTemplates.get(meta.modelKey);
+      if (!tmpl) return null;
+      const spec = meta.spec || {};
+      const isSquad = (spec.squadSize || 1) > 1;
+      obj = new THREE.Group();
+      if (isSquad) {
+        const offs = [
+          [0, 0.25],
+          [-0.65, -0.25],
+          [0.65, -0.25],
+        ];
+        const cnt = Math.min(3, spec.squadSize);
+        for (let i = 0; i < cnt; i++) {
+          const m = this._instantiateGLBTemplate(tmpl);
+          m.position.set(offs[i][0], 0, offs[i][1]);
+          obj.add(m);
+        }
+      } else {
+        const m = this._instantiateGLBTemplate(tmpl);
+        if (meta.unitType) attachUnitVariantDetails(meta.unitType, m, this.palettes);
+        obj.add(m);
+      }
+    }
+
+    if (!obj) return null;
+
+    const { W, H, rt, sc, rimLight, cam, px, cv, tmpCv } = studio;
+    const isGdi = meta.faction !== 'nod';
+    if (this.scene && this.scene.environment && !sc.environment) {
+      sc.environment = this.scene.environment;
+    }
+    rimLight.color.setHex(isGdi ? 0x58d4ff : 0xff3244);
+
+    obj.rotation.y = meta.isBuilding ? 0.55 : (meta.spec && meta.spec.air ? 0.88 : 0.65);
+    sc.add(obj);
+    obj.updateMatrixWorld(true);
+
+    const box = new THREE.Box3().setFromObject(obj);
+    const ctr = new THREE.Vector3();
+    const sz = new THREE.Vector3();
+    box.getCenter(ctr);
+    box.getSize(sz);
+    const maxDim = Math.max(sz.x, sz.y * 1.15, sz.z, 0.5);
+    const dist = maxDim * 1.72;
+    cam.position.set(ctr.x + dist * 0.62, ctr.y + dist * 0.48, ctr.z + dist * 0.66);
+    cam.lookAt(ctr.x, ctr.y - maxDim * 0.06, ctr.z);
+    cam.updateProjectionMatrix();
+
+    const oldTarget = this.renderer.getRenderTarget();
+    const oldClear = new THREE.Color();
+    this.renderer.getClearColor(oldClear);
+    const oldAlpha = this.renderer.getClearAlpha();
+    const oldShadow = this.renderer.shadowMap.enabled;
+
+    this.renderer.shadowMap.enabled = false;
+    this.renderer.setRenderTarget(rt);
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.clear(true, true, false);
+    this.renderer.render(sc, cam);
+    this.renderer.readRenderTargetPixels(rt, 0, 0, W, H, px);
+
+    this.renderer.setRenderTarget(oldTarget);
+    this.renderer.setClearColor(oldClear, oldAlpha);
+    this.renderer.shadowMap.enabled = oldShadow;
+
+    sc.remove(obj);
+    this._disposeNonShared(obj);
+
+    // Composite onto dark faction-lit studio backdrop
+    const cx = cv.getContext('2d');
+    const gr = cx.createRadialGradient(W * 0.5, H * 0.36, 6, W * 0.5, H * 0.52, W * 0.72);
+    if (isGdi) {
+      gr.addColorStop(0, '#3a3220');
+      gr.addColorStop(0.55, '#192432');
+      gr.addColorStop(1, '#0b1018');
+    } else {
+      gr.addColorStop(0, '#3e141e');
+      gr.addColorStop(0.55, '#1f1018');
+      gr.addColorStop(1, '#0b080c');
+    }
+    cx.fillStyle = gr;
+    cx.fillRect(0, 0, W, H);
+
+    // Subtle tactical scanlines
+    cx.strokeStyle = 'rgba(255,255,255,0.045)';
+    cx.lineWidth = 1;
+    for (let y = 8; y < H; y += 12) {
+      cx.beginPath();
+      cx.moveTo(0, y);
+      cx.lineTo(W, y);
+      cx.stroke();
+    }
+
+    const tcx = tmpCv.getContext('2d');
+    const imgData = tcx.createImageData(W, H);
+    for (let y = 0; y < H; y++) {
+      const sy = H - 1 - y;
+      for (let x = 0; x < W; x++) {
+        const si = (sy * W + x) * 4;
+        const di = (y * W + x) * 4;
+        const a = px[si + 3];
+        if (a > 4) {
+          imgData.data[di] = Math.min(255, Math.pow(px[si] / 255, 0.76) * 268);
+          imgData.data[di + 1] = Math.min(255, Math.pow(px[si + 1] / 255, 0.76) * 268);
+          imgData.data[di + 2] = Math.min(255, Math.pow(px[si + 2] / 255, 0.76) * 268);
+          imgData.data[di + 3] = a;
+        }
+      }
+    }
+    tcx.putImageData(imgData, 0, 0);
+    cx.drawImage(tmpCv, 0, 0);
+
+    // Crisp faction vignette border
+    cx.strokeStyle = isGdi ? 'rgba(76,195,255,0.32)' : 'rgba(255,48,64,0.34)';
+    cx.lineWidth = 2;
+    cx.strokeRect(1, 1, W - 2, H - 2);
+
+    return cv.toDataURL('image/png');
+  }
+
+  getPortrait(key, faction) {
+    const meta = this._resolvePortraitMeta(key, faction);
+    const cached = this.portraits.get(meta.cacheKey);
+    if (cached) return cached;
+
+    // Can we render a crisp 3D snapshot right now (for procedural V2 structures or already-loaded GLBs)?
+    const isV2Proc = meta.isBuilding && /:(crane|silo|airfield|armory|techcenter|aa)$/.test(meta.modelKey);
+    const hasGLB = meta.isBuilding
+      ? this.buildingTemplates.has(meta.modelKey)
+      : this.unitTemplates.has(meta.modelKey);
+
+    if (isV2Proc || hasGLB) {
+      this._enqueuePortrait(meta.cacheKey, meta.faction);
+    }
+
+    // Immediate stylized SVG fallback so frame 1 is always razor-sharp
+    let fb = this._portraitFallback.get(meta.cacheKey);
+    if (!fb) {
+      fb = buildFallbackPortraitSVG(meta.label, meta.faction, meta.isBuilding);
+      this._portraitFallback.set(meta.cacheKey, fb);
+    }
+    return fb;
+  }
+
+  // --------------------------------------------------------------------------
+  // Cleanup & Resource Disposal
+  // --------------------------------------------------------------------------
+  _disposeNonShared(obj) {
+    obj.traverse((o) => {
+      if (o.geometry && !o.userData.sharedGeo) {
+        o.geometry.dispose();
+      }
+    });
+  }
+
+  _disposeNode(root) {
+    this.rootGroup.remove(root);
+    root.traverse((o) => {
+      if (o.geometry && !o.userData.sharedGeo && !Object.values(this._sharedGeo).includes(o.geometry)) {
+        o.geometry.dispose();
+      }
+      if (
+        o.material &&
+        !Object.values(this._sharedMat).includes(o.material) &&
+        !Object.values(this.palettes.gdi).includes(o.material) &&
+        !Object.values(this.palettes.nod).includes(o.material) &&
+        !o.userData.origMat
+      ) {
+        if (o.material.dispose) o.material.dispose();
+      }
+    });
+  }
+
+  clearEntities() {
+    for (const node of this.buildingNodes.values()) this._disposeNode(node.root);
+    this.buildingNodes.clear();
+    for (const node of this.unitNodes.values()) this._disposeNode(node.root);
+    this.unitNodes.clear();
+    for (const node of this.huskNodes.values()) this._disposeNode(node.root);
+    this.huskNodes.clear();
+  }
+
+  dispose() {
+    for (const unsub of this._unsubs) unsub();
+    this._unsubs = [];
+    this.clearEntities();
+    this.scene.remove(this.rootGroup);
+
+    const disposeTemplates = (map) => {
+      for (const tmpl of map.values()) {
+        for (const p of tmpl.parts) {
+          if (p.geo) p.geo.dispose();
+          if (p.mat) {
+            for (const tk of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap']) {
+              if (p.mat[tk]) p.mat[tk].dispose();
+            }
+            p.mat.dispose();
+          }
+        }
+      }
+      map.clear();
+    };
+    disposeTemplates(this.unitTemplates);
+    disposeTemplates(this.buildingTemplates);
+
+    for (const g of Object.values(this._sharedGeo)) g.dispose();
+    for (const m of Object.values(this._sharedMat)) m.dispose();
+    for (const t of Object.values(this._sharedTex)) {
+      if (Array.isArray(t)) {
+        for (const item of t) if (item && item.dispose) item.dispose();
+      } else if (t && t.dispose) {
+        t.dispose();
+      }
+    }
+    for (const pal of Object.values(this.palettes)) {
+      for (const m of Object.values(pal)) m.dispose();
+    }
+    if (this._studio && this._studio.rt) this._studio.rt.dispose();
+  }
+}

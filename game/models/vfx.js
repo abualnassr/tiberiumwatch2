@@ -1,0 +1,2015 @@
+// ============================================================================
+// TIBERIUM WATCH V2 — Next-Gen Combat VFX, Instanced Beams, Explosions,
+// Superweapons (Ion Cannon & Nuke), Support Powers & World-Space Callouts
+// ============================================================================
+import * as THREE from '../../vendor/three.module.min.js';
+import { clamp, lerp } from '../core/math.js';
+
+const _v3A = new THREE.Vector3();
+const _v3B = new THREE.Vector3();
+const _v3C = new THREE.Vector3();
+const _v3Dir = new THREE.Vector3();
+const _v3Up = new THREE.Vector3(0, 1, 0);
+const _v3Z = new THREE.Vector3(0, 0, 1);
+const _quat = new THREE.Quaternion();
+const _mat4 = new THREE.Matrix4();
+const _scale = new THREE.Vector3();
+const _col = new THREE.Color();
+
+// ----------------------------------------------------------------------------
+// GPU-Instanced Procedural Billboard / Ground-Ring Sprite Batch
+// aKind.x: 0=glow/core, 1=fireball/flame, 2=shock ring, 3=spark streak, 4=radar sweep
+// aKind.w: 0=camera billboard, 1=horizontal ground plane
+// ----------------------------------------------------------------------------
+function createSpriteBatch(cap, additive) {
+  const base = new THREE.PlaneGeometry(1, 1);
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.index = base.index;
+  geo.attributes.position = base.attributes.position;
+  geo.attributes.uv = base.attributes.uv;
+
+  const aPos = new Float32Array(cap * 3);
+  const aSz = new Float32Array(cap * 4);   // sx, sy, rot, seed
+  const aCol = new Float32Array(cap * 4);  // r, g, b, a
+  const aKind = new Float32Array(cap * 4); // kind, param1, param2, flatGround
+
+  const posAttr = new THREE.InstancedBufferAttribute(aPos, 3);
+  const szAttr = new THREE.InstancedBufferAttribute(aSz, 4);
+  const colAttr = new THREE.InstancedBufferAttribute(aCol, 4);
+  const kindAttr = new THREE.InstancedBufferAttribute(aKind, 4);
+  posAttr.setUsage(THREE.DynamicDrawUsage);
+  szAttr.setUsage(THREE.DynamicDrawUsage);
+  colAttr.setUsage(THREE.DynamicDrawUsage);
+  kindAttr.setUsage(THREE.DynamicDrawUsage);
+
+  geo.setAttribute('aPos', posAttr);
+  geo.setAttribute('aSz', szAttr);
+  geo.setAttribute('aCol', colAttr);
+  geo.setAttribute('aKind', kindAttr);
+  geo.instanceCount = 0;
+
+  const uniforms = { uTime: { value: 0 } };
+  const mat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    uniforms,
+    vertexShader: `
+      attribute vec3 aPos;
+      attribute vec4 aSz;
+      attribute vec4 aCol;
+      attribute vec4 aKind;
+      varying vec2 vUv;
+      varying vec4 vCol;
+      varying vec4 vKind;
+      varying float vSeed;
+      void main() {
+        vUv = uv;
+        vCol = aCol;
+        vKind = aKind;
+        vSeed = aSz.w;
+        vec2 p = position.xy * aSz.xy;
+        float c = cos(aSz.z);
+        float s = sin(aSz.z);
+        vec2 rp = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+        vec3 wp;
+        if (aKind.w > 0.5) {
+          wp = aPos + vec3(rp.x, 0.0, rp.y);
+        } else {
+          vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+          vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+          wp = aPos + right * rp.x + up * rp.y;
+        }
+        gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+      }
+    `,
+    fragmentShader: `
+      precision highp float;
+      uniform float uTime;
+      varying vec2 vUv;
+      varying vec4 vCol;
+      varying vec4 vKind;
+      varying float vSeed;
+
+      float hash21(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+      float vnoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+          mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+          f.y
+        );
+      }
+      float fbm(vec2 p) {
+        return vnoise(p) * 0.55 + vnoise(p * 2.13 + 4.7) * 0.30 + vnoise(p * 4.3 - 2.1) * 0.15;
+      }
+
+      void main() {
+        vec2 q = vUv * 2.0 - 1.0;
+        float r = length(q);
+        float k = vKind.x;
+        float a = 0.0;
+        vec3 col = vCol.rgb;
+
+        if (k < 0.5) {
+          // 0: Soft glowing core / plasma flash
+          float core = exp(-r * r * 5.2);
+          float halo = smoothstep(1.0, 0.0, r);
+          a = (core * 0.85 + halo * halo * 0.45) * vCol.a;
+          col = mix(col, vec3(1.0), core * 0.55);
+        } else if (k < 1.5) {
+          // 1: Turbulent FBM fireball / smoke puff
+          float n = fbm(q * 2.4 + vec2(vSeed * 3.7, -uTime * 1.4));
+          float edge = smoothstep(1.0, 0.18, r + (n - 0.5) * 0.52);
+          a = edge * vCol.a;
+          if (vKind.y > 0.5) {
+            // Fire hot core
+            float hot = smoothstep(0.62, 0.0, r) * (0.65 + 0.35 * n);
+            col = mix(col, vec3(1.0, 0.96, 0.82), hot * 0.8);
+          } else {
+            // Volumetric shading for smoke puffs
+            float shade = 0.72 + 0.38 * (0.5 - q.y * 0.5) + (n - 0.5) * 0.25;
+            col *= shade;
+          }
+        } else if (k < 2.5) {
+          // 2: Crisp expanding shockwave ring
+          float thick = max(0.04, vKind.y);
+          float ring = smoothstep(thick, 0.0, abs(r - 0.82));
+          float inner = smoothstep(0.84, 0.35, r) * 0.18 * vKind.z;
+          a = (ring + inner) * vCol.a;
+          col = mix(col, vec3(1.0), ring * 0.45);
+        } else if (k < 3.5) {
+          // 3: Elongated spark / tracer flare
+          float d = length(vec2(q.x * 2.6, q.y));
+          a = smoothstep(1.0, 0.0, d) * vCol.a;
+          col = mix(col, vec3(1.0), smoothstep(0.5, 0.0, d) * 0.7);
+        } else {
+          // 4: Tactical radar sweep ring + rotating wedge
+          float ring = smoothstep(0.06, 0.0, abs(r - 0.92)) + smoothstep(0.03, 0.0, abs(r - 0.5)) * 0.45;
+          float ang = atan(q.y, q.x);
+          float sweep = fract((ang / 6.2831853) - uTime * 0.55);
+          float wedge = smoothstep(0.28, 0.0, sweep) * step(r, 0.93) * 0.42;
+          a = (ring * 0.9 + wedge) * vCol.a;
+        }
+
+        if (a < 0.004) discard;
+        gl_FragColor = vec4(col, a);
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = additive ? 22 : 18;
+  return {
+    cap,
+    n: 0,
+    geo,
+    mat,
+    mesh,
+    uniforms,
+    aPos,
+    aSz,
+    aCol,
+    aKind,
+    attrs: [posAttr, szAttr, colAttr, kindAttr],
+    reset() {
+      this.n = 0;
+    },
+    push(x, y, z, sx, sy, rot, seed, r, g, b, a, kind, p1 = 0, p2 = 0, flat = 0) {
+      if (this.n >= this.cap) return;
+      const i = this.n++;
+      const i3 = i * 3;
+      const i4 = i * 4;
+      this.aPos[i3] = x;
+      this.aPos[i3 + 1] = y;
+      this.aPos[i3 + 2] = z;
+      this.aSz[i4] = sx;
+      this.aSz[i4 + 1] = sy;
+      this.aSz[i4 + 2] = rot;
+      this.aSz[i4 + 3] = seed;
+      this.aCol[i4] = r;
+      this.aCol[i4 + 1] = g;
+      this.aCol[i4 + 2] = b;
+      this.aCol[i4 + 3] = a;
+      this.aKind[i4] = kind;
+      this.aKind[i4 + 1] = p1;
+      this.aKind[i4 + 2] = p2;
+      this.aKind[i4 + 3] = flat;
+    },
+    flush() {
+      this.geo.instanceCount = this.n;
+      this.mesh.visible = this.n > 0;
+      if (this.n > 0) {
+        for (const attr of this.attrs) {
+          attr.clearUpdateRanges();
+          attr.addUpdateRange(0, this.n * attr.itemSize);
+          attr.needsUpdate = true;
+        }
+      }
+    },
+    dispose() {
+      this.geo.dispose();
+      this.mat.dispose();
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------
+// GPU-Instanced Volumetric Energy / Tracer Beam Batch (Crossed 3D Quads)
+// ----------------------------------------------------------------------------
+function createBeamBatch(cap) {
+  // Crossed-quad geometry spanning Z in [0, 1], width X/Y in [-0.5, 0.5]
+  const positions = new Float32Array([
+    // Horizontal quad
+    -0.5, 0, 0,  0.5, 0, 0,  0.5, 0, 1,  -0.5, 0, 1,
+    // Vertical quad
+     0, -0.5, 0,  0, 0.5, 0,  0, 0.5, 1,   0, -0.5, 1,
+  ]);
+  const uvs = new Float32Array([
+    0, 0,  1, 0,  1, 1,  0, 1,
+    0, 0,  1, 0,  1, 1,  0, 1,
+  ]);
+  const indices = new Uint16Array([
+    0, 1, 2,  0, 2, 3,
+    4, 5, 6,  4, 6, 7,
+  ]);
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+  const aStart = new Float32Array(cap * 3);
+  const aEnd = new Float32Array(cap * 3);
+  const aCol = new Float32Array(cap * 4);
+  const aMeta = new Float32Array(cap * 4); // width, coreWhite, pulseFreq, seed
+
+  const startAttr = new THREE.InstancedBufferAttribute(aStart, 3);
+  const endAttr = new THREE.InstancedBufferAttribute(aEnd, 3);
+  const colAttr = new THREE.InstancedBufferAttribute(aCol, 4);
+  const metaAttr = new THREE.InstancedBufferAttribute(aMeta, 4);
+  startAttr.setUsage(THREE.DynamicDrawUsage);
+  endAttr.setUsage(THREE.DynamicDrawUsage);
+  colAttr.setUsage(THREE.DynamicDrawUsage);
+  metaAttr.setUsage(THREE.DynamicDrawUsage);
+
+  geo.setAttribute('aStart', startAttr);
+  geo.setAttribute('aEnd', endAttr);
+  geo.setAttribute('aCol', colAttr);
+  geo.setAttribute('aMeta', metaAttr);
+  geo.instanceCount = 0;
+
+  const uniforms = { uTime: { value: 0 } };
+  const mat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms,
+    vertexShader: `
+      attribute vec3 aStart;
+      attribute vec3 aEnd;
+      attribute vec4 aCol;
+      attribute vec4 aMeta;
+      varying vec2 vUv;
+      varying vec4 vCol;
+      varying vec4 vMeta;
+      void main() {
+        vUv = uv;
+        vCol = aCol;
+        vMeta = aMeta;
+        vec3 delta = aEnd - aStart;
+        float len = max(0.001, length(delta));
+        vec3 dir = delta / len;
+        vec3 refUp = abs(dir.y) > 0.95 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+        vec3 right = normalize(cross(refUp, dir));
+        vec3 up = cross(dir, right);
+        float w = aMeta.x;
+        vec3 wp = aStart + right * (position.x * w) + up * (position.y * w) + dir * (position.z * len);
+        gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+      }
+    `,
+    fragmentShader: `
+      precision highp float;
+      uniform float uTime;
+      varying vec2 vUv;
+      varying vec4 vCol;
+      varying vec4 vMeta;
+      void main() {
+        float across = abs(vUv.x * 2.0 - 1.0);
+        float core = exp(-across * across * 9.5);
+        float aura = smoothstep(1.0, 0.0, across);
+        float endFade = smoothstep(0.0, 0.04, vUv.y) * smoothstep(1.0, 0.94, vUv.y);
+        float wave = 0.85 + 0.25 * sin(vUv.y * 18.0 - uTime * vMeta.z + vMeta.w);
+        float a = (core * 0.95 + aura * aura * 0.45) * endFade * wave * vCol.a;
+        vec3 col = mix(vCol.rgb, vec3(1.0), core * vMeta.y);
+        if (a < 0.004) discard;
+        gl_FragColor = vec4(col, a);
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 23;
+  return {
+    cap,
+    n: 0,
+    geo,
+    mat,
+    mesh,
+    uniforms,
+    aStart,
+    aEnd,
+    aCol,
+    aMeta,
+    attrs: [startAttr, endAttr, colAttr, metaAttr],
+    reset() {
+      this.n = 0;
+    },
+    push(sx, sy, sz, ex, ey, ez, r, g, b, a, width, coreWhite = 0.72, pulseFreq = 26, seed = 0) {
+      if (this.n >= this.cap) return;
+      const i = this.n++;
+      const i3 = i * 3;
+      const i4 = i * 4;
+      this.aStart[i3] = sx;
+      this.aStart[i3 + 1] = sy;
+      this.aStart[i3 + 2] = sz;
+      this.aEnd[i3] = ex;
+      this.aEnd[i3 + 1] = ey;
+      this.aEnd[i3 + 2] = ez;
+      this.aCol[i4] = r;
+      this.aCol[i4 + 1] = g;
+      this.aCol[i4 + 2] = b;
+      this.aCol[i4 + 3] = a;
+      this.aMeta[i4] = width;
+      this.aMeta[i4 + 1] = coreWhite;
+      this.aMeta[i4 + 2] = pulseFreq;
+      this.aMeta[i4 + 3] = seed;
+    },
+    flush() {
+      this.geo.instanceCount = this.n;
+      this.mesh.visible = this.n > 0;
+      if (this.n > 0) {
+        for (const attr of this.attrs) {
+          attr.clearUpdateRanges();
+          attr.addUpdateRange(0, this.n * attr.itemSize);
+          attr.needsUpdate = true;
+        }
+      }
+    },
+    dispose() {
+      this.geo.dispose();
+      this.mat.dispose();
+    },
+  };
+}
+
+// ============================================================================
+// VFXSystem — Next-Gen Combat Visuals, Superweapons, Support Powers & Callouts
+// ============================================================================
+export class VFXSystem {
+  constructor(sceneRenderer, bus) {
+    this.sceneRenderer = sceneRenderer;
+    this.scene = sceneRenderer.scene;
+    this.camera = sceneRenderer.camera;
+    this.bus = bus;
+
+    this.rootGroup = new THREE.Group();
+    this.rootGroup.name = 'VFXRoot';
+    this.scene.add(this.rootGroup);
+
+    // GPU-instanced render layers
+    this.addBatch = createSpriteBatch(1800, true);
+    this.alphaBatch = createSpriteBatch(1200, false);
+    this.beamBatch = createBeamBatch(420);
+    this.rootGroup.add(this.addBatch.mesh);
+    this.rootGroup.add(this.alphaBatch.mesh);
+    this.rootGroup.add(this.beamBatch.mesh);
+
+    // Instanced 3D flying hot debris shards
+    this.debrisCap = 320;
+    this.debrisGeo = new THREE.DodecahedronGeometry(0.24, 0);
+    this.debrisMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.55,
+      metalness: 0.5,
+      emissive: 0x381204,
+      emissiveIntensity: 0.8,
+    });
+    this.debrisMesh = new THREE.InstancedMesh(this.debrisGeo, this.debrisMat, this.debrisCap);
+    this.debrisMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.debrisMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(this.debrisCap * 3), 3);
+    this.debrisMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    this.debrisMesh.frustumCulled = false;
+    this.debrisMesh.count = 0;
+    this.rootGroup.add(this.debrisMesh);
+
+    // Shared 3D effect geometries (shock domes, rail rings, sonic arcs, superweapons)
+    this._geo = {
+      torusRing: new THREE.TorusGeometry(1, 0.08, 8, 24),
+      dome: new THREE.SphereGeometry(1, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.52),
+      column: new THREE.CylinderGeometry(1, 1, 1, 20, 1, true),
+      torusCloud: new THREE.TorusGeometry(1, 0.42, 12, 24),
+      warhead: new THREE.ConeGeometry(0.65, 4.2, 8),
+      dropPod: new THREE.CylinderGeometry(0.45, 0.72, 2.2, 6),
+      orcaWing: new THREE.BoxGeometry(3.8, 0.22, 1.4),
+      orcaBody: new THREE.ConeGeometry(0.65, 3.4, 6),
+    };
+
+    // Active pools
+    this.particles = [];      // Additive & alpha dynamic particles (smoke, fire, sparks, rings)
+    this.beams = [];          // Timed energy beams
+    this.debris = [];         // 3D tumbling debris shards
+    this.visualProjs = [];    // Visual projectiles (fallback & support power salvos)
+    this.meshEffects = [];    // 3D animated meshes (rail rings, sonic arcs, shock domes, superweapons)
+    this.radarScans = [];     // Active radar scan rings
+    this.nukeFallouts = [];   // Lingering green radioactive ground pools
+    this.ionCharges = [];     // Active 3s spiraling Ion Cannon sky beam arrays
+    this.nukeDescents = [];   // Descending nuclear warheads
+    this.flybys = [];         // Support power Orca / Stealth Bomber flybys
+    this.dropPods = [];       // Orbital Zone Trooper drop pods
+
+    this._elapsed = 0;
+    this._hasSimProjectiles = false;
+    this._simProjTrailAccum = 0;
+
+    // World-space projected DOM callout layer
+    this.callouts = [];
+    this._calloutLayer = null;
+    this._calloutPool = [];
+    this._initCalloutOverlay();
+
+    // Wire EventBus listeners
+    this._unsubs = [];
+    this._bindEvents();
+  }
+
+  _initCalloutOverlay() {
+    if (typeof document === 'undefined') return;
+    const host =
+      (this.sceneRenderer &&
+        this.sceneRenderer.renderer &&
+        this.sceneRenderer.renderer.domElement &&
+        this.sceneRenderer.renderer.domElement.parentElement) ||
+      document.body;
+    const layer = document.createElement('div');
+    layer.className = 'tw-vfx-callouts';
+    layer.style.cssText =
+      'position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:18;font-family:"Rajdhani","Orbitron",ui-monospace,monospace;';
+    host.appendChild(layer);
+    this._calloutLayer = layer;
+  }
+
+  _flashLight(x, y, z, colorHex, intensity, duration, distance = 28) {
+    if (this.sceneRenderer && typeof this.sceneRenderer.flashLight === 'function') {
+      this.sceneRenderer.flashLight(x, y, z, colorHex, intensity, duration, distance);
+    }
+  }
+
+  _addShake(amount) {
+    if (this.sceneRenderer && typeof this.sceneRenderer.addShake === 'function') {
+      this.sceneRenderer.addShake(amount);
+    }
+  }
+
+  _groundY(state, x, z) {
+    if (state && state.map && typeof state.map.heightAt === 'function') {
+      return state.map.heightAt(x, z);
+    }
+    return 0;
+  }
+
+  // --------------------------------------------------------------------------
+  // EventBus Subscriptions (Canonical game/core/events.js contracts)
+  // --------------------------------------------------------------------------
+  _bindEvents() {
+    if (!this.bus) return;
+    const on = (evt, fn) => this._unsubs.push(this.bus.on(evt, fn));
+
+    on('match:start', () => this.clearAll());
+
+    on('weapon:fired', (ev) => {
+      if (!ev) return;
+      this._onWeaponFired(ev);
+    });
+
+    on('projectile:impact', (ev) => {
+      if (!ev) return;
+      const scale = ev.splash ? clamp(ev.splash * 0.42, 0.9, 3.2) : 0.85;
+      const style = ev.blueTib
+        ? 'blueTib'
+        : ev.wpn === 'sonic'
+        ? 'sonic'
+        : ev.wpn === 'railgun'
+        ? 'rail'
+        : ev.wpn === 'flame'
+        ? 'flame'
+        : 'fire';
+      this.spawnExplosion(ev.x, ev.y ?? 0.5, ev.z, scale, style);
+    });
+
+    on('tib:exploded', (ev) => {
+      if (!ev) return;
+      const scale = clamp((ev.radius || 7) * 0.36, 1.8, 4.5);
+      this.spawnExplosion(ev.x, ev.y ?? 0.6, ev.z, scale, 'blueTib');
+      this._addShake(0.85);
+    });
+
+    on('unit:killed', (ev) => {
+      if (!ev || !ev.unit) return;
+      const u = ev.unit;
+      const isInf = (u.spec && ((u.spec.squadSize || 1) > 1 || u.spec.armor === 'inf')) || false;
+      const scale = isInf ? 0.55 : clamp((u.radius || 1.6) * 0.85, 1.1, 3.4);
+      this.spawnExplosion(u.x, (u.y || 0) + (u.spec && u.spec.air ? 5.5 : 0.8), u.z, scale, 'fire');
+      if (!isInf && scale > 1.8) this._addShake(0.45);
+    });
+
+    on('unit:promoted', (ev) => {
+      if (!ev || !ev.unit) return;
+      const u = ev.unit;
+      const vet = ev.vet || u.vet || 1;
+      const label = vet >= 3 ? '★★★ HEROIC' : vet === 2 ? '★★ ELITE' : '★ VETERAN';
+      this.spawnCallout(u.x, (u.y || 0) + 3.2, u.z, label, vet >= 3 ? '#ff5858' : '#ffd84d');
+      // Golden promotion burst ring
+      this.particles.push({
+        additive: true,
+        x: u.x, y: (u.y || 0) + 0.35, z: u.z,
+        vx: 0, vy: 0.4, vz: 0,
+        sx0: 1.2, sx1: 6.5, sy0: 1.2, sy1: 6.5,
+        rot: 0, vrot: 0, seed: Math.random() * 10,
+        r: 1.0, g: 0.84, b: 0.25, a: 0.95,
+        kind: 2, p1: 0.14, p2: 0.5, flat: 1,
+        t: 0, dur: 0.75, drag: 0, grav: 0,
+      });
+    });
+
+    on('building:destroyed', (ev) => {
+      if (!ev || !ev.building) return;
+      const b = ev.building;
+      if (ev.sold) {
+        this._spawnSparks(b.x, (b.y || 0) + 1.4, b.z, 12, 0xf2b830);
+        return;
+      }
+      const scale = clamp((b.radius || 3.5) * 0.72, 1.8, 4.4);
+      this.spawnExplosion(b.x, (b.y || 0) + 1.4, b.z, scale, 'fire');
+      // Secondary staggered detonations across building footprint
+      for (let i = 0; i < 3; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = (b.radius || 3) * 0.55;
+        this.spawnExplosion(
+          b.x + Math.cos(a) * r,
+          (b.y || 0) + 0.9 + Math.random() * 1.4,
+          b.z + Math.sin(a) * r,
+          scale * 0.62,
+          'fire'
+        );
+      }
+      this._addShake(1.0);
+    });
+
+    on('building:captured', (ev) => {
+      if (!ev || !ev.building) return;
+      const b = ev.building;
+      this.spawnCallout(b.x, (b.y || 0) + 4.0, b.z, 'CAPTURED!', '#4cc3ff');
+      this.particles.push({
+        additive: true,
+        x: b.x, y: (b.y || 0) + 0.4, z: b.z,
+        vx: 0, vy: 0, vz: 0,
+        sx0: b.radius * 1.2, sx1: b.radius * 3.4, sy0: b.radius * 1.2, sy1: b.radius * 3.4,
+        rot: 0, vrot: 0, seed: 1,
+        r: 0.3, g: 0.85, b: 1.0, a: 0.9,
+        kind: 2, p1: 0.14, p2: 0.4, flat: 1,
+        t: 0, dur: 0.85, drag: 0, grav: 0,
+      });
+    });
+
+    on('husk:revived', (ev) => {
+      const target = (ev && (ev.unit || ev.husk)) || null;
+      if (!target) return;
+      this.spawnCallout(target.x, (target.y || 0) + 4.2, target.z, 'HUSK REVIVED', '#44ff88');
+      this._spawnSparks(target.x, (target.y || 0) + 1.8, target.z, 22, 0x4cc3ff);
+    });
+
+    on('bridge:destroyed', (ev) => {
+      if (!ev || !ev.bridge) return;
+      const br = ev.bridge;
+      this.spawnExplosion(br.x, 1.5, br.z, 3.6, 'fire');
+      this.spawnCallout(br.x, 4.5, br.z, 'BRIDGE DESTROYED', '#ff6448');
+      this._addShake(1.1);
+    });
+
+    on('bridge:repaired', (ev) => {
+      if (!ev || !ev.bridge) return;
+      const br = ev.bridge;
+      this.spawnCallout(br.x, 4.5, br.z, 'BRIDGE REPAIRED', '#4ce2ff');
+      this._spawnSparks(br.x, 1.5, br.z, 20, 0x4cc3ff);
+    });
+
+    on('garrison:cleared', (ev) => {
+      if (!ev) return;
+      this.spawnExplosion(ev.x, (ev.y || 0) + 2.2, ev.z, 1.8, 'flame');
+      this.spawnCallout(ev.x, (ev.y || 0) + 5.2, ev.z, 'GARRISON CLEARED', '#ff8c32');
+    });
+
+    on('power:activated', (ev) => {
+      if (!ev) return;
+      this._onPowerActivated(ev);
+    });
+
+    on('superweapon:fired', (ev) => {
+      const strike = (ev && ev.strike) || ev;
+      if (!strike) return;
+      this._onSuperweaponFired(strike);
+    });
+
+    on('superweapon:impact', (ev) => {
+      const strike = (ev && ev.strike) || ev;
+      if (!strike) return;
+      this._onSuperweaponImpact(strike);
+    });
+
+    on('popup:text', (ev) => {
+      if (!ev || !ev.text) return;
+      this.spawnCallout(ev.x, ev.y ?? 2.8, ev.z, ev.text, ev.color || '#ffd84d');
+    });
+
+    // Internal micro-events emitted by ModelManager for damage smoke & welding sparks
+    on('vfx:smoke', (ev) => {
+      if (!ev) return;
+      this.particles.push({
+        additive: false,
+        x: ev.x, y: ev.y, z: ev.z,
+        vx: (Math.random() - 0.5) * 0.9,
+        vy: 1.6 + Math.random() * 1.1,
+        vz: (Math.random() - 0.5) * 0.9,
+        sx0: (ev.scale || 1) * 0.8, sx1: (ev.scale || 1) * 2.6,
+        sy0: (ev.scale || 1) * 0.8, sy1: (ev.scale || 1) * 2.6,
+        rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 0.8,
+        seed: Math.random() * 12,
+        r: 0.14, g: 0.14, b: 0.16, a: 0.62,
+        kind: 1, p1: 0, p2: 0, flat: 0,
+        t: 0, dur: 1.6 + Math.random() * 0.7, drag: 0.4, grav: 0,
+      });
+      if (ev.fire) {
+        this.particles.push({
+          additive: true,
+          x: ev.x, y: ev.y, z: ev.z,
+          vx: (Math.random() - 0.5) * 0.5, vy: 1.2, vz: (Math.random() - 0.5) * 0.5,
+          sx0: (ev.scale || 1) * 0.6, sx1: (ev.scale || 1) * 1.3,
+          sy0: (ev.scale || 1) * 0.6, sy1: (ev.scale || 1) * 1.3,
+          rot: Math.random() * 6.28, vrot: 1.5, seed: Math.random() * 10,
+          r: 1.0, g: 0.45, b: 0.12, a: 0.85,
+          kind: 1, p1: 1, p2: 0, flat: 0,
+          t: 0, dur: 0.48, drag: 0.3, grav: 0,
+        });
+      }
+    });
+
+    on('vfx:spark', (ev) => {
+      if (!ev) return;
+      this._spawnSparks(ev.x, ev.y, ev.z, 5, ev.color || 0x58d8ff);
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // Weapon VFX (Bullets, Sniper, Railguns, Lasers, Obelisk, Sonic, Flame, Shells)
+  // --------------------------------------------------------------------------
+  _onWeaponFired(ev) {
+    const { wpn, sx, sy, sz, tx, ty, tz, heroic, upgraded } = ev;
+    const y0 = sy ?? 1.2;
+    const y1 = ty ?? 1.0;
+
+    if (wpn === 'gun' || wpn === 'aa') {
+      // Muzzle flash
+      this._muzzleFlash(sx, y0, sz, heroic ? [1.0, 0.35, 0.25] : [1.0, 0.82, 0.42], wpn === 'aa' ? 1.5 : 0.9);
+      // Fast tracer beam
+      this.beams.push({
+        sx, sy: y0, sz, ex: tx, ey: y1, ez: tz,
+        r: heroic ? 1.0 : 1.0,
+        g: heroic ? 0.25 : 0.85,
+        b: heroic ? 0.22 : 0.42,
+        a: 0.85, width: wpn === 'aa' ? 0.28 : 0.16,
+        coreWhite: 0.8, pulseFreq: 40, seed: Math.random() * 10,
+        t: 0, dur: 0.11,
+      });
+      if (wpn === 'aa') {
+        // Flak burst puff at target
+        this.spawnExplosion(tx, y1, tz, 0.65, 'fire');
+      }
+    } else if (wpn === 'sniper') {
+      this._muzzleFlash(sx, y0, sz, [0.85, 0.95, 1.0], 1.1);
+      // Crisp high-velocity vapor trail
+      this.beams.push({
+        sx, sy: y0, sz, ex: tx, ey: y1, ez: tz,
+        r: 0.72, g: 0.92, b: 1.0, a: 0.92,
+        width: 0.14, coreWhite: 0.9, pulseFreq: 18, seed: Math.random() * 10,
+        t: 0, dur: 0.42,
+      });
+      this._spawnSparks(tx, y1, tz, 8, 0x88e8ff);
+    } else if (wpn === 'railgun') {
+      // Iconic piercing cyan GDI Railgun + concentric shockwave rings!
+      this._muzzleFlash(sx, y0, sz, [0.35, 0.88, 1.0], 2.2);
+      this._flashLight(sx, y0 + 0.5, sz, 0x4ce2ff, 4.5, 0.22, 22);
+      this._flashLight(tx, y1 + 0.5, tz, 0x4ce2ff, 5.5, 0.26, 26);
+
+      const cr = heroic ? 0.55 : 0.28;
+      const cg = heroic ? 0.95 : 0.86;
+      const cb = 1.0;
+      this.beams.push({
+        sx, sy: y0, sz, ex: tx, ey: y1, ez: tz,
+        r: cr, g: cg, b: cb, a: 1.0,
+        width: upgraded ? 0.62 : 0.48,
+        coreWhite: 0.92, pulseFreq: 32, seed: Math.random() * 10,
+        t: 0, dur: 0.44,
+      });
+      // Outer plasma sheath
+      this.beams.push({
+        sx, sy: y0, sz, ex: tx, ey: y1, ez: tz,
+        r: 0.18, g: 0.62, b: 1.0, a: 0.55,
+        width: upgraded ? 1.25 : 0.95,
+        coreWhite: 0.2, pulseFreq: 14, seed: Math.random() * 10,
+        t: 0, dur: 0.52,
+      });
+
+      // Concentric 3D shock rings spaced along the railgun beam!
+      _v3A.set(sx, y0, sz);
+      _v3B.set(tx, y1, tz);
+      _v3Dir.subVectors(_v3B, _v3A);
+      const len = _v3Dir.length();
+      if (len > 1.5) {
+        _v3Dir.divideScalar(len);
+        _quat.setFromUnitVectors(_v3Z, _v3Dir);
+        const ringCount = clamp(Math.floor(len / 4.2), 3, 7);
+        for (let i = 1; i <= ringCount; i++) {
+          const f = i / (ringCount + 0.8);
+          const mat = new THREE.MeshBasicMaterial({
+            color: 0x60e8ff,
+            transparent: true,
+            opacity: 0.88,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+          });
+          const ring = new THREE.Mesh(this._geo.torusRing, mat);
+          ring.position.lerpVectors(_v3A, _v3B, f);
+          ring.quaternion.copy(_quat);
+          ring.scale.setScalar(0.32);
+          this.rootGroup.add(ring);
+          this.meshEffects.push({
+            mesh: ring,
+            mat,
+            t: 0,
+            dur: 0.46,
+            onUpdate: (p, m, mt) => {
+              m.scale.setScalar(0.32 + p * 1.45);
+              mt.opacity = (1 - p) * (1 - p) * 0.88;
+            },
+          });
+        }
+      }
+      this._spawnSparks(tx, y1, tz, 14, 0x4ce8ff);
+    } else if (wpn === 'laser' || wpn === 'obelisk' || wpn === 'epic') {
+      const isObelisk = wpn === 'obelisk';
+      const isEpic = wpn === 'epic';
+      const isGdiEpic = isEpic && ev.src && ev.src.faction === 'gdi';
+      const r = isGdiEpic ? 0.35 : 1.0;
+      const g = isGdiEpic ? 0.88 : (isObelisk ? 0.14 : 0.22);
+      const b = isGdiEpic ? 1.0 : (isObelisk ? 0.18 : 0.26);
+
+      const width = isObelisk ? 1.15 : isEpic ? 0.95 : 0.42;
+      const dur = isObelisk ? 0.65 : isEpic ? 0.5 : 0.28;
+      this.beams.push({
+        sx, sy: y0, sz, ex: tx, ey: y1, ez: tz,
+        r, g, b, a: 1.0, width, coreWhite: 0.92, pulseFreq: 38, seed: Math.random() * 10,
+        t: 0, dur,
+      });
+      if (isObelisk || isEpic) {
+        this.beams.push({
+          sx, sy: y0, sz, ex: tx, ey: y1, ez: tz,
+          r, g: g * 0.7, b: b * 0.7, a: 0.55,
+          width: width * 2.2, coreWhite: 0.15, pulseFreq: 22, seed: 2,
+          t: 0, dur: dur * 1.15,
+        });
+        this.spawnExplosion(tx, y1, tz, isObelisk ? 1.85 : 2.1, isGdiEpic ? 'sonic' : 'fire');
+        this._addShake(isObelisk ? 0.55 : 0.65);
+      } else {
+        this._spawnSparks(tx, y1, tz, 9, 0xff3242);
+      }
+      this._muzzleFlash(sx, y0, sz, [r, g, b], isObelisk ? 3.2 : 1.5);
+      this._flashLight(sx, y0, sz, isGdiEpic ? 0x4ce2ff : 0xff2238, isObelisk ? 8 : 4, dur, isObelisk ? 38 : 22);
+      this._flashLight(tx, y1, tz, isGdiEpic ? 0x4ce2ff : 0xff2838, isObelisk ? 9 : 4.5, dur, 34);
+    } else if (wpn === 'sonic') {
+      // Sonic Emitter expanding blue shockwave arcs traveling from source to target
+      this._muzzleFlash(sx, y0, sz, [0.32, 0.84, 1.0], 2.5);
+      this._flashLight(sx, y0, sz, 0x38c8ff, 6, 0.35, 30);
+      _v3A.set(sx, y0, sz);
+      _v3B.set(tx, y1, tz);
+      _v3Dir.subVectors(_v3B, _v3A);
+      const dist = _v3Dir.length();
+      if (dist > 0.5) {
+        _v3Dir.divideScalar(dist);
+        _quat.setFromUnitVectors(_v3Z, _v3Dir);
+        for (let i = 0; i < 4; i++) {
+          const delay = i * 0.055;
+          const mat = new THREE.MeshBasicMaterial({
+            color: 0x44d8ff,
+            transparent: true,
+            opacity: 0.9,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+          });
+          const ring = new THREE.Mesh(this._geo.torusRing, mat);
+          ring.position.copy(_v3A);
+          ring.quaternion.copy(_quat);
+          this.rootGroup.add(ring);
+          const startPos = _v3A.clone();
+          const endPos = _v3B.clone();
+          this.meshEffects.push({
+            mesh: ring,
+            mat,
+            t: -delay,
+            dur: 0.42,
+            onUpdate: (p, m, mt) => {
+              if (p < 0) {
+                m.visible = false;
+                return;
+              }
+              m.visible = true;
+              m.position.lerpVectors(startPos, endPos, p);
+              m.scale.setScalar(0.8 + p * 3.4);
+              mt.opacity = (1 - p) * 0.9;
+            },
+          });
+        }
+      }
+      this.spawnExplosion(tx, y1, tz, 1.7, 'sonic');
+    } else if (wpn === 'flame') {
+      // Roaring fiery particle cone from Flame Tank / Black Hand
+      const dx = tx - sx;
+      const dy = y1 - y0;
+      const dz = tz - sz;
+      const d = Math.max(0.5, Math.hypot(dx, dy, dz));
+      const nx = dx / d;
+      const ny = dy / d;
+      const nz = dz / d;
+      for (let i = 0; i < 12; i++) {
+        const spd = (10 + Math.random() * 10) * clamp(d / 12, 0.7, 1.5);
+        const spread = 0.14 + (i / 12) * 0.16;
+        this.particles.push({
+          additive: true,
+          x: sx + nx * 0.6, y: y0 + ny * 0.3, z: sz + nz * 0.6,
+          vx: (nx + (Math.random() - 0.5) * spread) * spd,
+          vy: (ny + (Math.random() - 0.35) * spread) * spd + 0.6,
+          vz: (nz + (Math.random() - 0.5) * spread) * spd,
+          sx0: 0.75, sx1: 2.8 + Math.random() * 1.1,
+          sy0: 0.75, sy1: 2.8 + Math.random() * 1.1,
+          rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 4,
+          seed: Math.random() * 10,
+          r: 1.0, g: 0.42 + Math.random() * 0.25, b: 0.08, a: 0.88,
+          kind: 1, p1: 1, p2: 0, flat: 0,
+          t: 0, dur: 0.36 + Math.random() * 0.24, drag: 1.8, grav: -1.6,
+        });
+      }
+      this._flashLight(sx + nx * 3, y0 + 0.8, sz + nz * 3, 0xff6618, 3.8, 0.2, 18);
+    } else if (wpn === 'c4') {
+      this.spawnExplosion(tx, y1 + 1.0, tz, 2.8, 'fire');
+      this.spawnCallout(tx, y1 + 4.2, tz, 'C4 PLANTED!', '#ff5238');
+      this._addShake(0.75);
+    } else {
+      // Projectile weapons: cannon, rocket, artillery, grenade, bomb
+      const isHeavy = wpn === 'artillery' || wpn === 'bomb';
+      this._muzzleFlash(sx, y0, sz, wpn === 'rocket' ? [1.0, 0.72, 0.35] : [1.0, 0.82, 0.45], isHeavy ? 2.4 : 1.5);
+      this._flashLight(sx, y0, sz, 0xffaa44, isHeavy ? 5.5 : 3.2, 0.16, 20);
+
+      // Smoke puff on muzzle blast
+      this.particles.push({
+        additive: false,
+        x: sx, y: y0, z: sz,
+        vx: (tx - sx) * 0.08, vy: 1.1, vz: (tz - sz) * 0.08,
+        sx0: 0.8, sx1: isHeavy ? 3.2 : 1.9, sy0: 0.8, sy1: isHeavy ? 3.2 : 1.9,
+        rot: Math.random() * 6.28, vrot: 1.2, seed: Math.random() * 10,
+        r: 0.55, g: 0.54, b: 0.52, a: 0.45,
+        kind: 1, p1: 0, p2: 0, flat: 0,
+        t: 0, dur: 0.55, drag: 1.6, grav: 0,
+      });
+
+      // Fallback visual projectile if simulation isn't exposing state.projectiles
+      if (!this._hasSimProjectiles) {
+        const dist = Math.hypot(tx - sx, tz - sz);
+        const spd = wpn === 'cannon' ? 46 : wpn === 'rocket' ? 28 : wpn === 'artillery' ? 24 : 22;
+        const dur = clamp(dist / spd, 0.14, 1.8);
+        const arc = wpn === 'artillery' ? clamp(dist * 0.32, 6, 16) : wpn === 'grenade' ? 3.2 : wpn === 'rocket' ? 1.8 : 0.4;
+        this.visualProjs.push({
+          wpn, sx, sy: y0, sz, ex: tx, ey: y1, ez: tz,
+          arc, wobble: wpn === 'rocket' ? (Math.random() - 0.5) * 1.4 : 0,
+          t: 0, dur, trailT: 0,
+        });
+      }
+    }
+  }
+
+  _muzzleFlash(x, y, z, rgb, size = 1.2) {
+    this.particles.push({
+      additive: true,
+      x, y, z, vx: 0, vy: 0, vz: 0,
+      sx0: size * 0.6, sx1: size * 1.45, sy0: size * 0.6, sy1: size * 1.45,
+      rot: Math.random() * 6.28, vrot: 0, seed: Math.random() * 10,
+      r: rgb[0], g: rgb[1], b: rgb[2], a: 0.95,
+      kind: 0, p1: 0, p2: 0, flat: 0,
+      t: 0, dur: 0.12, drag: 0, grav: 0,
+    });
+  }
+
+  _spawnSparks(x, y, z, count, colorHex) {
+    _col.setHex(colorHex);
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 3.5 + Math.random() * 8.5;
+      this.particles.push({
+        additive: true,
+        x, y, z,
+        vx: Math.cos(a) * spd,
+        vy: 2.5 + Math.random() * 6.5,
+        vz: Math.sin(a) * spd,
+        sx0: 0.32, sx1: 0.08, sy0: 0.68, sy1: 0.15,
+        rot: Math.random() * 6.28, vrot: 6, seed: Math.random() * 10,
+        r: _col.r, g: _col.g, b: _col.b, a: 1.0,
+        kind: 3, p1: 0, p2: 0, flat: 0,
+        t: 0, dur: 0.35 + Math.random() * 0.4, drag: 1.5, grav: 15,
+      });
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Volumetric Multi-Stage Explosions (Fire, Blue Tiberium, Sonic, Rail, Vapor)
+  // --------------------------------------------------------------------------
+  spawnExplosion(x, y, z, scale = 1.5, style = 'fire') {
+    const isBlue = style === 'blueTib';
+    const isSonic = style === 'sonic' || style === 'rail';
+    const isGreen = style === 'greenTib';
+    const isVapor = style === 'vapor';
+
+    const mainCol = isBlue
+      ? [0.18, 0.92, 1.0]
+      : isGreen
+      ? [0.22, 1.0, 0.48]
+      : isSonic
+      ? [0.32, 0.86, 1.0]
+      : [1.0, 0.56, 0.14];
+
+    const lightHex = isBlue ? 0x28e2ff : isGreen ? 0x2eff6e : isSonic ? 0x44ccff : 0xff7a28;
+    this._flashLight(x, y + scale * 0.6, z, lightHex, clamp(scale * 4.5, 3, 18), 0.35 + scale * 0.08, scale * 14 + 14);
+
+    // 1. Blinding Core Flash
+    this.particles.push({
+      additive: true,
+      x, y: y + 0.3, z, vx: 0, vy: 0.5, vz: 0,
+      sx0: scale * 1.4, sx1: scale * 4.2, sy0: scale * 1.4, sy1: scale * 4.2,
+      rot: Math.random() * 6.28, vrot: 0, seed: Math.random() * 10,
+      r: mainCol[0], g: mainCol[1], b: mainCol[2], a: 1.0,
+      kind: 0, p1: 0, p2: 0, flat: 0,
+      t: 0, dur: 0.26 + scale * 0.05, drag: 0, grav: 0,
+    });
+
+    // 2. Ground Shockwave Ring
+    this.particles.push({
+      additive: true,
+      x, y: y + 0.22, z, vx: 0, vy: 0, vz: 0,
+      sx0: scale * 0.9, sx1: scale * (isBlue || isVapor ? 7.5 : 5.4),
+      sy0: scale * 0.9, sy1: scale * (isBlue || isVapor ? 7.5 : 5.4),
+      rot: Math.random() * 6.28, vrot: 0, seed: 1,
+      r: mainCol[0], g: mainCol[1], b: mainCol[2], a: 0.92,
+      kind: 2, p1: 0.14, p2: isBlue ? 0.6 : 0.25, flat: 1,
+      t: 0, dur: 0.48 + scale * 0.12, drag: 0, grav: 0,
+    });
+
+    if (isBlue || isGreen) {
+      // Secondary outer cyan-emerald crystalline ring
+      this.particles.push({
+        additive: true,
+        x, y: y + 0.35, z, vx: 0, vy: 0, vz: 0,
+        sx0: scale * 0.6, sx1: scale * 9.2, sy0: scale * 0.6, sy1: scale * 9.2,
+        rot: 0, vrot: 0, seed: 2,
+        r: 0.22, g: 1.0, b: 0.65, a: 0.78,
+        kind: 2, p1: 0.09, p2: 0.35, flat: 1,
+        t: 0, dur: 0.72 + scale * 0.1, drag: 0, grav: 0,
+      });
+    }
+
+    // 3. Multi-Stage Turbulent Fireball Bursts
+    const puffs = clamp(Math.round(4 + scale * 2.4), 4, 14);
+    for (let i = 0; i < puffs; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = (1.2 + Math.random() * 3.8) * Math.sqrt(scale);
+      this.particles.push({
+        additive: true,
+        x: x + Math.cos(a) * scale * 0.3,
+        y: y + Math.random() * scale * 0.45,
+        z: z + Math.sin(a) * scale * 0.3,
+        vx: Math.cos(a) * spd,
+        vy: (1.5 + Math.random() * 3.2) * Math.sqrt(scale),
+        vz: Math.sin(a) * spd,
+        sx0: scale * 0.9, sx1: scale * (2.6 + Math.random() * 1.4),
+        sy0: scale * 0.9, sy1: scale * (2.6 + Math.random() * 1.4),
+        rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 2.5,
+        seed: Math.random() * 14,
+        r: mainCol[0], g: mainCol[1], b: mainCol[2], a: 0.92,
+        kind: 1, p1: 1, p2: 0, flat: 0,
+        t: 0, dur: 0.44 + Math.random() * 0.35 + scale * 0.08, drag: 2.1, grav: -1.4,
+      });
+    }
+
+    // 4. Billowing Dark Battle Smoke Column
+    if (!isSonic) {
+      const smokes = clamp(Math.round(3 + scale * 2), 3, 10);
+      for (let i = 0; i < smokes; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const spd = (0.8 + Math.random() * 2.2) * Math.sqrt(scale);
+        this.particles.push({
+          additive: false,
+          x: x + Math.cos(a) * scale * 0.35,
+          y: y + 0.4 + Math.random() * scale * 0.5,
+          z: z + Math.sin(a) * scale * 0.35,
+          vx: Math.cos(a) * spd,
+          vy: (2.0 + Math.random() * 2.6) * Math.sqrt(scale),
+          vz: Math.sin(a) * spd,
+          sx0: scale * 1.1, sx1: scale * (3.8 + Math.random() * 1.8),
+          sy0: scale * 1.1, sy1: scale * (3.8 + Math.random() * 1.8),
+          rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 1.1,
+          seed: Math.random() * 16,
+          r: isBlue ? 0.14 : 0.16,
+          g: isBlue ? 0.25 : 0.15,
+          b: isBlue ? 0.30 : 0.16,
+          a: 0.72,
+          kind: 1, p1: 0, p2: 0, flat: 0,
+          t: 0, dur: 1.5 + Math.random() * 1.2 + scale * 0.22, drag: 1.2, grav: -0.5,
+        });
+      }
+    }
+
+    // 5. Flying Hot 3D Debris & Glowing Sparks
+    const sparkCount = clamp(Math.round(6 + scale * 4), 6, 22);
+    this._spawnSparks(x, y + 0.5, z, sparkCount, lightHex);
+
+    const shardCount = clamp(Math.round(3 + scale * 2.5), 3, 14);
+    for (let i = 0; i < shardCount; i++) {
+      if (this.debris.length >= this.debrisCap) break;
+      const a = Math.random() * Math.PI * 2;
+      const spd = (4.5 + Math.random() * 10.5) * Math.sqrt(scale);
+      this.debris.push({
+        x, y: y + 0.5, z,
+        vx: Math.cos(a) * spd,
+        vy: (6.0 + Math.random() * 10.0) * Math.sqrt(scale),
+        vz: Math.sin(a) * spd,
+        rx: Math.random() * 6, ry: Math.random() * 6, rz: Math.random() * 6,
+        vrx: (Math.random() - 0.5) * 14, vry: (Math.random() - 0.5) * 14, vrz: (Math.random() - 0.5) * 14,
+        scale: (0.45 + Math.random() * 0.75) * clamp(scale * 0.55, 0.5, 1.8),
+        r: isBlue ? 0.25 : 1.0,
+        g: isBlue ? 0.95 : 0.52,
+        b: isBlue ? 1.0 : 0.18,
+        t: 0, dur: 1.4 + Math.random() * 0.9,
+      });
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Superweapons: GDI Ion Cannon & Nod Nuclear Missile
+  // --------------------------------------------------------------------------
+  _onSuperweaponFired(strike) {
+    const kind = strike.kind || (strike.faction === 'nod' ? 'nuke' : 'ion');
+    const x = strike.x ?? 0;
+    const z = strike.z ?? 0;
+    const y = strike.y ?? 0;
+    const dur = strike.delay || strike.countdown || 3.0;
+
+    if (kind === 'ion') {
+      // 8 orbiting sky beams spiraling inward over 3s!
+      this.ionCharges.push({ x, y, z, t: 0, dur, sparkT: 0 });
+      this._flashLight(x, y + 6, z, 0x4ce2ff, 8, dur, 55);
+      this.spawnCallout(x, y + 8, z, 'ION CANNON LOCKED', '#4ce2ff');
+    } else {
+      // Descending green-glowing Nuclear Warhead!
+      const mesh = new THREE.Mesh(
+        this._geo.warhead,
+        new THREE.MeshStandardMaterial({
+          color: 0x262a30,
+          emissive: 0x32ff68,
+          emissiveIntensity: 2.2,
+          roughness: 0.3,
+          metalness: 0.7,
+        })
+      );
+      mesh.rotation.x = Math.PI; // Nose pointing straight down
+      mesh.scale.setScalar(1.6);
+      mesh.position.set(x, y + 165, z);
+      this.rootGroup.add(mesh);
+      this.nukeDescents.push({ x, y, z, t: 0, dur, mesh, trailT: 0 });
+      this.spawnCallout(x, y + 8, z, 'NUCLEAR STRIKE INBOUND', '#ff4252');
+    }
+  }
+
+  _onSuperweaponImpact(strike) {
+    const kind = strike.kind || (strike.faction === 'nod' ? 'nuke' : 'ion');
+    const x = strike.x ?? 0;
+    const z = strike.z ?? 0;
+    const y = strike.y ?? 0;
+
+    if (kind === 'ion') {
+      this._spawnIonCannonBlast(x, y, z);
+    } else {
+      this._spawnNuclearMushroomCloud(x, y, z);
+    }
+  }
+
+  _spawnIonCannonBlast(x, y, z) {
+    this._addShake(2.8);
+    this._flashLight(x, y + 18, z, 0x70ecff, 22, 2.2, 180);
+
+    // 1. Massive blinding central orbital beam column (inner white-hot + outer cyan aura)
+    const innerMat = new THREE.MeshBasicMaterial({
+      color: 0xe8fbff,
+      transparent: true,
+      opacity: 0.98,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const innerCol = new THREE.Mesh(this._geo.column, innerMat);
+    innerCol.position.set(x, y + 80, z);
+    innerCol.scale.set(4.5, 160, 4.5);
+    this.rootGroup.add(innerCol);
+    this.meshEffects.push({
+      mesh: innerCol, mat: innerMat, t: 0, dur: 2.3,
+      onUpdate: (p, m, mt) => {
+        const w = p < 0.25 ? lerp(1.5, 6.2, p / 0.25) : lerp(6.2, 0.2, (p - 0.25) / 0.75);
+        m.scale.set(w, 160, w);
+        mt.opacity = p < 0.35 ? 0.98 : Math.pow(1 - (p - 0.35) / 0.65, 1.5);
+      },
+    });
+
+    const outerMat = new THREE.MeshBasicMaterial({
+      color: 0x24b8ff,
+      transparent: true,
+      opacity: 0.62,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const outerCol = new THREE.Mesh(this._geo.column, outerMat);
+    outerCol.position.set(x, y + 80, z);
+    outerCol.scale.set(10, 160, 10);
+    this.rootGroup.add(outerCol);
+    this.meshEffects.push({
+      mesh: outerCol, mat: outerMat, t: 0, dur: 2.6,
+      onUpdate: (p, m, mt) => {
+        const w = lerp(5.0, 14.0, Math.sin(p * Math.PI));
+        m.scale.set(w, 160, w);
+        mt.opacity = Math.sin(p * Math.PI) * 0.58;
+      },
+    });
+
+    // 2. Giant expanding translucent cyan plasma shockwave dome!
+    const domeMat = new THREE.MeshBasicMaterial({
+      color: 0x48e0ff,
+      transparent: true,
+      opacity: 0.68,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const dome = new THREE.Mesh(this._geo.dome, domeMat);
+    dome.position.set(x, y, z);
+    dome.scale.setScalar(2.0);
+    this.rootGroup.add(dome);
+    this.meshEffects.push({
+      mesh: dome, mat: domeMat, t: 0, dur: 2.1,
+      onUpdate: (p, m, mt) => {
+        const r = 2.0 + Math.pow(p, 0.62) * 32.0;
+        m.scale.set(r, r * 0.72, r);
+        mt.opacity = Math.pow(1 - p, 1.35) * 0.72;
+      },
+    });
+
+    // 3. Multiple ground plasma rings & massive cyan explosions
+    for (let i = 0; i < 3; i++) {
+      this.particles.push({
+        additive: true,
+        x, y: y + 0.4 + i * 0.3, z, vx: 0, vy: 0, vz: 0,
+        sx0: 4, sx1: 58 + i * 14, sy0: 4, sy1: 58 + i * 14,
+        rot: i, vrot: 0, seed: i,
+        r: 0.35, g: 0.88, b: 1.0, a: 0.95,
+        kind: 2, p1: 0.1, p2: 0.45, flat: 1,
+        t: -i * 0.14, dur: 1.65, drag: 0, grav: 0,
+      });
+    }
+    this.spawnExplosion(x, y + 1.0, z, 5.2, 'blueTib');
+  }
+
+  _spawnNuclearMushroomCloud(x, y, z) {
+    this._addShake(3.2);
+    this._flashLight(x, y + 18, z, 0x80ff70, 24, 2.8, 200);
+
+    // 1. Blinding thermal flash dome
+    const flashMat = new THREE.MeshBasicMaterial({
+      color: 0xd8ffba,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const flashDome = new THREE.Mesh(this._geo.dome, flashMat);
+    flashDome.position.set(x, y, z);
+    this.rootGroup.add(flashDome);
+    this.meshEffects.push({
+      mesh: flashDome, mat: flashMat, t: 0, dur: 1.6,
+      onUpdate: (p, m, mt) => {
+        const r = 3 + Math.pow(p, 0.55) * 28;
+        m.scale.set(r, r * 0.8, r);
+        mt.opacity = Math.pow(1 - p, 1.6) * 0.9;
+      },
+    });
+
+    // 2. Towering animated mushroom stem column
+    const stemMat = new THREE.MeshStandardMaterial({
+      color: 0x3a2a1e,
+      emissive: 0x62ff42,
+      emissiveIntensity: 1.6,
+      roughness: 0.9,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const stem = new THREE.Mesh(this._geo.column, stemMat);
+    stem.position.set(x, y + 1, z);
+    this.rootGroup.add(stem);
+    this.meshEffects.push({
+      mesh: stem, mat: stemMat, t: 0, dur: 8.5,
+      onUpdate: (p, m, mt) => {
+        const h = lerp(3, 34, clamp(p * 2.2, 0, 1));
+        const w = lerp(2.8, 5.2, clamp(p * 1.4, 0, 1));
+        m.scale.set(w, h, w);
+        m.position.y = y + h * 0.5;
+        mt.emissiveIntensity = Math.max(0.15, (1 - p) * 2.1);
+        mt.opacity = p > 0.65 ? (1 - (p - 0.65) / 0.35) * 0.9 : 0.9;
+      },
+    });
+
+    // 3. Multi-Ring Towering Mushroom Cap (3 stacked expanding toroidal rings!)
+    const capColors = [0xff6a1c, 0x44ff58, 0x2c2420];
+    for (let i = 0; i < 3; i++) {
+      const capMat = new THREE.MeshStandardMaterial({
+        color: capColors[i],
+        emissive: i === 2 ? 0xff4810 : capColors[i],
+        emissiveIntensity: i === 2 ? 0.85 : 1.7,
+        roughness: 0.85,
+        transparent: true,
+        opacity: 0.9,
+      });
+      const cap = new THREE.Mesh(this._geo.torusCloud, capMat);
+      cap.rotation.x = Math.PI / 2;
+      cap.position.set(x, y + 4, z);
+      this.rootGroup.add(cap);
+      const yMax = 24 + i * 5.2;
+      const rMax = 11.5 + (2 - i) * 3.2;
+      this.meshEffects.push({
+        mesh: cap, mat: capMat, t: 0, dur: 9.2,
+        onUpdate: (p, m, mt) => {
+          const rise = clamp(p * 2.0, 0, 1);
+          const easeRise = 1 - Math.pow(1 - rise, 2.4);
+          m.position.y = y + lerp(3.5, yMax, easeRise);
+          const rad = lerp(2.2, rMax, Math.pow(p, 0.55));
+          m.scale.set(rad, rad, rad * 0.72);
+          m.rotation.z = p * (i % 2 === 0 ? 1.4 : -1.1);
+          mt.emissiveIntensity = Math.max(0.1, (1 - p) * 2.0);
+          mt.opacity = p > 0.62 ? (1 - (p - 0.62) / 0.38) * 0.9 : 0.9;
+        },
+      });
+    }
+
+    // 4. Massive Shockwave Rings & Fireballs
+    for (let i = 0; i < 3; i++) {
+      this.particles.push({
+        additive: true,
+        x, y: y + 0.5 + i * 0.4, z, vx: 0, vy: 0, vz: 0,
+        sx0: 5, sx1: 62 + i * 16, sy0: 5, sy1: 62 + i * 16,
+        rot: 0, vrot: 0, seed: i,
+        r: i === 0 ? 0.55 : 1.0, g: i === 0 ? 1.0 : 0.55, b: 0.22, a: 0.95,
+        kind: 2, p1: 0.12, p2: 0.4, flat: 1,
+        t: -i * 0.16, dur: 1.9, drag: 0, grav: 0,
+      });
+    }
+    this.spawnExplosion(x, y + 1.5, z, 5.5, 'fire');
+    this.spawnExplosion(x, y + 4.5, z, 4.2, 'greenTib');
+
+    // 5. Lingering Radioactive Green Ground Glow (16s fallout!)
+    this.nukeFallouts.push({ x, y, z, t: 0, dur: 16.0, sporeT: 0 });
+  }
+
+  // --------------------------------------------------------------------------
+  // Support Powers (Radar Scan, Drop Pods, Orca Airstrike, Catalyst, Cloak, Vapor)
+  // --------------------------------------------------------------------------
+  _onPowerActivated(ev) {
+    const { powerId, x = 0, z = 0 } = ev;
+    const y = ev.y ?? 0;
+
+    if (powerId === 'gdi_scan') {
+      this.radarScans.push({ x, y, z, radius: 26, t: 0, dur: 15.0 });
+      this.spawnCallout(x, y + 4, z, 'RADAR SCAN', '#4cc3ff');
+    } else if (powerId === 'gdi_droppods') {
+      // 3 orbital drop pods streaking down with blazing re-entry fire trails
+      for (let i = 0; i < 3; i++) {
+        const a = (i / 3) * Math.PI * 2 + 0.4;
+        const ox = x + Math.cos(a) * 3.8;
+        const oz = z + Math.sin(a) * 3.8;
+        const mat = new THREE.MeshStandardMaterial({
+          color: 0xc29b4d,
+          emissive: 0xff6e18,
+          emissiveIntensity: 1.8,
+          roughness: 0.4,
+          metalness: 0.65,
+        });
+        const pod = new THREE.Mesh(this._geo.dropPod, mat);
+        pod.position.set(ox - 18, y + 115, oz - 14);
+        this.rootGroup.add(pod);
+        this.dropPods.push({
+          sx: ox - 20, sy: y + 115, sz: oz - 16,
+          ex: ox, ey: y + 0.6, ez: oz,
+          mesh: pod, mat,
+          t: -i * 0.22, dur: 1.15, trailT: 0,
+        });
+      }
+      this.spawnCallout(x, y + 5, z, 'ZONE DROP PODS', '#ffd858');
+    } else if (powerId === 'gdi_orca') {
+      // 2 Orcas streaking overhead launching a salvo of smoky missiles!
+      for (let i = 0; i < 2; i++) {
+        const g = this._makeFlybyCraft(true);
+        const side = i === 0 ? -4.5 : 4.5;
+        this.rootGroup.add(g);
+        this.flybys.push({
+          kind: 'orca',
+          mesh: g,
+          sx: x - 65, sy: y + 18, sz: z - 45 + side,
+          ex: x + 65, ey: y + 18, ez: z + 45 + side,
+          tx: x + (i === 0 ? -2.5 : 2.5), ty: y + 0.6, tz: z + side * 0.4,
+          t: -i * 0.25, dur: 2.3, firedCount: 0,
+        });
+      }
+      this.spawnCallout(x, y + 5, z, 'ORCA AIRSTRIKE', '#f2b830');
+    } else if (powerId === 'nod_catalyst') {
+      // Massive emerald green Catalyst shockwave + Tiberium plasma blasts!
+      this._addShake(1.6);
+      this.spawnExplosion(x, y + 1.0, z, 4.4, 'greenTib');
+      this.particles.push({
+        additive: true,
+        x, y: y + 0.45, z, vx: 0, vy: 0, vz: 0,
+        sx0: 2.5, sx1: 38, sy0: 2.5, sy1: 38,
+        rot: 0, vrot: 0, seed: 3,
+        r: 0.2, g: 1.0, b: 0.45, a: 0.96,
+        kind: 2, p1: 0.11, p2: 0.55, flat: 1,
+        t: 0, dur: 1.35, drag: 0, grav: 0,
+      });
+      this.spawnCallout(x, y + 5, z, 'CATALYST DETONATION', '#44ff78');
+    } else if (powerId === 'nod_cloak') {
+      // Crimson electromagnetic stealth dome + shimmer rings
+      this._flashLight(x, y + 3, z, 0xff2c44, 7, 1.1, 36);
+      const domeMat = new THREE.MeshBasicMaterial({
+        color: 0xff2c4c,
+        transparent: true,
+        opacity: 0.52,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const dome = new THREE.Mesh(this._geo.dome, domeMat);
+      dome.position.set(x, y, z);
+      this.rootGroup.add(dome);
+      this.meshEffects.push({
+        mesh: dome, mat: domeMat, t: 0, dur: 1.45,
+        onUpdate: (p, m, mt) => {
+          const r = 1.5 + Math.pow(p, 0.55) * 16.5;
+          m.scale.set(r, r * 0.65, r);
+          mt.opacity = (1 - p) * 0.55;
+        },
+      });
+      this.particles.push({
+        additive: true,
+        x, y: y + 0.35, z, vx: 0, vy: 0, vz: 0,
+        sx0: 2, sx1: 34, sy0: 2, sy1: 34,
+        rot: 0, vrot: 0, seed: 4,
+        r: 1.0, g: 0.22, b: 0.34, a: 0.92,
+        kind: 2, p1: 0.1, p2: 0.4, flat: 1,
+        t: 0, dur: 1.2, drag: 0, grav: 0,
+      });
+      this.spawnCallout(x, y + 5, z, 'CLOAKING FIELD', '#ff4252');
+    } else if (powerId === 'nod_vapor') {
+      // Stealth Bomber flyby + colossal thermobaric Vapor Bomb fireball dome!
+      const g = this._makeFlybyCraft(false);
+      this.rootGroup.add(g);
+      this.flybys.push({
+        kind: 'vapor',
+        mesh: g,
+        sx: x + 65, sy: y + 20, sz: z - 55,
+        ex: x - 65, ey: y + 20, ez: z + 55,
+        tx: x, ty: y + 0.6, tz: z,
+        t: 0, dur: 2.2, firedCount: 0,
+      });
+      this.spawnCallout(x, y + 5, z, 'TIBERIUM VAPOR BOMB', '#ff6038');
+    }
+  }
+
+  _makeFlybyCraft(isGdi) {
+    const g = new THREE.Group();
+    const mat = new THREE.MeshStandardMaterial({
+      color: isGdi ? 0xc29b4d : 0x1a1d24,
+      emissive: isGdi ? 0x1a4468 : 0x480810,
+      emissiveIntensity: 0.9,
+      roughness: 0.35,
+      metalness: 0.72,
+    });
+    const body = new THREE.Mesh(this._geo.orcaBody, mat);
+    body.rotation.x = Math.PI / 2;
+    g.add(body);
+    const wing = new THREE.Mesh(this._geo.orcaWing, mat);
+    wing.scale.set(isGdi ? 1.0 : 1.45, 1, isGdi ? 1.0 : 1.25);
+    g.add(wing);
+    return g;
+  }
+
+  // --------------------------------------------------------------------------
+  // World-Space Floating Callouts (Projected DOM Pool)
+  // --------------------------------------------------------------------------
+  spawnCallout(x, y, z, text, color = '#ffd84d') {
+    if (!this._calloutLayer || !text) return;
+    if (this.callouts.length >= 28) {
+      const oldest = this.callouts.shift();
+      this._releaseCalloutEl(oldest.el);
+    }
+    const el = this._acquireCalloutEl();
+    el.textContent = text;
+    el.style.color = color;
+    el.style.opacity = '1';
+    this.callouts.push({ x, y, z, t: 0, dur: 1.55, el });
+  }
+
+  _acquireCalloutEl() {
+    if (this._calloutPool.length > 0) {
+      const el = this._calloutPool.pop();
+      el.style.display = 'block';
+      return el;
+    }
+    const el = document.createElement('div');
+    el.style.cssText =
+      'position:absolute;left:0;top:0;transform:translate(-50%,-50%);font-size:13px;font-weight:800;' +
+      'letter-spacing:0.8px;white-space:nowrap;text-shadow:0 2px 6px rgba(0,0,0,0.95),0 0 8px rgba(0,0,0,0.85);' +
+      'will-change:transform,opacity;';
+    this._calloutLayer.appendChild(el);
+    return el;
+  }
+
+  _releaseCalloutEl(el) {
+    el.style.display = 'none';
+    this._calloutPool.push(el);
+  }
+
+  _projectToScreen(x, y, z) {
+    if (this.sceneRenderer && typeof this.sceneRenderer.worldToScreen === 'function') {
+      const p = this.sceneRenderer.worldToScreen(x, y, z);
+      if (p) return p;
+    }
+    if (!this.camera) return null;
+    _v3A.set(x, y, z).project(this.camera);
+    if (_v3A.z > 1) return null;
+    const w = window.innerWidth || 1280;
+    const h = window.innerHeight || 720;
+    return {
+      x: (_v3A.x * 0.5 + 0.5) * w,
+      y: (-_v3A.y * 0.5 + 0.5) * h,
+      visible: _v3A.z >= -1 && _v3A.z <= 1,
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // Per-Frame Simulation & Batch Flush (`update(dt, state)`)
+  // --------------------------------------------------------------------------
+  update(dt, state) {
+    const safeDt = Math.min(dt || 0.016, 0.1);
+    this._elapsed += safeDt;
+    const t = this._elapsed;
+
+    this.addBatch.uniforms.uTime.value = t;
+    this.alphaBatch.uniforms.uTime.value = t;
+    this.beamBatch.uniforms.uTime.value = t;
+
+    this.addBatch.reset();
+    this.alphaBatch.reset();
+    this.beamBatch.reset();
+
+    // 1. Render live simulation projectiles (state.projectiles) with smoke contrails!
+    if (state && state.projectiles && state.projectiles.length > 0) {
+      this._hasSimProjectiles = true;
+      this._simProjTrailAccum += safeDt;
+      const emitTrail = this._simProjTrailAccum >= 0.035;
+      if (emitTrail) this._simProjTrailAccum = 0;
+
+      for (const p of state.projectiles) {
+        const px = p.x;
+        const py = p.y ?? 1.2;
+        const pz = p.z;
+        const wpn = p.wpn || 'cannon';
+        const isRocket = wpn === 'rocket' || wpn === 'aa';
+        const isArtillery = wpn === 'artillery' || wpn === 'bomb';
+
+        // Glowing projectile head
+        const sz = isArtillery ? 1.35 : isRocket ? 1.05 : 0.78;
+        this.addBatch.push(
+          px, py, pz, sz, sz, 0, p.id || 1,
+          1.0, isRocket ? 0.72 : 0.85, isRocket ? 0.3 : 0.42, 0.98,
+          0, 0, 0, 0
+        );
+
+        // Short velocity tail streak
+        if (p.vx !== undefined && p.vz !== undefined) {
+          const tailScale = isRocket ? 0.09 : 0.055;
+          this.beamBatch.push(
+            px - (p.vx || 0) * tailScale,
+            py - (p.vy || 0) * tailScale,
+            pz - (p.vz || 0) * tailScale,
+            px, py, pz,
+            1.0, isRocket ? 0.62 : 0.82, 0.28, 0.85,
+            isArtillery ? 0.34 : 0.22, 0.75, 20, 0
+          );
+        }
+
+        // White missile contrail / artillery smoke puffs
+        if (emitTrail && (isRocket || isArtillery)) {
+          this.particles.push({
+            additive: false,
+            x: px, y: py, z: pz,
+            vx: (Math.random() - 0.5) * 0.5, vy: 0.45, vz: (Math.random() - 0.5) * 0.5,
+            sx0: 0.45, sx1: isArtillery ? 2.1 : 1.55,
+            sy0: 0.45, sy1: isArtillery ? 2.1 : 1.55,
+            rot: Math.random() * 6.28, vrot: 1.1, seed: Math.random() * 10,
+            r: 0.86, g: 0.88, b: 0.9, a: 0.48,
+            kind: 1, p1: 0, p2: 0, flat: 0,
+            t: 0, dur: 0.72, drag: 1.5, grav: 0,
+          });
+        }
+      }
+    }
+
+    // 2. Render Obelisk of Light / Sonic Emitter charging orbs on live buildings
+    if (state && state.buildings) {
+      for (const b of state.buildings) {
+        if (b.dead || !b.chargeT || b.chargeT <= 0) continue;
+        const charge = clamp(b.chargeT / 0.9, 0.1, 1.2);
+        const isNod = b.faction === 'nod';
+        const oy = (b.y || 0) + (isNod ? 5.6 : 4.2);
+        const s = 1.2 + charge * 2.4;
+        this.addBatch.push(
+          b.x, oy, b.z, s, s, t * 4, b.id,
+          isNod ? 1.0 : 0.3, isNod ? 0.18 : 0.85, isNod ? 0.24 : 1.0, 0.95,
+          0, 0, 0, 0
+        );
+      }
+    }
+
+    // 3. Update fallback / support-power visual projectiles
+    for (let i = this.visualProjs.length - 1; i >= 0; i--) {
+      const vp = this.visualProjs[i];
+      vp.t += safeDt;
+      const p = clamp(vp.t / vp.dur, 0, 1);
+      const x = lerp(vp.sx, vp.ex, p) + Math.sin(p * Math.PI * 3) * vp.wobble * (1 - p);
+      const z = lerp(vp.sz, vp.ez, p) + Math.cos(p * Math.PI * 3) * vp.wobble * (1 - p);
+      const y = lerp(vp.sy, vp.ey, p) + Math.sin(p * Math.PI) * vp.arc;
+
+      this.addBatch.push(x, y, z, 1.1, 1.1, 0, i, 1.0, 0.78, 0.32, 0.95, 0, 0, 0, 0);
+      vp.trailT -= safeDt;
+      if (vp.trailT <= 0 && (vp.wpn === 'rocket' || vp.wpn === 'artillery' || vp.wpn === 'bomb')) {
+        vp.trailT = 0.032;
+        this.particles.push({
+          additive: false,
+          x, y, z, vx: 0, vy: 0.4, vz: 0,
+          sx0: 0.42, sx1: 1.65, sy0: 0.42, sy1: 1.65,
+          rot: Math.random() * 6.28, vrot: 1, seed: Math.random() * 10,
+          r: 0.86, g: 0.88, b: 0.92, a: 0.46,
+          kind: 1, p1: 0, p2: 0, flat: 0,
+          t: 0, dur: 0.65, drag: 1.4, grav: 0,
+        });
+      }
+      if (vp.t >= vp.dur) {
+        if (vp.onImpact) vp.onImpact();
+        this.visualProjs.splice(i, 1);
+      }
+    }
+
+    // 4. Update Ion Cannon 8 spiraling orbital charge beams
+    for (let i = this.ionCharges.length - 1; i >= 0; i--) {
+      const ic = this.ionCharges[i];
+      ic.t += safeDt;
+      const p = clamp(ic.t / ic.dur, 0, 1);
+      const rad = lerp(24.0, 0.45, Math.pow(p, 1.35));
+      const spin = t * (1.8 + p * 4.5);
+      const groundY = ic.y || this._groundY(state, ic.x, ic.z);
+
+      for (let k = 0; k < 8; k++) {
+        const a = spin + (k / 8) * Math.PI * 2;
+        const bx = ic.x + Math.cos(a) * rad;
+        const bz = ic.z + Math.sin(a) * rad;
+        this.beamBatch.push(
+          bx, groundY + 145, bz,
+          bx, groundY + 0.2, bz,
+          0.32, 0.88, 1.0, 0.72 + p * 0.28,
+          0.65 + p * 0.7, 0.85, 34, k
+        );
+        this.addBatch.push(bx, groundY + 0.4, bz, 2.8, 2.8, 0, k, 0.4, 0.9, 1.0, 0.85, 0, 0, 0, 0);
+      }
+      // Contracting blue targeting ring on ground
+      this.addBatch.push(
+        ic.x, groundY + 0.35, ic.z, rad * 2.1, rad * 2.1, spin, 1,
+        0.32, 0.86, 1.0, 0.9, 2, 0.08, 0.35, 1
+      );
+      if (ic.t >= ic.dur) {
+        this.ionCharges.splice(i, 1);
+      }
+    }
+
+    // 5. Update descending Nuclear Warheads
+    for (let i = this.nukeDescents.length - 1; i >= 0; i--) {
+      const nd = this.nukeDescents[i];
+      nd.t += safeDt;
+      const p = clamp(nd.t / nd.dur, 0, 1);
+      const gy = nd.y || this._groundY(state, nd.x, nd.z);
+      const curY = lerp(gy + 165, gy + 1.0, p * p);
+      nd.mesh.position.set(nd.x, curY, nd.z);
+      nd.mesh.rotation.y += safeDt * 6;
+
+      // Exhaust glow + red warning reticle on ground
+      this.addBatch.push(nd.x, curY + 3.2, nd.z, 4.5, 4.5, 0, 1, 0.35, 1.0, 0.45, 0.95, 0, 0, 0, 0);
+      const warnPulse = 14 + Math.sin(t * 14) * 2.5;
+      this.addBatch.push(nd.x, gy + 0.35, nd.z, warnPulse, warnPulse, t * 2, 2, 1.0, 0.18, 0.22, 0.88, 2, 0.1, 0.3, 1);
+
+      nd.trailT -= safeDt;
+      if (nd.trailT <= 0) {
+        nd.trailT = 0.03;
+        this.particles.push({
+          additive: false,
+          x: nd.x, y: curY + 3.5, z: nd.z,
+          vx: (Math.random() - 0.5) * 1.5, vy: 1.5, vz: (Math.random() - 0.5) * 1.5,
+          sx0: 1.8, sx1: 6.2, sy0: 1.8, sy1: 6.2,
+          rot: Math.random() * 6.28, vrot: 1, seed: Math.random() * 10,
+          r: 0.72, g: 0.82, b: 0.72, a: 0.58,
+          kind: 1, p1: 0, p2: 0, flat: 0,
+          t: 0, dur: 1.4, drag: 1.1, grav: 0,
+        });
+      }
+      if (nd.t >= nd.dur) {
+        this.rootGroup.remove(nd.mesh);
+        nd.mesh.material.dispose();
+        this.nukeDescents.splice(i, 1);
+      }
+    }
+
+    // 6. Update lingering Nuclear Fallout radioactive green ground glow
+    for (let i = this.nukeFallouts.length - 1; i >= 0; i--) {
+      const nf = this.nukeFallouts[i];
+      nf.t += safeDt;
+      const fade = clamp(1 - nf.t / nf.dur, 0, 1);
+      const gy = nf.y || this._groundY(state, nf.x, nf.z);
+      const pulse = 26 + Math.sin(t * 3.2 + i) * 3.0;
+      this.addBatch.push(
+        nf.x, gy + 0.32, nf.z, pulse, pulse, t * 0.25, i,
+        0.18, 1.0, 0.36, 0.42 * fade, 0, 0, 0, 1
+      );
+      nf.sporeT -= safeDt;
+      if (nf.sporeT <= 0 && fade > 0.1) {
+        nf.sporeT = 0.16;
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.random() * 11;
+        this.particles.push({
+          additive: true,
+          x: nf.x + Math.cos(a) * r, y: gy + 0.4, z: nf.z + Math.sin(a) * r,
+          vx: (Math.random() - 0.5) * 0.8, vy: 1.8 + Math.random() * 1.8, vz: (Math.random() - 0.5) * 0.8,
+          sx0: 0.7, sx1: 1.8, sy0: 0.7, sy1: 1.8,
+          rot: 0, vrot: 0, seed: Math.random() * 10,
+          r: 0.28, g: 1.0, b: 0.44, a: 0.55 * fade,
+          kind: 0, p1: 0, p2: 0, flat: 0,
+          t: 0, dur: 1.5, drag: 0.3, grav: 0,
+        });
+      }
+      if (nf.t >= nf.dur) this.nukeFallouts.splice(i, 1);
+    }
+
+    // 7. Update Radar Scans (sweeping blue ground radar ring)
+    for (let i = this.radarScans.length - 1; i >= 0; i--) {
+      const rs = this.radarScans[i];
+      rs.t += safeDt;
+      const fade = rs.t > rs.dur - 1.5 ? clamp((rs.dur - rs.t) / 1.5, 0, 1) : 1;
+      const gy = rs.y || this._groundY(state, rs.x, rs.z);
+      const diam = rs.radius * 2.0;
+      this.addBatch.push(
+        rs.x, gy + 0.42, rs.z, diam, diam, 0, i,
+        0.28, 0.82, 1.0, 0.78 * fade, 4, 0, 0, 1
+      );
+      if (rs.t >= rs.dur) this.radarScans.splice(i, 1);
+    }
+
+    // 8. Update Orbital Zone Drop Pods
+    for (let i = this.dropPods.length - 1; i >= 0; i--) {
+      const dp = this.dropPods[i];
+      dp.t += safeDt;
+      if (dp.t < 0) {
+        dp.mesh.visible = false;
+        continue;
+      }
+      dp.mesh.visible = true;
+      const p = clamp(dp.t / dp.dur, 0, 1);
+      const e = p * p;
+      const px = lerp(dp.sx, dp.ex, e);
+      const py = lerp(dp.sy, dp.ey, e);
+      const pz = lerp(dp.sz, dp.ez, e);
+      dp.mesh.position.set(px, py, pz);
+      dp.mesh.lookAt(dp.ex, dp.ey, dp.ez);
+      // Re-entry fire aura
+      this.addBatch.push(px, py + 0.5, pz, 3.4, 3.4, t * 5, i, 1.0, 0.56, 0.16, 0.92, 1, 1, 0, 0);
+      dp.trailT -= safeDt;
+      if (dp.trailT <= 0) {
+        dp.trailT = 0.028;
+        this.particles.push({
+          additive: true,
+          x: px, y: py + 0.6, z: pz,
+          vx: (Math.random() - 0.5) * 1.2, vy: 2.0, vz: (Math.random() - 0.5) * 1.2,
+          sx0: 1.4, sx1: 3.4, sy0: 1.4, sy1: 3.4,
+          rot: Math.random() * 6, vrot: 2, seed: Math.random() * 10,
+          r: 1.0, g: 0.48, b: 0.12, a: 0.85,
+          kind: 1, p1: 1, p2: 0, flat: 0,
+          t: 0, dur: 0.55, drag: 1.5, grav: 0,
+        });
+      }
+      if (dp.t >= dp.dur) {
+        this.spawnExplosion(dp.ex, dp.ey, dp.ez, 1.8, 'fire');
+        this._addShake(0.45);
+        this.rootGroup.remove(dp.mesh);
+        dp.mat.dispose();
+        this.dropPods.splice(i, 1);
+      }
+    }
+
+    // 9. Update Support Power Flybys (Orca Airstrike & Nod Vapor Bomber)
+    for (let i = this.flybys.length - 1; i >= 0; i--) {
+      const fb = this.flybys[i];
+      fb.t += safeDt;
+      if (fb.t < 0) {
+        fb.mesh.visible = false;
+        continue;
+      }
+      fb.mesh.visible = true;
+      const p = clamp(fb.t / fb.dur, 0, 1);
+      const px = lerp(fb.sx, fb.ex, p);
+      const py = lerp(fb.sy, fb.ey, p);
+      const pz = lerp(fb.sz, fb.ez, p);
+      fb.mesh.position.set(px, py, pz);
+      fb.mesh.lookAt(fb.ex, fb.ey, fb.ez);
+
+      if (fb.kind === 'orca' && p >= 0.32 && p <= 0.58 && fb.firedCount < 4) {
+        const expected = Math.floor(((p - 0.32) / 0.26) * 4) + 1;
+        while (fb.firedCount < expected && fb.firedCount < 4) {
+          fb.firedCount++;
+          const rx = fb.tx + (Math.random() - 0.5) * 8;
+          const rz = fb.tz + (Math.random() - 0.5) * 8;
+          this.visualProjs.push({
+            wpn: 'rocket', sx: px, sy: py - 0.8, sz: pz,
+            ex: rx, ey: fb.ty, ez: rz, arc: 0.5, wobble: 0.6,
+            t: 0, dur: 0.36, trailT: 0,
+            onImpact: () => this.spawnExplosion(rx, fb.ty, rz, 1.9, 'fire'),
+          });
+        }
+      } else if (fb.kind === 'vapor' && p >= 0.44 && fb.firedCount === 0) {
+        fb.firedCount = 1;
+        this.visualProjs.push({
+          wpn: 'bomb', sx: px, sy: py - 1.0, sz: pz,
+          ex: fb.tx, ey: fb.ty, ez: fb.tz, arc: 0.4, wobble: 0,
+          t: 0, dur: 0.52, trailT: 0,
+          onImpact: () => {
+            this._addShake(2.0);
+            this.spawnExplosion(fb.tx, fb.ty + 1.0, fb.tz, 4.8, 'vapor');
+            this.spawnExplosion(fb.tx, fb.ty + 2.5, fb.tz, 3.6, 'greenTib');
+            const dMat = new THREE.MeshBasicMaterial({
+              color: 0xff6220, transparent: true, opacity: 0.78,
+              blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+            });
+            const d = new THREE.Mesh(this._geo.dome, dMat);
+            d.position.set(fb.tx, fb.ty, fb.tz);
+            this.rootGroup.add(d);
+            this.meshEffects.push({
+              mesh: d, mat: dMat, t: 0, dur: 1.5,
+              onUpdate: (q, m, mt) => {
+                const rad = 2 + Math.pow(q, 0.55) * 18;
+                m.scale.set(rad, rad * 0.75, rad);
+                mt.opacity = (1 - q) * 0.78;
+              },
+            });
+          },
+        });
+      }
+
+      if (fb.t >= fb.dur) {
+        this.rootGroup.remove(fb.mesh);
+        fb.mesh.traverse((o) => { if (o.material && o.material.dispose) o.material.dispose(); });
+        this.flybys.splice(i, 1);
+      }
+    }
+
+    // 10. Update timed 3D mesh effects (rail rings, sonic arcs, shock domes, mushroom clouds)
+    for (let i = this.meshEffects.length - 1; i >= 0; i--) {
+      const fx = this.meshEffects[i];
+      fx.t += safeDt;
+      const p = fx.t / fx.dur;
+      if (p >= 1) {
+        this.rootGroup.remove(fx.mesh);
+        if (fx.mat && fx.mat.dispose) fx.mat.dispose();
+        this.meshEffects.splice(i, 1);
+      } else {
+        fx.onUpdate(p, fx.mesh, fx.mat);
+      }
+    }
+
+    // 11. Update timed energy beams
+    for (let i = this.beams.length - 1; i >= 0; i--) {
+      const bm = this.beams[i];
+      bm.t += safeDt;
+      if (bm.t >= bm.dur) {
+        this.beams.splice(i, 1);
+        continue;
+      }
+      const p = bm.t / bm.dur;
+      const fade = 1 - p * p;
+      this.beamBatch.push(
+        bm.sx, bm.sy, bm.sz, bm.ex, bm.ey, bm.ez,
+        bm.r, bm.g, bm.b, bm.a * fade,
+        bm.width * (0.45 + 0.55 * (1 - p)),
+        bm.coreWhite, bm.pulseFreq, bm.seed
+      );
+    }
+
+    // 12. Update dynamic billboard & ring particles
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const pt = this.particles[i];
+      pt.t += safeDt;
+      if (pt.t < 0) continue;
+      if (pt.t >= pt.dur) {
+        this.particles.splice(i, 1);
+        continue;
+      }
+      const p = pt.t / pt.dur;
+      if (pt.drag) {
+        const d = Math.exp(-pt.drag * safeDt);
+        pt.vx *= d;
+        pt.vy *= d;
+        pt.vz *= d;
+      }
+      if (pt.grav) pt.vy -= pt.grav * safeDt;
+      pt.x += pt.vx * safeDt;
+      pt.y += pt.vy * safeDt;
+      pt.z += pt.vz * safeDt;
+      pt.rot += pt.vrot * safeDt;
+
+      const sx = lerp(pt.sx0, pt.sx1, Math.pow(p, 0.72));
+      const sy = lerp(pt.sy0, pt.sy1, Math.pow(p, 0.72));
+      const alpha = pt.a * (p < 0.12 ? p / 0.12 : Math.pow(1 - (p - 0.12) / 0.88, 1.35));
+
+      const batch = pt.additive ? this.addBatch : this.alphaBatch;
+      batch.push(
+        pt.x, pt.y, pt.z, sx, sy, pt.rot, pt.seed,
+        pt.r, pt.g, pt.b, alpha,
+        pt.kind, pt.p1, pt.p2, pt.flat
+      );
+    }
+
+    // 13. Update 3D flying debris shards
+    let dCount = 0;
+    for (let i = this.debris.length - 1; i >= 0; i--) {
+      const d = this.debris[i];
+      d.t += safeDt;
+      if (d.t >= d.dur) {
+        this.debris.splice(i, 1);
+        continue;
+      }
+      d.vy -= 22.0 * safeDt;
+      d.x += d.vx * safeDt;
+      d.y += d.vy * safeDt;
+      d.z += d.vz * safeDt;
+      const gy = this._groundY(state, d.x, d.z) + 0.18;
+      if (d.y < gy) {
+        d.y = gy;
+        d.vy = Math.abs(d.vy) * 0.36;
+        d.vx *= 0.62;
+        d.vz *= 0.62;
+      }
+      d.rx += d.vrx * safeDt;
+      d.ry += d.vry * safeDt;
+      d.rz += d.vrz * safeDt;
+
+      const p = d.t / d.dur;
+      const s = d.scale * (p > 0.75 ? (1 - p) / 0.25 : 1);
+      _v3A.set(d.x, d.y, d.z);
+      _quat.setFromEuler(new THREE.Euler(d.rx, d.ry, d.rz));
+      _scale.setScalar(s);
+      _mat4.compose(_v3A, _quat, _scale);
+      _mat4.toArray(this.debrisMesh.instanceMatrix.array, dCount * 16);
+
+      const cool = 1 - p * 0.75;
+      const ic = this.debrisMesh.instanceColor.array;
+      ic[dCount * 3] = d.r * cool + 0.14;
+      ic[dCount * 3 + 1] = d.g * cool * cool + 0.12;
+      ic[dCount * 3 + 2] = d.b * cool * cool + 0.12;
+      dCount++;
+    }
+    this.debrisMesh.count = dCount;
+    this.debrisMesh.visible = dCount > 0;
+    if (dCount > 0) {
+      this.debrisMesh.instanceMatrix.needsUpdate = true;
+      this.debrisMesh.instanceColor.needsUpdate = true;
+    }
+
+    // 14. Flush GPU instanced batches
+    this.addBatch.flush();
+    this.alphaBatch.flush();
+    this.beamBatch.flush();
+
+    // 15. Update projected world-space floating callouts
+    for (let i = this.callouts.length - 1; i >= 0; i--) {
+      const c = this.callouts[i];
+      c.t += safeDt;
+      if (c.t >= c.dur) {
+        this._releaseCalloutEl(c.el);
+        this.callouts.splice(i, 1);
+        continue;
+      }
+      const p = c.t / c.dur;
+      const proj = this._projectToScreen(c.x, c.y + p * 3.4, c.z);
+      if (!proj || proj.visible === false) {
+        c.el.style.opacity = '0';
+      } else {
+        c.el.style.transform = `translate3d(${proj.x.toFixed(1)}px, ${proj.y.toFixed(1)}px, 0) translate(-50%, -50%)`;
+        c.el.style.opacity = String(p > 0.65 ? clamp((1 - p) / 0.35, 0, 1) : 1);
+      }
+    }
+  }
+
+  clearAll() {
+    this.particles.length = 0;
+    this.beams.length = 0;
+    this.debris.length = 0;
+    this.visualProjs.length = 0;
+    this.radarScans.length = 0;
+    this.nukeFallouts.length = 0;
+    this.ionCharges.length = 0;
+    for (const fx of this.meshEffects) {
+      this.rootGroup.remove(fx.mesh);
+      if (fx.mat && fx.mat.dispose) fx.mat.dispose();
+    }
+    this.meshEffects.length = 0;
+    for (const nd of this.nukeDescents) {
+      this.rootGroup.remove(nd.mesh);
+      if (nd.mesh.material && nd.mesh.material.dispose) nd.mesh.material.dispose();
+    }
+    this.nukeDescents.length = 0;
+    for (const dp of this.dropPods) {
+      this.rootGroup.remove(dp.mesh);
+      if (dp.mat && dp.mat.dispose) dp.mat.dispose();
+    }
+    this.dropPods.length = 0;
+    for (const fb of this.flybys) {
+      this.rootGroup.remove(fb.mesh);
+    }
+    this.flybys.length = 0;
+    for (const c of this.callouts) this._releaseCalloutEl(c.el);
+    this.callouts.length = 0;
+    this._hasSimProjectiles = false;
+  }
+
+  dispose() {
+    for (const unsub of this._unsubs) unsub();
+    this._unsubs = [];
+    this.clearAll();
+    this.addBatch.dispose();
+    this.alphaBatch.dispose();
+    this.beamBatch.dispose();
+    this.debrisGeo.dispose();
+    this.debrisMat.dispose();
+    for (const g of Object.values(this._geo)) g.dispose();
+    this.scene.remove(this.rootGroup);
+    if (this._calloutLayer && this._calloutLayer.parentElement) {
+      this._calloutLayer.parentElement.removeChild(this._calloutLayer);
+    }
+    this._calloutLayer = null;
+    this._calloutPool.length = 0;
+  }
+}
