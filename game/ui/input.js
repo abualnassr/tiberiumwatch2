@@ -13,8 +13,35 @@ const EDGE_SCROLL_MARGIN = 10;
 const EDGE_SCROLL_SPEED = 520; // CSS px/sec
 const KEY_PAN_SPEED = 780;     // CSS px/sec
 const KEY_ORBIT_SPEED = 1.65;  // rad/sec
+const SETTINGS_STORAGE_KEY = 'tw2_settings_v1';
+const DEFAULT_SETTINGS = { edgeScroll: true, panSpeed: 1.0 };
 
 const COMMANDEER_TYPES = new Set(['nod_flame', 'nod_stealth', 'nod_bike']);
+
+function loadStoredSettings() {
+  const out = { ...DEFAULT_SETTINGS };
+  if (typeof localStorage === 'undefined') return out;
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return out;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      if (typeof parsed.edgeScroll === 'boolean') out.edgeScroll = parsed.edgeScroll;
+      if (Number.isFinite(Number(parsed.panSpeed))) out.panSpeed = clamp(Number(parsed.panSpeed), 0.4, 2.2);
+    }
+  } catch (_err) {}
+  return out;
+}
+
+function saveStoredSettings(settings) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({
+      edgeScroll: !!settings.edgeScroll,
+      panSpeed: clamp(Number(settings.panSpeed ?? DEFAULT_SETTINGS.panSpeed), 0.4, 2.2),
+    }));
+  } catch (_err) {}
+}
 
 export class InputController {
   constructor(canvas, state, sim, sceneRenderer, hud, bus) {
@@ -24,6 +51,8 @@ export class InputController {
     this.sceneRenderer = sceneRenderer;
     this.hud = hud;
     this.bus = bus;
+
+    this.settings = loadStoredSettings();
 
     this.keys = new Set();
     this.ctrlHeld = false;
@@ -46,6 +75,7 @@ export class InputController {
     // Touch states
     this._touches = new Map();
     this._touchTap = null;
+    this._touchBox = null;
     this._pinchDist = 0;
     this._pinchMid = null;
 
@@ -58,6 +88,25 @@ export class InputController {
   // --------------------------------------------------------------------------
   // PUBLIC API
   // --------------------------------------------------------------------------
+  applySettings(opts = {}) {
+    if (!opts || typeof opts !== 'object') return this.getSettings();
+    if (typeof opts.edgeScroll === 'boolean') {
+      this.settings.edgeScroll = opts.edgeScroll;
+    }
+    if (opts.panSpeed !== undefined && Number.isFinite(Number(opts.panSpeed))) {
+      this.settings.panSpeed = clamp(Number(opts.panSpeed), 0.4, 2.2);
+    }
+    saveStoredSettings(this.settings);
+    return this.getSettings();
+  }
+
+  getSettings() {
+    return {
+      edgeScroll: !!this.settings.edgeScroll,
+      panSpeed: this.settings.panSpeed,
+    };
+  }
+
   getOverlayState() {
     return {
       hoverWorld: this._hoverWorld ? { ...this._hoverWorld } : null,
@@ -75,6 +124,7 @@ export class InputController {
 
     const safeDt = Math.min(dt || 0.016, 0.1);
     const hasSelUnits = this._selectedPlayerUnitIds().length > 0;
+    const panMult = clamp(Number(this.settings?.panSpeed ?? 1.0), 0.4, 2.2);
 
     // 1. Keyboard panning (Arrows always pan; WASD pans freely, with A/S guarded when units selected)
     let panX = 0;
@@ -84,8 +134,10 @@ export class InputController {
     if (this.keys.has('ArrowUp') || this.keys.has('KeyW')) panY -= 1;
     if (this.keys.has('ArrowDown') || (!hasSelUnits && this.keys.has('KeyS'))) panY += 1;
 
-    // 2. Gentle edge-scrolling when pointer is near viewport edges (not while dragging marquee/pan)
+    // 2. Gentle edge-scrolling when pointer is near viewport edges (configurable via settings.edgeScroll)
+    let isEdgePan = false;
     if (
+      this.settings.edgeScroll &&
       panX === 0 &&
       panY === 0 &&
       this.mouseScreen.inside &&
@@ -99,11 +151,12 @@ export class InputController {
       else if (this.mouseScreen.x >= vw - EDGE_SCROLL_MARGIN) panX += 0.7;
       if (this.mouseScreen.y <= EDGE_SCROLL_MARGIN) panY -= 0.7;
       else if (this.mouseScreen.y >= vh - EDGE_SCROLL_MARGIN) panY += 0.7;
+      if (panX !== 0 || panY !== 0) isEdgePan = true;
     }
 
     if (panX !== 0 || panY !== 0) {
       const len = Math.hypot(panX, panY);
-      const speed = (Math.abs(panX) < 0.8 && Math.abs(panY) < 0.8) ? EDGE_SCROLL_SPEED : KEY_PAN_SPEED;
+      const speed = (isEdgePan ? EDGE_SCROLL_SPEED : KEY_PAN_SPEED) * panMult;
       this.sceneRenderer?.pan?.((panX / len) * speed * safeDt, (panY / len) * speed * safeDt);
     }
 
@@ -390,6 +443,7 @@ export class InputController {
           this.sim?.commandMove?.(unitIds, fd.x, fd.z, {
             desiredYaw: fd.yaw,
           });
+          this._emitBark(unitIds, 'move');
         }
         return;
       }
@@ -423,7 +477,7 @@ export class InputController {
   }
 
   // --------------------------------------------------------------------------
-  // TOUCH SUPPORT (Tap Select/Command, 1-Finger Pan, 2-Finger Pinch Zoom)
+  // TOUCH SUPPORT (Tap Select/Command, Touch Box-Select, 1-Finger Pan, Pinch)
   // --------------------------------------------------------------------------
   _onTouchStart(e) {
     if (this.state.phase !== 'play') return;
@@ -435,6 +489,21 @@ export class InputController {
 
     if (this._touches.size === 1) {
       const t = e.touches[0];
+      if (this.state.commandMode === 'boxSelect') {
+        const { sx, sy } = this._canvasCoords(t.clientX, t.clientY);
+        this._touchBox = {
+          id: t.identifier,
+          startClientX: t.clientX,
+          startClientY: t.clientY,
+          startX: sx,
+          startY: sy,
+          curX: sx,
+          curY: sy,
+          active: false,
+        };
+        this._touchTap = null;
+        return;
+      }
       this._touchTap = {
         id: t.identifier,
         startX: t.clientX,
@@ -445,6 +514,10 @@ export class InputController {
       };
     } else if (this._touches.size === 2) {
       this._touchTap = null;
+      if (this._touchBox) {
+        this._touchBox = null;
+        this._hideMarquee();
+      }
       const pts = Array.from(this._touches.values());
       this._pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       this._pinchMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
@@ -459,6 +532,21 @@ export class InputController {
       if (this._touches.has(t.identifier)) {
         this._touches.set(t.identifier, { x: t.clientX, y: t.clientY });
       }
+    }
+
+    if (this._touches.size === 1 && this._touchBox) {
+      const pt = this._touches.get(this._touchBox.id);
+      if (!pt) return;
+      const { sx, sy } = this._canvasCoords(pt.x, pt.y);
+      this._touchBox.curX = sx;
+      this._touchBox.curY = sy;
+      if (!this._touchBox.active && Math.hypot(pt.x - this._touchBox.startClientX, pt.y - this._touchBox.startClientY) >= MARQUEE_DRAG_PX) {
+        this._touchBox.active = true;
+      }
+      if (this._touchBox.active) {
+        this._updateMarqueeBox(this._touchBox.startClientX, this._touchBox.startClientY, pt.x, pt.y);
+      }
+      return;
     }
 
     if (this._touches.size === 1 && this._touchTap) {
@@ -495,12 +583,23 @@ export class InputController {
     if (this.state.phase !== 'play') return;
     for (const t of e.changedTouches) {
       this._touches.delete(t.identifier);
+      if (this._touchBox && this._touchBox.id === t.identifier) {
+        const tb = this._touchBox;
+        this._touchBox = null;
+        this._hideMarquee();
+        const { sx, sy } = this._canvasCoords(t.clientX, t.clientY);
+        if (tb.active) {
+          this._selectUnitsInBox(tb.startX, tb.startY, sx, sy, false);
+        }
+        this.state.commandMode = null;
+        continue;
+      }
       if (this._touchTap && this._touchTap.id === t.identifier && !this._touchTap.moved) {
         const { sx, sy } = this._canvasCoords(t.clientX, t.clientY);
         const world = this._screenToWorld(sx, sy);
         if (this.state.placingBuilding) {
           this._tryPlaceBuilding(world);
-        } else if (this.state.commandMode) {
+        } else if (this.state.commandMode && this.state.commandMode !== 'boxSelect') {
           this._executeCommandMode(sx, sy, world);
         } else {
           // Tap behaves like smart Classic click on touchscreens!
@@ -510,6 +609,7 @@ export class InputController {
     }
     if (this._touches.size === 0) {
       this._touchTap = null;
+      this._touchBox = null;
       this._pinchDist = 0;
       this._pinchMid = null;
     }
@@ -530,8 +630,12 @@ export class InputController {
     const teamId = this.state.playerTeam;
     const unitIds = this._selectedPlayerUnitIds();
 
-    // Esc: cancel placement -> cancel commandMode -> clear selection
+    // Esc: close settings modal -> cancel placement -> cancel commandMode -> clear selection
     if (e.code === 'Escape') {
+      if (this.hud?.isSettingsOpen?.()) {
+        this.hud.toggleSettings(false);
+        return;
+      }
       if (this.state.placingBuilding) {
         this.state.placingBuilding = null;
       } else if (this.state.commandMode) {
@@ -596,6 +700,7 @@ export class InputController {
     // X: Scatter
     if (e.code === 'KeyX' && unitIds.length > 0) {
       this.sim?.commandScatter?.(unitIds);
+      this._emitBark(unitIds, 'move');
       return;
     }
 
@@ -780,6 +885,35 @@ export class InputController {
   _setSelection(ids) {
     this.state.selection = ids;
     this.bus?.emit?.('ui:selectionChanged', { ids });
+    if (Array.isArray(ids) && ids.length > 0) {
+      this._emitBark(ids, 'select');
+    }
+  }
+
+  _emitBark(unitsOrIds, action) {
+    if (!this.bus?.emit || !unitsOrIds || unitsOrIds.length === 0) return;
+    const teamId = this.state.playerTeam;
+    let lead = null;
+    for (const item of unitsOrIds) {
+      if (item && typeof item === 'object') {
+        if (!item.dead && item.team === teamId) {
+          lead = item;
+          break;
+        }
+      } else {
+        const u = this.state.units.find((x) => x.id === item && !x.dead && x.team === teamId);
+        if (u) {
+          lead = u;
+          break;
+        }
+      }
+    }
+    if (!lead) return;
+    this.bus.emit('unit:bark', {
+      faction: lead.faction,
+      unitType: lead.type,
+      action,
+    });
   }
 
   // --------------------------------------------------------------------------
@@ -839,6 +973,7 @@ export class InputController {
           attackMove: isAM,
           reverse: !isAM,
         });
+        this._emitBark(unitIds, isAM ? 'attack' : 'move');
       }
       this.state.commandMode = null;
       return;
@@ -866,10 +1001,12 @@ export class InputController {
             id: pick.entity.id,
             kind: 'unit',
           });
+          this._emitBark(unitIds, 'ability');
           this.state.commandMode = null;
         }
       } else if (world) {
         this.sim?.triggerUnitAbility?.(unitIds, ab, { x: world.x, z: world.z });
+        this._emitBark(unitIds, 'ability');
         this.bus?.emit?.('ui:commandMarker', { x: world.x, z: world.z, kind: 'move' });
         this.state.commandMode = null;
       }
@@ -886,8 +1023,10 @@ export class InputController {
     const pick = this.pickEntityAt(sx, sy, world);
     if (pick && (pick.kind === 'unit' || pick.kind === 'building' || pick.kind === 'bridge' || pick.kind === 'garrison')) {
       this.sim?.commandAttack?.(unitIds, { id: pick.entity.id, kind: pick.kind });
+      this._emitBark(unitIds, 'attack');
     } else if (world) {
       this.sim?.commandForceFire?.(unitIds, world.x, world.z);
+      this._emitBark(unitIds, 'attack');
     }
   }
 
@@ -1007,6 +1146,7 @@ export class InputController {
     if (!action || action.kind === 'move') {
       if (!world) return;
       this.sim?.commandMove?.(allIds, world.x, world.z, {});
+      this._emitBark(units, 'move');
       return;
     }
 
@@ -1015,6 +1155,7 @@ export class InputController {
 
     if (action.kind === 'attack') {
       this.sim?.commandAttack?.(allIds, { id: ent.id, kind: action.targetKind });
+      this._emitBark(units, 'attack');
     } else if (action.kind === 'capture' || action.kind === 'repairBridge' || action.kind === 'repairBldg') {
       const engIds = units.filter((u) => u.spec?.engineer).map((u) => u.id);
       const otherIds = units.filter((u) => !u.spec?.engineer).map((u) => u.id);
@@ -1028,10 +1169,12 @@ export class InputController {
           this.sim?.commandMove?.(otherIds, ent.x, ent.z, {});
         }
       }
+      this._emitBark(engIds.length > 0 ? engIds : units, action.kind === 'capture' ? 'attack' : 'move');
     } else if (action.kind === 'garrison' || action.kind === 'garrisonApc') {
       const infIds = units.filter((u) => u.spec?.tab === 'infantry' && !u.spec?.engineer).map((u) => u.id);
       if (infIds.length > 0) {
         this.sim?.commandAttack?.(infIds, { id: ent.id, kind: action.targetKind });
+        this._emitBark(infIds, 'move');
       }
     } else if (action.kind === 'harvest') {
       const harvs = units.filter((u) => u.spec?.harvester);
@@ -1041,6 +1184,7 @@ export class InputController {
       }
       if (harvIds.length > 0) {
         this.sim?.commandMove?.(harvIds, ent.x, ent.z, {});
+        this._emitBark(harvs, 'move');
       }
     } else if (action.kind === 'harvestReturn') {
       const harvs = units.filter((u) => u.spec?.harvester);
@@ -1050,6 +1194,7 @@ export class InputController {
         h.order = 'harvest';
         h.path = [];
       }
+      this._emitBark(harvs, 'move');
       this.bus?.emit?.('ui:commandMarker', { x: ent.x, z: ent.z, kind: 'move' });
     }
   }

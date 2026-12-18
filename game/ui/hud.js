@@ -172,6 +172,8 @@ export class HUDController {
     this._radarTerrainCanvas = null;
     this._radarDragging = false;
     this._displayCredits = state.teams?.[state.playerTeam]?.credits ?? 10000;
+    this.settingsOpen = false;
+    this.sidebarCollapsed = false;
 
     // Setup choices on title screen
     this.setup = {
@@ -213,6 +215,7 @@ export class HUDController {
           <span class="tw-top-sep"></span>
           <button class="tw-util-btn" data-action="lang">عربي</button>
           <button class="tw-util-btn" data-action="mute">SFX</button>
+          <button class="tw-util-btn" data-action="settings" data-el="btnSettings" title="Settings &amp; Tactical Guide (F1)">⚙ <span class="tw-util-lbl">SETTINGS</span></button>
           <button class="tw-util-btn" data-action="menu">MENU</button>
         </header>
 
@@ -244,8 +247,18 @@ export class HUDController {
           <div data-el="superSlot"></div>
         </aside>
 
+        <!-- Compact Floating Touch-Command Bar (auto-shown on coarse-pointer touch devices) -->
+        <nav class="tw-touch-bar tw-panel" data-el="touchBar" aria-label="Touch Commands">
+          <button class="tw-touch-btn" data-touch-cmd="boxSelect" data-el="touchBox">BOX</button>
+          <button class="tw-touch-btn" data-touch-cmd="attackMove" data-el="touchAtk">ATK</button>
+          <button class="tw-touch-btn" data-touch-cmd="reverse" data-el="touchRev">REV</button>
+          <button class="tw-touch-btn" data-touch-cmd="stop" data-el="touchStop">STOP</button>
+        </nav>
+
         <!-- Right C&C 3 Command Sidebar + Inner Vertical Power Meter -->
-        <aside class="tw-sidebar-wrap">
+        <aside class="tw-sidebar-wrap" data-el="sidebarWrap">
+          <button class="tw-sidebar-toggle" data-el="sidebarToggle" title="Toggle Command Sidebar" aria-label="Toggle Command Sidebar">▶</button>
+
           <div class="tw-power-strip" data-el="powerStrip" title="Power Grid">
             <div class="tw-power-bolt">⚡</div>
             <div class="tw-power-cells" data-el="powerCells"></div>
@@ -318,6 +331,9 @@ export class HUDController {
         <div class="tw-tooltip tw-hidden" data-el="tooltip"></div>
       </div>
 
+      <!-- SETTINGS, AUDIO MIXER & TACTICAL COUNTER GUIDE MODAL -->
+      <section class="tw-settings-overlay tw-hidden" data-el="settingsModal" role="dialog" aria-modal="true"></section>
+
       <!-- VICTORY / DEFEAT DEBRIEF MODAL -->
       <section class="tw-debrief-overlay tw-hidden" data-el="debriefModal"></section>
     `;
@@ -361,6 +377,7 @@ export class HUDController {
     }
 
     this.radarCtx = this.els.radarCanvas.getContext('2d');
+    this._syncSidebarToggleGlyph();
   }
 
   // --------------------------------------------------------------------------
@@ -369,9 +386,42 @@ export class HUDController {
   _bindEvents() {
     // Prevent native context menu on HUD panels
     this.rootEl.addEventListener('contextmenu', (e) => {
-      if (e.target.closest('.tw-sidebar, .tw-powers-bar, .tw-command-deck, .tw-topbar')) {
+      if (e.target.closest('.tw-sidebar, .tw-powers-bar, .tw-command-deck, .tw-topbar, .tw-touch-bar, .tw-settings-overlay')) {
         e.preventDefault();
       }
+    });
+
+    // Global F1 hotkey to toggle Settings & Tactical Guide modal
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'F1') {
+        e.preventDefault();
+        this.toggleSettings();
+      } else if (e.code === 'Escape' && this.settingsOpen && this.state.phase !== 'play') {
+        this.toggleSettings(false);
+      }
+    });
+
+    // Sidebar collapse/expand toggle (mobile / narrow viewports <= 1024px)
+    this.els.sidebarToggle.addEventListener('click', () => {
+      this.sidebarCollapsed = !this.sidebarCollapsed;
+      this.els.inGameHud.classList.toggle('sidebar-collapsed', this.sidebarCollapsed);
+      this._syncSidebarToggleGlyph();
+    });
+
+    // Compact floating touch-command bar (BOX / ATK / REV / STOP)
+    this.els.touchBar.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-touch-cmd]');
+      if (!btn) return;
+      const cmd = btn.dataset.touchCmd;
+      if (cmd === 'stop') {
+        const unitIds = this._selectedPlayerUnitIds();
+        if (unitIds.length > 0) this.sim?.commandStop?.(unitIds);
+        this.state.commandMode = null;
+      } else {
+        this.state.placingBuilding = null;
+        this.state.commandMode = this.state.commandMode === cmd ? null : cmd;
+      }
+      this._syncModeButtons();
     });
 
     // Top utility bar actions
@@ -394,6 +444,7 @@ export class HUDController {
         this.state.controlScheme = this.state.controlScheme === 'modern' ? 'classic' : 'modern';
         this.setup.controlScheme = this.state.controlScheme;
         this._updateTopBarLabels();
+        if (this.settingsOpen) this._renderSettingsModal();
       } else if (act === 'lang') {
         setLang(getLang() === 'en' ? 'ar' : 'en');
         this.refreshLanguage();
@@ -405,7 +456,10 @@ export class HUDController {
         }
         btn.textContent = this.muted ? 'MUTE' : 'SFX';
         btn.classList.toggle('active', !this.muted);
+      } else if (act === 'settings') {
+        this.toggleSettings();
       } else if (act === 'menu') {
+        this.toggleSettings(false);
         this._clearModes();
         if (typeof this.callbacks.onReturnTitle === 'function') {
           this.callbacks.onReturnTitle();
@@ -779,6 +833,13 @@ export class HUDController {
     this.els.radarOfflineSub.textContent = t('buildRadar');
     this.els.lowPowerBanner.textContent = t('lowPower');
 
+    if (this.els.touchBox) this.els.touchBox.textContent = t('touchBox');
+    if (this.els.touchAtk) this.els.touchAtk.textContent = t('touchAtk');
+    if (this.els.touchRev) this.els.touchRev.textContent = t('touchRev');
+    if (this.els.touchStop) this.els.touchStop.textContent = t('touchStop');
+    if (this.els.sidebarToggle) this.els.sidebarToggle.title = t('toggleSidebar');
+    this._syncSidebarToggleGlyph();
+
     for (const tab of TABS) {
       const lbl = this._catTabEls[tab.id]?.querySelector('.tw-tab-label');
       if (lbl) lbl.textContent = t(tab.labelKey);
@@ -786,9 +847,311 @@ export class HUDController {
     for (const st of STANCE_DEFS) {
       if (this._stanceEls[st.id]) this._stanceEls[st.id].textContent = t(st.labelKey);
     }
+    if (this.settingsOpen) {
+      this._renderSettingsModal();
+    }
     if (this.state.phase === 'victory' || this.state.phase === 'defeat') {
       this._renderDebrief();
     }
+  }
+
+  isSettingsOpen() {
+    return !!this.settingsOpen;
+  }
+
+  toggleSettings(forceOpen) {
+    const next = typeof forceOpen === 'boolean' ? forceOpen : !this.settingsOpen;
+    this.settingsOpen = next;
+    if (this.els.btnSettings) {
+      this.els.btnSettings.classList.toggle('active', next);
+    }
+    if (next) {
+      this._hideTooltip();
+      this._renderSettingsModal();
+      this.els.settingsModal.classList.remove('tw-hidden');
+    } else {
+      this.els.settingsModal.classList.add('tw-hidden');
+    }
+  }
+
+  _syncSidebarToggleGlyph() {
+    if (!this.els?.sidebarToggle) return;
+    const rtl = isRtl();
+    // LTR sidebar is on right: ▶ collapses right, ◀ expands left. RTL flips!
+    const glyph = rtl
+      ? (this.sidebarCollapsed ? '▶' : '◀')
+      : (this.sidebarCollapsed ? '◀' : '▶');
+    this.els.sidebarToggle.textContent = glyph;
+    this.els.sidebarToggle.setAttribute('aria-expanded', this.sidebarCollapsed ? 'false' : 'true');
+  }
+
+  _readVolumes() {
+    const defaults = { music: 0.72, sfx: 0.85, voice: 0.85 };
+    if (typeof this.callbacks.getVolumes === 'function') {
+      try {
+        const res = this.callbacks.getVolumes();
+        if (res && typeof res === 'object') {
+          return {
+            music: clamp(Number(res.music ?? defaults.music), 0, 1),
+            sfx: clamp(Number(res.sfx ?? defaults.sfx), 0, 1),
+            voice: clamp(Number(res.voice ?? defaults.voice), 0, 1),
+          };
+        }
+      } catch (_err) {}
+    }
+    try {
+      const raw = localStorage.getItem('tw2_audio_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          music: clamp(Number(parsed.music ?? defaults.music), 0, 1),
+          sfx: clamp(Number(parsed.sfx ?? defaults.sfx), 0, 1),
+          voice: clamp(Number(parsed.voice ?? defaults.voice), 0, 1),
+        };
+      }
+    } catch (_err) {}
+    return defaults;
+  }
+
+  _writeVolumes(patch) {
+    const next = { ...this._readVolumes(), ...patch };
+    if (typeof this.callbacks.onSetVolumes === 'function') {
+      try {
+        this.callbacks.onSetVolumes(next);
+      } catch (_err) {}
+    } else {
+      try {
+        localStorage.setItem('tw2_audio_v1', JSON.stringify(next));
+      } catch (_err) {}
+    }
+    return next;
+  }
+
+  _readSettings() {
+    const defaults = { edgeScroll: true, panSpeed: 1.0 };
+    if (typeof this.callbacks.getSettings === 'function') {
+      try {
+        const res = this.callbacks.getSettings();
+        if (res && typeof res === 'object') {
+          return {
+            edgeScroll: typeof res.edgeScroll === 'boolean' ? res.edgeScroll : defaults.edgeScroll,
+            panSpeed: clamp(Number(res.panSpeed ?? defaults.panSpeed), 0.4, 2.2),
+          };
+        }
+      } catch (_err) {}
+    }
+    try {
+      const raw = localStorage.getItem('tw2_settings_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          edgeScroll: typeof parsed.edgeScroll === 'boolean' ? parsed.edgeScroll : defaults.edgeScroll,
+          panSpeed: clamp(Number(parsed.panSpeed ?? defaults.panSpeed), 0.4, 2.2),
+        };
+      }
+    } catch (_err) {}
+    return defaults;
+  }
+
+  _writeSettings(patch) {
+    const next = { ...this._readSettings(), ...patch };
+    if (typeof this.callbacks.onUpdateSettings === 'function') {
+      try {
+        this.callbacks.onUpdateSettings(next);
+      } catch (_err) {}
+    } else {
+      try {
+        localStorage.setItem('tw2_settings_v1', JSON.stringify({
+          edgeScroll: !!next.edgeScroll,
+          panSpeed: clamp(Number(next.panSpeed ?? 1.0), 0.4, 2.2),
+        }));
+      } catch (_err) {}
+    }
+    return next;
+  }
+
+  _renderSettingsModal() {
+    const vols = this._readVolumes();
+    const sets = this._readSettings();
+    const scheme = this.state.controlScheme || 'modern';
+
+    const hotkeys = [
+      ['A', t('hkAttackMove')],
+      ['Ctrl+Click', t('hkForceFire')],
+      ['V', t('hkReverse')],
+      ['X', t('hkScatter')],
+      ['Q / E', t('hkOrbit')],
+      ['Drag-Move', t('hkFormation')],
+      ['1–9', t('hkGroups')],
+      ['Space / H', t('hkAlertHq')],
+      ['F1', t('hkSettings')],
+    ];
+
+    const counters = [
+      { badge: 'INF', cls: 'cnt-inf', title: t('cntInfTitle'), desc: t('cntInfDesc') },
+      { badge: 'AT', cls: 'cnt-arm', title: t('cntArmTitle'), desc: t('cntArmDesc') },
+      { badge: '+50%', cls: 'cnt-flank', title: t('cntFlankTitle'), desc: t('cntFlankDesc') },
+      { badge: 'HUSK', cls: 'cnt-husk', title: t('cntHuskTitle'), desc: t('cntHuskDesc') },
+      { badge: 'BLUE', cls: 'cnt-blue', title: t('cntBlueTitle'), desc: t('cntBlueDesc') },
+    ];
+
+    this.els.settingsModal.innerHTML = `
+      <div class="tw-settings-card tw-panel tw-brackets">
+        <div class="tw-settings-hdr">
+          <div class="tw-settings-title">
+            <span class="tw-settings-gear">⚙</span>
+            <span>${escapeHtml(t('settingsTitle'))}</span>
+          </div>
+          <div class="tw-settings-hdr-actions">
+            <button class="tw-util-btn" data-set-lang="1">${getLang() === 'en' ? 'عربي' : 'EN'}</button>
+            <button class="tw-util-btn tw-settings-close" data-set-close="1">✕ ${escapeHtml(t('close'))}</button>
+          </div>
+        </div>
+
+        <div class="tw-settings-body">
+          <!-- Left Column: Audio Mixer + Controls & Camera -->
+          <div class="tw-settings-col">
+            <section class="tw-settings-section">
+              <div class="tw-settings-sec-hdr">${escapeHtml(t('secAudio'))}</div>
+
+              <label class="tw-slider-row">
+                <div class="tw-slider-top">
+                  <span>${escapeHtml(t('volMusic'))}</span>
+                  <span class="tw-slider-val" data-val-for="music">${Math.round(vols.music * 100)}%</span>
+                </div>
+                <input class="tw-range" type="range" min="0" max="100" step="1" value="${Math.round(vols.music * 100)}" data-vol="music" />
+              </label>
+
+              <label class="tw-slider-row">
+                <div class="tw-slider-top">
+                  <span>${escapeHtml(t('volSfx'))}</span>
+                  <span class="tw-slider-val" data-val-for="sfx">${Math.round(vols.sfx * 100)}%</span>
+                </div>
+                <input class="tw-range" type="range" min="0" max="100" step="1" value="${Math.round(vols.sfx * 100)}" data-vol="sfx" />
+              </label>
+
+              <label class="tw-slider-row">
+                <div class="tw-slider-top">
+                  <span>${escapeHtml(t('volVoice'))}</span>
+                  <span class="tw-slider-val" data-val-for="voice">${Math.round(vols.voice * 100)}%</span>
+                </div>
+                <input class="tw-range" type="range" min="0" max="100" step="1" value="${Math.round(vols.voice * 100)}" data-vol="voice" />
+              </label>
+            </section>
+
+            <section class="tw-settings-section">
+              <div class="tw-settings-sec-hdr">${escapeHtml(t('secControls'))}</div>
+
+              <div class="tw-setting-block">
+                <div class="tw-setting-label">${escapeHtml(t('controls'))}</div>
+                <div class="tw-seg-row">
+                  <button class="tw-seg-btn ${scheme === 'modern' ? 'active' : ''}" data-set-scheme="modern">${escapeHtml(t('ctrlModern'))}</button>
+                  <button class="tw-seg-btn ${scheme === 'classic' ? 'active' : ''}" data-set-scheme="classic">${escapeHtml(t('ctrlClassic'))}</button>
+                </div>
+              </div>
+
+              <div class="tw-toggle-row">
+                <span class="tw-setting-label">${escapeHtml(t('edgeScroll'))}</span>
+                <button class="tw-toggle-pill ${sets.edgeScroll ? 'active' : ''}" data-set-edge="1" aria-pressed="${sets.edgeScroll ? 'true' : 'false'}">
+                  ${escapeHtml(sets.edgeScroll ? t('enabled') : t('disabled'))}
+                </button>
+              </div>
+
+              <label class="tw-slider-row">
+                <div class="tw-slider-top">
+                  <span>${escapeHtml(t('panSpeed'))}</span>
+                  <span class="tw-slider-val" data-val-for="panSpeed">${sets.panSpeed.toFixed(1)}x</span>
+                </div>
+                <input class="tw-range" type="range" min="50" max="200" step="10" value="${Math.round(sets.panSpeed * 100)}" data-set-pan="1" />
+              </label>
+            </section>
+          </div>
+
+          <!-- Right Column: Tactical Hotkeys & C&C 3 Counter Guide -->
+          <div class="tw-settings-col">
+            <section class="tw-settings-section">
+              <div class="tw-settings-sec-hdr">${escapeHtml(t('secHotkeys'))}</div>
+              <div class="tw-hotkey-grid">
+                ${hotkeys.map(([k, desc]) => `
+                  <div class="tw-hotkey-item">
+                    <kbd class="tw-kbd">${escapeHtml(k)}</kbd>
+                    <span class="tw-hk-desc">${escapeHtml(desc)}</span>
+                  </div>
+                `).join('')}
+              </div>
+            </section>
+
+            <section class="tw-settings-section">
+              <div class="tw-settings-sec-hdr">${escapeHtml(t('secCounters'))}</div>
+              <div class="tw-counter-list">
+                ${counters.map((c) => `
+                  <div class="tw-counter-card ${c.cls}">
+                    <span class="tw-counter-badge">${escapeHtml(c.badge)}</span>
+                    <div class="tw-counter-copy">
+                      <div class="tw-counter-title">${escapeHtml(c.title)}</div>
+                      <div class="tw-counter-desc">${escapeHtml(c.desc)}</div>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const modal = this.els.settingsModal;
+    modal.onclick = (e) => {
+      if (e.target === modal || e.target.closest('[data-set-close]')) {
+        this.toggleSettings(false);
+        return;
+      }
+      if (e.target.closest('[data-set-lang]')) {
+        setLang(getLang() === 'en' ? 'ar' : 'en');
+        this.refreshLanguage();
+        return;
+      }
+      const schemeBtn = e.target.closest('[data-set-scheme]');
+      if (schemeBtn) {
+        const nextScheme = schemeBtn.dataset.setScheme === 'classic' ? 'classic' : 'modern';
+        this.state.controlScheme = nextScheme;
+        this.setup.controlScheme = nextScheme;
+        this._updateTopBarLabels();
+        this._writeSettings({ controlScheme: nextScheme });
+        modal.querySelectorAll('[data-set-scheme]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.setScheme === nextScheme);
+        });
+        return;
+      }
+      const edgeBtn = e.target.closest('[data-set-edge]');
+      if (edgeBtn) {
+        const cur = this._readSettings();
+        const nextEdge = !cur.edgeScroll;
+        this._writeSettings({ edgeScroll: nextEdge });
+        edgeBtn.classList.toggle('active', nextEdge);
+        edgeBtn.setAttribute('aria-pressed', nextEdge ? 'true' : 'false');
+        edgeBtn.textContent = nextEdge ? t('enabled') : t('disabled');
+      }
+    };
+
+    modal.oninput = (e) => {
+      const volInput = e.target.closest('[data-vol]');
+      if (volInput) {
+        const ch = volInput.dataset.vol;
+        const pct = clamp(Number(volInput.value) || 0, 0, 100);
+        const valEl = modal.querySelector(`[data-val-for="${ch}"]`);
+        if (valEl) valEl.textContent = `${Math.round(pct)}%`;
+        this._writeVolumes({ [ch]: pct / 100 });
+        return;
+      }
+      const panInput = e.target.closest('[data-set-pan]');
+      if (panInput) {
+        const speed = clamp((Number(panInput.value) || 100) / 100, 0.5, 2.0);
+        const valEl = modal.querySelector('[data-val-for="panSpeed"]');
+        if (valEl) valEl.textContent = `${speed.toFixed(1)}x`;
+        this._writeSettings({ panSpeed: speed });
+      }
+    };
   }
 
   update(dt) {
@@ -1056,6 +1419,13 @@ export class HUDController {
     if (fogBtn) {
       fogBtn.classList.toggle('active', !!this.state.fogEnabled);
     }
+    const setBtn = this.els.btnSettings;
+    if (setBtn) {
+      const lbl = setBtn.querySelector('.tw-util-lbl');
+      if (lbl) lbl.textContent = t('settings');
+      setBtn.title = `${t('settings')} (F1)`;
+      setBtn.classList.toggle('active', !!this.settingsOpen);
+    }
   }
 
   _syncVisibility() {
@@ -1127,6 +1497,7 @@ export class HUDController {
       if (m === 'repair') banner = 'REPAIR MODE — CLICK DAMAGED STRUCTURE';
       else if (m === 'sell') banner = 'SELL MODE — CLICK FRIENDLY STRUCTURE (50% REFUND)';
       else if (m === 'powerDown') banner = 'POWER GRID TOGGLE — CLICK FRIENDLY STRUCTURE';
+      else if (m === 'boxSelect') banner = 'BOX SELECT — DRAG ON BATTLEFIELD TO SELECT UNITS';
       else if (m === 'attackMove') banner = 'ATTACK-MOVE — CLICK TARGET LOCATION';
       else if (m === 'reverse') banner = 'REVERSE MOVE — CLICK TARGET LOCATION';
       else if (m === 'rally') banner = 'SET RALLY POINT — CLICK DESTINATION';
@@ -1156,6 +1527,9 @@ export class HUDController {
     this.els.btnRepair.classList.toggle('active', mode === 'repair');
     this.els.btnSell.classList.toggle('active', mode === 'sell');
     this.els.btnPwr.classList.toggle('active', mode === 'powerDown');
+    if (this.els.touchBox) this.els.touchBox.classList.toggle('active', mode === 'boxSelect');
+    if (this.els.touchAtk) this.els.touchAtk.classList.toggle('active', mode === 'attackMove');
+    if (this.els.touchRev) this.els.touchRev.classList.toggle('active', mode === 'reverse');
   }
 
   // --------------------------------------------------------------------------
@@ -1505,11 +1879,11 @@ export class HUDController {
       const superTitle = faction === 'nod' ? 'NUKE' : 'ION CANNON';
       const superIcon = faction === 'nod' ? getPowerIconSvg('nuke') : getPowerIconSvg('ion');
       this.els.superSlot.innerHTML = `
-        <button class="tw-super-btn tw-hidden" data-super-btn="1" data-tt-kind="super" data-tt-id="${faction}">
+        <button class="tw-super-btn locked" data-super-btn="1" data-tt-kind="super" data-tt-id="${faction}" title="${escapeHtml(t('superLockedHint'))}">
           <div class="tw-radial-sweep tw-hidden"></div>
           <span class="tw-power-icon">${superIcon}</span>
           <span class="tw-power-short">${superTitle}</span>
-          <span class="tw-super-timer">03:00</span>
+          <span class="tw-super-timer">${escapeHtml(t('superLockedBadge'))}</span>
         </button>
       `;
     }
@@ -1542,7 +1916,7 @@ export class HUDController {
       }
     }
 
-    // Superweapon slot
+    // Superweapon slot (always visible; subtle locked state + tooltip until Tier 4 building is constructed)
     const swBtn = this.els.superSlot.querySelector('[data-super-btn]');
     if (swBtn) {
       const sw = team.superweapon;
@@ -1550,10 +1924,19 @@ export class HUDController {
         ? this.state.buildings.find((b) => b.id === sw.buildingId && !b.dead)
         : this.state.buildings.find((b) => b.team === team.id && !b.dead && b.type === 'superweapon');
 
+      const sweep = swBtn.querySelector('.tw-radial-sweep');
+      const timerEl = swBtn.querySelector('.tw-super-timer');
+
+      swBtn.classList.remove('tw-hidden');
       if (!swBldg) {
-        swBtn.classList.add('tw-hidden');
+        swBtn.classList.add('locked');
+        swBtn.classList.remove('ready', 'active-mode');
+        swBtn.title = t('superLockedHint');
+        sweep.classList.add('tw-hidden');
+        timerEl.textContent = `🔒 ${t('superLockedBadge')}`;
       } else {
-        swBtn.classList.remove('tw-hidden');
+        swBtn.classList.remove('locked');
+        swBtn.title = '';
         const ready = !!sw?.ready;
         const maxC = Math.max(1, sw?.maxCharge || 180);
         const curC = clamp(sw?.charge || 0, 0, maxC);
@@ -1563,8 +1946,6 @@ export class HUDController {
         swBtn.classList.toggle('ready', ready);
         swBtn.classList.toggle('active-mode', this.state.commandMode === 'superweapon');
 
-        const sweep = swBtn.querySelector('.tw-radial-sweep');
-        const timerEl = swBtn.querySelector('.tw-super-timer');
         if (ready) {
           sweep.classList.add('tw-hidden');
           timerEl.textContent = 'READY!';
@@ -1758,6 +2139,10 @@ export class HUDController {
     } else if (cmd === 'scatter') {
       this.sim?.commandScatter?.(unitIds);
       this.state.commandMode = null;
+      if (unitIds.length > 0) {
+        const lead = this.state.units.find((u) => u.id === unitIds[0] && !u.dead);
+        if (lead) this.bus?.emit?.('unit:bark', { faction: lead.faction, unitType: lead.type, action: 'move' });
+      }
     } else if (cmd.startsWith('ability:')) {
       const ab = cmd.slice(8);
       const meta = ABILITY_META[ab];
@@ -1766,6 +2151,10 @@ export class HUDController {
         this.state.commandMode = this.state.commandMode === cmd ? null : cmd;
       } else {
         this.sim?.triggerUnitAbility?.(unitIds, ab, null);
+        if (unitIds.length > 0) {
+          const lead = this.state.units.find((u) => u.id === unitIds[0] && !u.dead);
+          if (lead) this.bus?.emit?.('unit:bark', { faction: lead.faction, unitType: lead.type, action: 'ability' });
+        }
       }
     } else if (cmd === 'packMcv' && bldg) {
       this.sim?.packConYard?.(bldg.id);
@@ -1869,11 +2258,19 @@ export class HUDController {
       desc = p.desc || '';
     } else if (kind === 'super') {
       const isNod = faction === 'nod';
+      const hasSuper = this._hasBuildingType('superweapon');
       title = isNod ? 'Tiberium Nuclear Missile' : 'Orbital Ion Cannon';
-      tierStr = 'SUPERWEAPON';
-      desc = isNod
-        ? 'Cataclysmic thermonuclear Tiberium warhead. Obliterates bases and leaves radiation fallout.'
-        : 'Focused orbital particle beam strike. Vaporizes armor, defenses, and structures.';
+      tierStr = hasSuper ? 'SUPERWEAPON' : 'LOCKED · TIER 4';
+      reqs = ['superweapon'];
+      desc = hasSuper
+        ? (isNod
+          ? 'Cataclysmic thermonuclear Tiberium warhead. Obliterates bases and leaves radiation fallout.'
+          : 'Focused orbital particle beam strike. Vaporizes armor, defenses, and structures.')
+        : t('superLockedHint');
+      if (!hasSuper) {
+        tags.push(isNod ? 'TEMPLE OF NOD' : 'ION CANNON CONTROL');
+        tags.push('DEFENSE TAB · TIER 4');
+      }
     } else if (kind === 'ability') {
       const ab = ABILITY_META[id];
       if (!ab) return;

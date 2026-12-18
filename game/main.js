@@ -139,6 +139,13 @@ function boot() {
       audio.setMuted(muted);
       return audio.isMuted();
     },
+    onSetVolumes: (vols) => {
+      audio.unlock();
+      return audio.setVolumes(vols);
+    },
+    getVolumes: () => audio.getVolumes(),
+    onUpdateSettings: (opts) => (input ? input.applySettings(opts) : opts),
+    getSettings: () => (input ? input.getSettings() : { edgeScroll: true, panSpeed: 1.0 }),
     onReturnTitle: () => returnToTitle(),
   });
 

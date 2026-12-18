@@ -512,53 +512,97 @@ function createVetBadgeTexture(vet, faction) {
   return tex;
 }
 
-function createPalette(faction) {
+function loadProceduralPBRTextures(maxAniso = 4, onReady = null) {
+  if (typeof THREE.TextureLoader !== 'function' || typeof Image === 'undefined') {
+    return null;
+  }
+  const loader = new THREE.TextureLoader();
+  let remaining = 4;
+  const doneOne = () => {
+    remaining -= 1;
+    if (remaining <= 0 && typeof onReady === 'function') onReady();
+  };
+  const load = (url, colorSpace, rx, ry) => {
+    const tex = loader.load(url, doneOne, undefined, doneOne);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(rx, ry);
+    tex.anisotropy = clamp(maxAniso, 1, 8);
+    tex.colorSpace = colorSpace;
+    return tex;
+  };
+  return {
+    steelAlbedo: load('./assets/v2/textures/steel_albedo.webp', THREE.SRGBColorSpace, 2, 2),
+    steelNormal: load('./assets/v2/textures/steel_normal.webp', THREE.NoColorSpace, 2, 2),
+    concreteAlbedo: load('./assets/v2/textures/concrete_albedo.webp', THREE.SRGBColorSpace, 2, 2),
+    concreteNormal: load('./assets/v2/textures/concrete_normal.webp', THREE.NoColorSpace, 2, 2),
+  };
+}
+
+function createPalette(faction, pbrTex = null) {
   const isGdi = faction !== 'nod';
+  const steelMap = pbrTex ? pbrTex.steelAlbedo : null;
+  const steelNormal = pbrTex ? pbrTex.steelNormal : null;
+  const concMap = pbrTex ? pbrTex.concreteAlbedo : null;
+  const concNormal = pbrTex ? pbrTex.concreteNormal : null;
+
   return {
     armor: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0xc29b4d : 0x363e4a,
-      roughness: isGdi ? 0.46 : 0.36,
-      metalness: isGdi ? 0.56 : 0.68,
-      envMapIntensity: 1.45,
+      color: isGdi ? 0xdcb45c : (steelMap ? 0x627084 : 0x3b4452),
+      map: isGdi ? concMap : steelMap,
+      normalMap: steelNormal,
+      normalScale: new THREE.Vector2(1.2, 1.2),
+      roughness: isGdi ? 0.44 : 0.36,
+      metalness: isGdi ? 0.48 : 0.66,
+      envMapIntensity: 1.48,
     }),
     darkMetal: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0x3b444f : 0x242a34,
-      roughness: 0.48,
+      color: isGdi ? (steelMap ? 0x8090a2 : 0x3b444f) : (steelMap ? 0x525d70 : 0x242a34),
+      map: steelMap,
+      normalMap: steelNormal,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughness: 0.46,
       metalness: 0.65,
-      envMapIntensity: 1.4,
+      envMapIntensity: 1.42,
     }),
     trim: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0x737d87 : 0x8e222e,
-      roughness: 0.40,
-      metalness: 0.58,
-      envMapIntensity: 1.4,
+      color: isGdi ? 0xa6b2be : 0xc63242,
+      map: isGdi ? concMap : steelMap,
+      normalMap: steelNormal,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.38,
+      metalness: 0.56,
+      envMapIntensity: 1.44,
     }),
     concrete: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0x62676c : 0x3f444d,
-      roughness: 0.84,
-      metalness: 0.14,
-      envMapIntensity: 1.2,
+      color: isGdi ? (concMap ? 0x93989e : 0x62676c) : (concMap ? 0x686e78 : 0x3f444d),
+      map: concMap,
+      normalMap: concNormal,
+      normalScale: new THREE.Vector2(1.28, 1.28),
+      roughness: 0.86,
+      metalness: 0.12,
+      envMapIntensity: 1.18,
     }),
     glow: new THREE.MeshStandardMaterial({
       color: isGdi ? 0x4cc3ff : 0xff2838,
       emissive: isGdi ? 0x34b8ff : 0xff1e30,
-      emissiveIntensity: 2.2,
-      roughness: 0.25,
+      emissiveIntensity: 2.25,
+      roughness: 0.24,
       metalness: 0.2,
       envMapIntensity: 1.35,
     }),
     hazard: new THREE.MeshStandardMaterial({
       color: isGdi ? 0xf2b830 : 0xd62434,
       emissive: isGdi ? 0x664408 : 0x440810,
-      emissiveIntensity: 0.75,
-      roughness: 0.4,
-      metalness: 0.35,
+      emissiveIntensity: 0.78,
+      roughness: 0.38,
+      metalness: 0.36,
       envMapIntensity: 1.35,
     }),
     tibGlass: new THREE.MeshStandardMaterial({
       color: 0x24ff68,
       emissive: 0x1ee85c,
-      emissiveIntensity: 1.9,
+      emissiveIntensity: 1.95,
       roughness: 0.18,
       metalness: 0.15,
       transparent: true,
@@ -568,10 +612,10 @@ function createPalette(faction) {
     glass: new THREE.MeshStandardMaterial({
       color: isGdi ? 0x1e5c84 : 0x68141e,
       emissive: isGdi ? 0x164a6c : 0x480c14,
-      emissiveIntensity: 1.1,
-      roughness: 0.15,
-      metalness: 0.85,
-      envMapIntensity: 1.6,
+      emissiveIntensity: 1.15,
+      roughness: 0.14,
+      metalness: 0.86,
+      envMapIntensity: 1.65,
     }),
   };
 }
@@ -580,12 +624,20 @@ function createPalette(faction) {
 // High-Detail Procedural V2 Structures (Crane, Silo, Airfield, Armory, TechCenter, AA)
 // + Crisp Procedural Fallback for any GLB while still streaming
 // ----------------------------------------------------------------------------
-function buildProceduralStructure(modelKey, faction, radius, palettes) {
+function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo = null) {
   const pal = palettes[faction] || palettes.gdi;
   const isGdi = faction !== 'nod';
   const bType = modelKey.includes(':') ? modelKey.split(':')[1] : modelKey;
   const root = new THREE.Group();
-  const animParts = { rotators: [], radars: [], turret: null, beacons: [], emissiveMats: [pal.glow] };
+  const animParts = {
+    rotators: [],
+    radars: [],
+    turret: null,
+    recoilBarrels: [],
+    beacons: [],
+    padRings: [],
+    emissiveMats: [pal.glow],
+  };
 
   const addMesh = (parent, geo, mat, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) => {
     const m = new THREE.Mesh(geo, mat);
@@ -599,205 +651,450 @@ function buildProceduralStructure(modelKey, faction, radius, palettes) {
 
   if (bType === 'crane') {
     const R = radius || 3.4;
-    // Reinforced concrete & armor octagonal pad
-    addMesh(root, new THREE.CylinderGeometry(R * 0.94, R * 1.0, 0.55, 8), pal.concrete, 0, 0.275, 0);
-    addMesh(root, new THREE.BoxGeometry(R * 1.35, 0.75, R * 1.15), pal.darkMetal, 0, 0.82, 0);
-    // Control bunker cab on side
-    addMesh(root, new THREE.BoxGeometry(R * 0.65, 1.3, R * 0.55), pal.armor, -R * 0.36, 1.55, R * 0.28);
-    addMesh(root, new THREE.BoxGeometry(R * 0.45, 0.35, 0.12), pal.glow, -R * 0.36, 1.82, R * 0.56);
+    // Reinforced chamfered concrete & armor octagonal pad
+    addMesh(root, new THREE.CylinderGeometry(R * 0.92, R * 1.02, 0.55, 8), pal.concrete, 0, 0.275, 0);
+    addMesh(root, new THREE.CylinderGeometry(R * 0.82, R * 0.88, 0.22, 8), pal.darkMetal, 0, 0.62, 0);
+    addMesh(root, new THREE.BoxGeometry(R * 1.32, 0.72, R * 1.12), pal.darkMetal, 0, 0.92, 0);
+    // Corner stabilizer outrigger struts
+    for (const [ox, oz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+      addMesh(root, new THREE.BoxGeometry(0.45, 0.55, 0.9), pal.trim, ox * R * 0.62, 0.72, oz * R * 0.54, 0, Math.atan2(ox, oz), 0);
+    }
+    // Control bunker cab on side with glowing tactical visor & cooling stack
+    addMesh(root, new THREE.BoxGeometry(R * 0.64, 1.32, R * 0.56), pal.armor, -R * 0.36, 1.56, R * 0.28);
+    addMesh(root, new THREE.BoxGeometry(R * 0.56, 0.3, R * 0.48), pal.trim, -R * 0.36, 2.34, R * 0.28);
+    addMesh(root, new THREE.BoxGeometry(R * 0.48, 0.32, 0.14), pal.glass, -R * 0.36, 1.84, R * 0.56);
+    addMesh(root, new THREE.BoxGeometry(R * 0.44, 0.1, 0.16), pal.glow, -R * 0.36, 1.62, R * 0.57);
+    addMesh(root, new THREE.CylinderGeometry(0.14, 0.18, 1.1, 8), pal.darkMetal, -R * 0.56, 2.35, R * 0.08);
     // Heavy gantry pedestal
-    addMesh(root, new THREE.CylinderGeometry(0.95, 1.3, 1.4, 8), pal.darkMetal, 0.35, 1.75, -0.2);
+    addMesh(root, new THREE.CylinderGeometry(0.95, 1.32, 1.45, 8), pal.darkMetal, 0.35, 1.78, -0.2);
     // Rotating articulated crane mast & jib
     const jibPivot = new THREE.Group();
-    jibPivot.position.set(0.35, 2.45, -0.2);
+    jibPivot.position.set(0.35, 2.48, -0.2);
     root.add(jibPivot);
     animParts.rotators.push({ obj: jibPivot, speed: 0.48, axis: 'y' });
 
     // Vertical tower lattice column
-    addMesh(jibPivot, new THREE.BoxGeometry(0.95, 3.8, 0.95), pal.armor, 0, 1.9, 0);
-    addMesh(jibPivot, new THREE.BoxGeometry(1.12, 0.28, 1.12), pal.hazard, 0, 1.1, 0);
-    addMesh(jibPivot, new THREE.BoxGeometry(1.12, 0.28, 1.12), pal.hazard, 0, 2.7, 0);
+    addMesh(jibPivot, new THREE.BoxGeometry(0.95, 3.85, 0.95), pal.armor, 0, 1.92, 0);
+    addMesh(jibPivot, new THREE.BoxGeometry(1.14, 0.28, 1.14), pal.hazard, 0, 1.1, 0);
+    addMesh(jibPivot, new THREE.BoxGeometry(1.14, 0.28, 1.14), pal.hazard, 0, 2.7, 0);
     // Operator glass pod
     addMesh(jibPivot, new THREE.BoxGeometry(1.15, 0.9, 1.25), pal.armor, 0.52, 3.2, 0.2);
     addMesh(jibPivot, new THREE.BoxGeometry(0.75, 0.45, 0.85), pal.glass, 0.82, 3.25, 0.42);
     // Long cantilevered crane boom arm
-    addMesh(jibPivot, new THREE.BoxGeometry(0.62, 0.62, 5.4), pal.armor, 0, 3.9, 1.85);
-    addMesh(jibPivot, new THREE.BoxGeometry(0.76, 0.18, 5.1), pal.hazard, 0, 4.24, 1.85);
+    addMesh(jibPivot, new THREE.BoxGeometry(0.62, 0.62, 5.45), pal.armor, 0, 3.9, 1.85);
+    addMesh(jibPivot, new THREE.BoxGeometry(0.78, 0.18, 5.15), pal.hazard, 0, 4.24, 1.85);
     // Counterweight block on back
     addMesh(jibPivot, new THREE.BoxGeometry(1.25, 0.95, 1.65), pal.darkMetal, 0, 3.8, -1.55);
     // Tension struts from apex
-    addMesh(jibPivot, new THREE.CylinderGeometry(0.14, 0.35, 1.2, 6), pal.trim, 0, 4.7, 0);
-    addMesh(jibPivot, new THREE.CylinderGeometry(0.05, 0.05, 3.6, 5), pal.darkMetal, 0, 4.65, 1.6, 1.24, 0, 0);
+    addMesh(jibPivot, new THREE.CylinderGeometry(0.14, 0.35, 1.25, 6), pal.trim, 0, 4.72, 0);
+    addMesh(jibPivot, new THREE.CylinderGeometry(0.05, 0.05, 3.65, 5), pal.darkMetal, 0, 4.65, 1.6, 1.24, 0, 0);
     // Trolley & suspended hook
     addMesh(jibPivot, new THREE.BoxGeometry(0.85, 0.35, 0.9), pal.darkMetal, 0, 3.45, 3.6);
     addMesh(jibPivot, new THREE.CylinderGeometry(0.04, 0.04, 1.8, 5), pal.trim, 0, 2.45, 3.6);
     addMesh(jibPivot, new THREE.BoxGeometry(0.55, 0.35, 0.55), pal.hazard, 0, 1.45, 3.6);
     // Flashing hazard beacon atop mast
-    const beacon = addMesh(jibPivot, new THREE.SphereGeometry(0.28, 10, 8), pal.glow, 0, 5.42, 0);
+    const beacon = addMesh(jibPivot, new THREE.SphereGeometry(0.28, 10, 8), pal.glow, 0, 5.45, 0);
     animParts.beacons.push(beacon);
     // Accent light strips on base
-    addMesh(root, new THREE.BoxGeometry(R * 1.2, 0.12, 0.14), pal.glow, 0, 1.15, R * 0.58);
+    addMesh(root, new THREE.BoxGeometry(R * 1.2, 0.12, 0.14), pal.glow, 0, 1.18, R * 0.58);
   } else if (bType === 'silo') {
     const R = radius || 2.3;
-    // Containment base pad
-    addMesh(root, new THREE.BoxGeometry(R * 1.9, 0.45, R * 1.65), pal.concrete, 0, 0.225, 0);
-    addMesh(root, new THREE.BoxGeometry(R * 1.72, 0.3, R * 1.48), pal.darkMetal, 0, 0.56, 0);
-    // Twin cylindrical Tiberium storage tanks with glowing green sight-gauges
+    // Chamfered concrete & steel containment base pad
+    addMesh(root, new THREE.CylinderGeometry(R * 0.94, R * 1.04, 0.45, 8), pal.concrete, 0, 0.225, 0);
+    addMesh(root, new THREE.BoxGeometry(R * 1.72, 0.34, R * 1.48), pal.darkMetal, 0, 0.56, 0);
+    // Twin cylindrical Tiberium storage tanks with armored ribs & glowing green sight-gauges
     for (const sx of [-R * 0.44, R * 0.44]) {
-      addMesh(root, new THREE.CylinderGeometry(0.88, 0.94, 2.65, 14), pal.armor, sx, 1.95, 0);
+      addMesh(root, new THREE.CylinderGeometry(0.88, 0.95, 2.7, 14), pal.armor, sx, 1.98, 0);
       // Ribbed reinforcing collars
-      addMesh(root, new THREE.CylinderGeometry(0.98, 0.98, 0.2, 14), pal.darkMetal, sx, 1.05, 0);
-      addMesh(root, new THREE.CylinderGeometry(0.98, 0.98, 0.2, 14), pal.darkMetal, sx, 1.95, 0);
-      addMesh(root, new THREE.CylinderGeometry(0.98, 0.98, 0.2, 14), pal.darkMetal, sx, 2.85, 0);
-      // Domed top cap
-      addMesh(root, new THREE.SphereGeometry(0.86, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.5), pal.trim, sx, 3.25, 0);
+      addMesh(root, new THREE.CylinderGeometry(1.0, 1.0, 0.22, 14), pal.darkMetal, sx, 1.05, 0);
+      addMesh(root, new THREE.CylinderGeometry(1.0, 1.0, 0.22, 14), pal.darkMetal, sx, 1.95, 0);
+      addMesh(root, new THREE.CylinderGeometry(1.0, 1.0, 0.22, 14), pal.darkMetal, sx, 2.85, 0);
+      // Vertical containment buttresses
+      addMesh(root, new THREE.BoxGeometry(0.22, 2.4, 0.34), pal.trim, sx + (sx < 0 ? -0.9 : 0.9), 1.9, 0);
+      // Domed top cap + pressure valve
+      addMesh(root, new THREE.SphereGeometry(0.86, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.5), pal.trim, sx, 3.28, 0);
+      addMesh(root, new THREE.CylinderGeometry(0.24, 0.3, 0.32, 8), pal.darkMetal, sx, 4.18, 0);
       // Glowing emerald Tiberium glass sight-gauges (front & back!)
-      const gFront = addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, 0.85);
-      const gBack = addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, -0.85);
+      const gFront = addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, 0.86);
+      const gBack = addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, -0.86);
       animParts.beacons.push(gFront, gBack);
     }
     // Manifold intake pipe bridge connecting tanks
-    addMesh(root, new THREE.CylinderGeometry(0.24, 0.24, R * 0.95, 8), pal.darkMetal, 0, 3.05, 0, 0, 0, Math.PI / 2);
-    addMesh(root, new THREE.BoxGeometry(0.6, 0.5, 0.9), pal.hazard, 0, 0.95, 0);
-    addMesh(root, new THREE.BoxGeometry(0.32, 0.16, 0.16), pal.glow, 0, 3.35, 0);
+    addMesh(root, new THREE.CylinderGeometry(0.24, 0.24, R * 0.96, 8), pal.darkMetal, 0, 3.05, 0, 0, 0, Math.PI / 2);
+    addMesh(root, new THREE.BoxGeometry(0.62, 0.56, 0.95), pal.hazard, 0, 0.98, 0);
+    addMesh(root, new THREE.BoxGeometry(0.34, 0.16, 0.16), pal.glow, 0, 3.38, 0);
   } else if (bType === 'airfield') {
     const R = radius || 4.8;
-    // Wide armored tarmac flight deck
-    addMesh(root, new THREE.BoxGeometry(R * 1.96, 0.42, R * 1.96), pal.concrete, 0, 0.21, 0);
+    // Wide armored concrete & steel tarmac flight deck with chamfered apron
+    addMesh(root, new THREE.BoxGeometry(R * 1.98, 0.42, R * 1.98), pal.concrete, 0, 0.21, 0);
     addMesh(root, new THREE.BoxGeometry(R * 1.88, 0.14, R * 1.88), pal.darkMetal, 0, 0.46, 0);
-    // 4 clearly marked VTOL landing pads (matching 4 pads!)
+    // Perimeter tactical runway edge trim strips
+    addMesh(root, new THREE.BoxGeometry(R * 1.82, 0.08, 0.16), pal.hazard, 0, 0.55, R * 0.9);
+    addMesh(root, new THREE.BoxGeometry(0.16, 0.08, R * 1.72), pal.trim, -R * 0.9, 0.55, 0);
+    addMesh(root, new THREE.BoxGeometry(0.16, 0.08, R * 1.72), pal.trim, R * 0.9, 0.55, 0);
+
+    // 4 clearly marked VTOL landing pads aligned 1:1 with simulation.js _getAirfieldPadWorldPos
+    // Pad indices: 0=(-1.85,-1.85), 1=(1.85,-1.85), 2=(-1.85,1.85), 3=(1.85,1.85)
     const padCoords = [
-      [-R * 0.46, -R * 0.44],
-      [R * 0.46, -R * 0.44],
-      [-R * 0.46, R * 0.46],
-      [R * 0.46, R * 0.46],
+      [-1.85, -1.85],
+      [1.85, -1.85],
+      [-1.85, 1.85],
+      [1.85, 1.85],
     ];
-    for (const [px, pz] of padCoords) {
-      addMesh(root, new THREE.CylinderGeometry(1.62, 1.72, 0.12, 8), pal.trim, px, 0.56, pz);
-      addMesh(root, new THREE.CylinderGeometry(1.36, 1.36, 0.14, 8), pal.darkMetal, px, 0.58, pz);
+    const holoHex = isGdi ? 0x4ce8ff : 0xff2c42;
+    const ringGeo = (sharedGeo && sharedGeo.padRing) || new THREE.RingGeometry(1.24, 1.56, 24);
+    const discGeo = (sharedGeo && sharedGeo.padDisc) || new THREE.CircleGeometry(1.22, 24);
+
+    for (let i = 0; i < padCoords.length; i++) {
+      const [px, pz] = padCoords[i];
+      addMesh(root, new THREE.CylinderGeometry(1.52, 1.64, 0.12, 8), pal.trim, px, 0.56, pz);
+      addMesh(root, new THREE.CylinderGeometry(1.28, 1.28, 0.14, 8), pal.darkMetal, px, 0.58, pz);
       // Painted H / tactical pad crossbars
-      addMesh(root, new THREE.BoxGeometry(1.5, 0.05, 0.22), pal.hazard, px, 0.66, pz);
-      addMesh(root, new THREE.BoxGeometry(0.22, 0.05, 1.2), pal.hazard, px - 0.65, 0.66, pz);
-      addMesh(root, new THREE.BoxGeometry(0.22, 0.05, 1.2), pal.hazard, px + 0.65, 0.66, pz);
+      addMesh(root, new THREE.BoxGeometry(1.38, 0.05, 0.2), pal.hazard, px, 0.66, pz);
+      addMesh(root, new THREE.BoxGeometry(0.2, 0.05, 1.12), pal.hazard, px - 0.6, 0.66, pz);
+      addMesh(root, new THREE.BoxGeometry(0.2, 0.05, 1.12), pal.hazard, px + 0.6, 0.66, pz);
       // Corner glowing approach beacons
-      for (const [bx, bz] of [[-1.35, -1.35], [1.35, -1.35], [-1.35, 1.35], [1.35, 1.35]]) {
-        const b = addMesh(root, new THREE.CylinderGeometry(0.11, 0.14, 0.24, 6), pal.glow, px + bx, 0.68, pz + bz);
+      for (const [bx, bz] of [[-1.24, -1.24], [1.24, -1.24], [-1.24, 1.24], [1.24, 1.24]]) {
+        const b = addMesh(root, new THREE.CylinderGeometry(0.1, 0.13, 0.24, 6), pal.glow, px + bx, 0.68, pz + bz);
         animParts.beacons.push(b);
       }
+
+      // Holographic rearm / alignment ring (pulses bright cyan/crimson when aircraft reloads!)
+      const holoGroup = new THREE.Group();
+      holoGroup.position.set(px, 0.72, pz);
+      holoGroup.visible = false;
+      root.add(holoGroup);
+
+      const outerMat = new THREE.MeshBasicMaterial({
+        color: holoHex,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const outerRing = new THREE.Mesh(ringGeo, outerMat);
+      outerRing.rotation.x = -Math.PI / 2;
+      outerRing.renderOrder = 6;
+      outerRing.userData.sharedGeo = !!sharedGeo;
+      holoGroup.add(outerRing);
+
+      const discMat = new THREE.MeshBasicMaterial({
+        color: holoHex,
+        transparent: true,
+        opacity: 0.22,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const innerDisc = new THREE.Mesh(discGeo, discMat);
+      innerDisc.rotation.x = -Math.PI / 2;
+      innerDisc.position.y = -0.02;
+      innerDisc.renderOrder = 5;
+      innerDisc.userData.sharedGeo = !!sharedGeo;
+      holoGroup.add(innerDisc);
+
+      // Secondary rising holographic pulse ring
+      const upperMat = new THREE.MeshBasicMaterial({
+        color: isGdi ? 0xaef6ff : 0xff7888,
+        transparent: true,
+        opacity: 0.55,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const upperRing = new THREE.Mesh(ringGeo, upperMat);
+      upperRing.rotation.x = -Math.PI / 2;
+      upperRing.position.y = 0.28;
+      upperRing.scale.setScalar(0.86);
+      upperRing.renderOrder = 7;
+      upperRing.userData.sharedGeo = !!sharedGeo;
+      holoGroup.add(upperRing);
+
+      animParts.padRings.push({
+        group: holoGroup,
+        outerRing,
+        innerDisc,
+        upperRing,
+        outerMat,
+        discMat,
+        upperMat,
+        lx: px,
+        lz: pz,
+        sparkTimer: Math.random() * 0.3,
+      });
     }
+
     // Control Tower on back edge
     if (isGdi) {
-      // GDI Armored Airfield ATC Bunker + Hangar bay
-      addMesh(root, new THREE.BoxGeometry(2.6, 2.2, 1.8), pal.armor, 0, 1.55, -R * 0.82);
-      addMesh(root, new THREE.BoxGeometry(1.9, 1.6, 1.5), pal.armor, 0, 3.2, -R * 0.82);
-      addMesh(root, new THREE.BoxGeometry(1.75, 0.55, 0.22), pal.glass, 0, 3.45, -R * 0.82 + 0.72);
-      addMesh(root, new THREE.BoxGeometry(2.2, 0.18, 0.22), pal.glow, 0, 2.55, -R * 0.82 + 0.86);
+      // GDI Armored Airfield ATC Bunker + Hangar bay with angled wings & exhaust stacks
+      addMesh(root, new THREE.BoxGeometry(2.8, 2.1, 1.65), pal.armor, 0, 1.5, -R * 0.84);
+      addMesh(root, new THREE.CylinderGeometry(1.15, 1.5, 1.65, 8), pal.armor, 0, 3.25, -R * 0.84, 0, Math.PI / 8, 0);
+      addMesh(root, new THREE.BoxGeometry(1.9, 0.52, 0.24), pal.glass, 0, 3.48, -R * 0.84 + 0.88);
+      addMesh(root, new THREE.BoxGeometry(2.35, 0.16, 0.24), pal.glow, 0, 2.52, -R * 0.84 + 0.86);
+      for (const sx of [-1.55, 1.55]) {
+        addMesh(root, new THREE.BoxGeometry(0.45, 1.75, 1.35), pal.darkMetal, sx, 1.35, -R * 0.84, 0, 0, sx < 0 ? 0.16 : -0.16);
+      }
     } else {
       // Nod Obsidian Air Tower Spire
-      addMesh(root, new THREE.CylinderGeometry(1.0, 1.65, 3.2, 6), pal.armor, 0, 2.05, -R * 0.8);
-      addMesh(root, new THREE.CylinderGeometry(0.55, 1.05, 1.9, 6), pal.darkMetal, 0, 4.2, -R * 0.8);
-      addMesh(root, new THREE.BoxGeometry(0.26, 2.8, 1.6), pal.glow, 0, 2.7, -R * 0.8);
+      addMesh(root, new THREE.CylinderGeometry(1.05, 1.68, 3.25, 6), pal.armor, 0, 2.08, -R * 0.82);
+      addMesh(root, new THREE.CylinderGeometry(0.55, 1.08, 1.95, 6), pal.darkMetal, 0, 4.25, -R * 0.82);
+      addMesh(root, new THREE.BoxGeometry(0.28, 2.85, 1.65), pal.glow, 0, 2.75, -R * 0.82);
+      for (const sx of [-1.25, 1.25]) {
+        addMesh(root, new THREE.BoxGeometry(0.32, 2.8, 0.78), pal.darkMetal, sx, 1.95, -R * 0.82, 0, 0, sx < 0 ? -0.22 : 0.22);
+      }
     }
     // Spinning radar dish on tower roof
     const radar = new THREE.Group();
-    radar.position.set(0, isGdi ? 4.35 : 5.35, -R * 0.82);
+    radar.position.set(0, isGdi ? 4.35 : 5.38, -R * 0.84);
     root.add(radar);
-    addMesh(radar, new THREE.CylinderGeometry(0.12, 0.16, 0.6, 6), pal.darkMetal, 0, 0.25, 0);
-    addMesh(radar, new THREE.BoxGeometry(1.8, 0.52, 0.16), pal.trim, 0, 0.65, 0);
-    addMesh(radar, new THREE.BoxGeometry(1.6, 0.14, 0.2), pal.glow, 0, 0.65, 0.06);
+    addMesh(radar, new THREE.CylinderGeometry(0.12, 0.18, 0.65, 6), pal.darkMetal, 0, 0.28, 0);
+    addMesh(radar, new THREE.BoxGeometry(1.9, 0.54, 0.16), pal.trim, 0, 0.68, 0);
+    addMesh(radar, new THREE.BoxGeometry(1.65, 0.14, 0.2), pal.glow, 0, 0.68, 0.06);
     animParts.radars.push({ obj: radar, speed: 2.1 });
   } else if (bType === 'armory') {
     const R = radius || 3.4;
-    addMesh(root, new THREE.CylinderGeometry(R * 0.92, R * 0.98, 0.45, 8), pal.concrete, 0, 0.225, 0);
+    // Layered chamfered concrete foundation plinth
+    addMesh(root, new THREE.CylinderGeometry(R * 0.92, R * 1.02, 0.48, 8), pal.concrete, 0, 0.24, 0);
+    addMesh(root, new THREE.CylinderGeometry(R * 0.84, R * 0.9, 0.22, 8), pal.darkMetal, 0, 0.56, 0);
+
     if (isGdi) {
-      // GDI Fortified Armory Bunker
-      addMesh(root, new THREE.BoxGeometry(R * 1.45, 1.95, R * 1.25), pal.armor, 0, 1.38, 0);
-      addMesh(root, new THREE.BoxGeometry(R * 1.12, 0.95, R * 0.95), pal.trim, 0, 2.75, -0.2);
-      // Recessed bay door + overhead hazard header
-      addMesh(root, new THREE.BoxGeometry(1.85, 1.35, 0.25), pal.darkMetal, 0, 1.15, R * 0.62);
-      addMesh(root, new THREE.BoxGeometry(2.1, 0.22, 0.3), pal.hazard, 0, 1.92, R * 0.64);
-      // Glowing cyan tactical strips
-      addMesh(root, new THREE.BoxGeometry(R * 1.48, 0.14, 0.16), pal.glow, 0, 2.25, R * 0.62);
-      addMesh(root, new THREE.BoxGeometry(0.16, 0.14, R * 1.28), pal.glow, R * 0.72, 2.25, 0);
-      addMesh(root, new THREE.BoxGeometry(0.16, 0.14, R * 1.28), pal.glow, -R * 0.72, 2.25, 0);
-      // Roof comms array
-      const radar = new THREE.Group();
-      radar.position.set(0.8, 3.25, -0.3);
-      root.add(radar);
-      addMesh(radar, new THREE.CylinderGeometry(0.1, 0.14, 0.9, 6), pal.darkMetal, 0, 0.45, 0);
-      addMesh(radar, new THREE.CylinderGeometry(0.75, 0.2, 0.35, 8), pal.trim, 0, 0.95, 0.2, 0.9, 0, 0);
-      animParts.radars.push({ obj: radar, speed: 1.5 });
-    } else {
-      // Nod Secret Shrine — angular dark obsidian temple with crimson spires
-      addMesh(root, new THREE.CylinderGeometry(R * 0.68, R * 0.88, 2.2, 6), pal.armor, 0, 1.5, 0);
-      addMesh(root, new THREE.ConeGeometry(R * 0.52, 2.4, 6), pal.darkMetal, 0, 3.7, 0);
-      // Glowing crimson ritual fins & core
-      for (let i = 0; i < 6; i++) {
-        const a = (i / 6) * Math.PI * 2;
-        const fin = new THREE.Group();
-        fin.rotation.y = a;
-        root.add(fin);
-        addMesh(fin, new THREE.BoxGeometry(0.32, 3.1, 0.85), pal.darkMetal, 0, 2.0, R * 0.66, -0.18, 0, 0);
-        const strip = addMesh(fin, new THREE.BoxGeometry(0.14, 2.4, 0.16), pal.glow, 0, 2.1, R * 0.85, -0.18, 0, 0);
-        animParts.beacons.push(strip);
+      // GDI Fortified Armory — Chamfered multi-tier armored citadel (zero flat boxiness!)
+      // Sloped lower armored bastion (chamfered octagonal hull)
+      addMesh(root, new THREE.CylinderGeometry(R * 0.72, R * 0.84, 1.72, 8), pal.armor, 0, 1.48, 0, 0, Math.PI / 8, 0);
+      // Mid armor collar belt
+      addMesh(root, new THREE.CylinderGeometry(R * 0.75, R * 0.75, 0.24, 8), pal.darkMetal, 0, 2.38, 0, 0, Math.PI / 8, 0);
+      // Layered chamfered upper command deck (sloped octagon)
+      addMesh(root, new THREE.CylinderGeometry(R * 0.48, R * 0.64, 1.05, 8), pal.trim, 0, 2.98, -0.12, 0, Math.PI / 8, 0);
+      // Cantilevered tactical command visor bridge on upper deck
+      addMesh(root, new THREE.BoxGeometry(R * 0.94, 0.56, R * 0.78), pal.armor, 0, 3.12, 0.26);
+      // Recessed glowing cyan tactical slit windows (front + side observation slits)
+      addMesh(root, new THREE.BoxGeometry(R * 0.82, 0.22, 0.16), pal.glass, 0, 3.18, 0.66);
+      addMesh(root, new THREE.BoxGeometry(R * 0.78, 0.1, 0.18), pal.glow, 0, 3.04, 0.67);
+      for (const sx of [-1, 1]) {
+        addMesh(root, new THREE.BoxGeometry(0.16, 0.18, R * 0.52), pal.glass, sx * R * 0.48, 3.18, 0.26);
+        addMesh(root, new THREE.BoxGeometry(0.18, 0.08, R * 0.48), pal.glow, sx * R * 0.49, 3.04, 0.26);
       }
-      const orb = addMesh(root, new THREE.OctahedronGeometry(0.55, 0), pal.glow, 0, 5.15, 0);
-      animParts.rotators.push({ obj: orb, speed: 1.6, axis: 'y' });
-      animParts.beacons.push(orb);
-    }
-  } else if (bType === 'techcenter') {
-    const R = radius || 4.4;
-    addMesh(root, new THREE.CylinderGeometry(R * 0.94, R * 1.0, 0.5, 8), pal.concrete, 0, 0.25, 0);
-    if (isGdi) {
-      // GDI High-Tech Command Complex
-      addMesh(root, new THREE.BoxGeometry(R * 1.55, 2.1, R * 1.38), pal.armor, 0, 1.5, 0);
-      addMesh(root, new THREE.BoxGeometry(R * 1.15, 1.35, R * 1.05), pal.trim, 0, 3.15, -0.2);
-      // Cantilevered upper lab deck with glowing cyan windows
-      addMesh(root, new THREE.BoxGeometry(R * 1.32, 0.65, R * 0.9), pal.armor, 0, 4.05, 0.35);
-      addMesh(root, new THREE.BoxGeometry(R * 1.18, 0.38, 0.16), pal.glow, 0, 4.05, 0.82);
-      addMesh(root, new THREE.BoxGeometry(R * 1.46, 0.42, 0.16), pal.glass, 0, 2.0, R * 0.7);
-      // Twin armored buttresses
-      for (const sx of [-R * 0.68, R * 0.68]) {
-        addMesh(root, new THREE.BoxGeometry(0.75, 2.8, R * 1.15), pal.darkMetal, sx, 1.85, 0);
-        addMesh(root, new THREE.BoxGeometry(0.22, 0.18, R * 1.05), pal.glow, sx, 3.3, 0);
-      }
-      // Large spinning satellite uplink dish
-      const radar = new THREE.Group();
-      radar.position.set(0, 4.45, -0.35);
-      root.add(radar);
-      addMesh(radar, new THREE.CylinderGeometry(0.24, 0.34, 1.0, 8), pal.darkMetal, 0, 0.45, 0);
-      addMesh(radar, new THREE.CylinderGeometry(1.45, 0.3, 0.55, 12), pal.armor, 0, 1.25, 0.25, 0.85, 0, 0);
-      const emitter = addMesh(radar, new THREE.SphereGeometry(0.24, 8, 8), pal.glow, 0, 1.45, 0.65);
-      animParts.radars.push({ obj: radar, speed: 1.15 });
-      animParts.beacons.push(emitter);
-    } else {
-      // Nod Obsidian Tech Lab — faceted monolith + glowing crimson core & orbiting ring
-      addMesh(root, new THREE.CylinderGeometry(R * 0.72, R * 0.92, 2.0, 6), pal.darkMetal, 0, 1.45, 0);
-      addMesh(root, new THREE.CylinderGeometry(R * 0.55, R * 0.74, 2.4, 6), pal.armor, 0, 3.4, 0);
-      // Glowing crimson Tiberium research containment core
-      const core = addMesh(root, new THREE.CylinderGeometry(0.95, 0.95, 3.8, 10), pal.glow, 0, 3.1, 0);
-      animParts.beacons.push(core);
-      // 4 angled obsidian containment claws
+
+      // 4 heavy angled armored buttress ribs clamping the corners
       for (let i = 0; i < 4; i++) {
         const g = new THREE.Group();
         g.rotation.y = i * Math.PI * 0.5 + Math.PI * 0.25;
         root.add(g);
-        addMesh(g, new THREE.BoxGeometry(0.65, 4.2, 1.1), pal.armor, 0, 2.7, R * 0.55, -0.22, 0, 0);
-        addMesh(g, new THREE.BoxGeometry(0.18, 3.5, 0.18), pal.glow, 0, 2.8, R * 0.78, -0.22, 0, 0);
+        addMesh(g, new THREE.BoxGeometry(0.56, 2.35, 0.95), pal.darkMetal, 0, 1.68, R * 0.68, -0.24, 0, 0);
+        addMesh(g, new THREE.BoxGeometry(0.32, 1.95, 0.34), pal.armor, 0, 1.72, R * 0.82, -0.24, 0, 0);
+        const strip = addMesh(g, new THREE.BoxGeometry(0.14, 0.78, 0.14), pal.glow, 0, 2.32, R * 0.86, -0.24, 0, 0);
+        animParts.beacons.push(strip);
       }
-      // Spinning emitter halo on roof
+
+      // Recessed armored infantry bay door + hazard lintel + glowing side bollards
+      addMesh(root, new THREE.BoxGeometry(2.15, 1.55, 0.55), pal.darkMetal, 0, 1.32, R * 0.66);
+      addMesh(root, new THREE.BoxGeometry(1.55, 1.18, 0.26), pal.glass, 0, 1.24, R * 0.88);
+      addMesh(root, new THREE.BoxGeometry(2.3, 0.22, 0.62), pal.hazard, 0, 2.12, R * 0.7);
+      for (const sx of [-1.06, 1.06]) {
+        addMesh(root, new THREE.BoxGeometry(0.32, 1.52, 0.42), pal.armor, sx, 1.35, R * 0.84);
+        const bol = addMesh(root, new THREE.BoxGeometry(0.14, 0.22, 0.14), pal.glow, sx, 2.18, R * 0.95);
+        animParts.beacons.push(bol);
+      }
+
+      // Twin industrial cooling exhaust stacks on rear flank
+      for (const sx of [-0.95, 0.95]) {
+        addMesh(root, new THREE.CylinderGeometry(0.22, 0.3, 1.75, 8), pal.darkMetal, sx, 2.75, -R * 0.56);
+        addMesh(root, new THREE.CylinderGeometry(0.28, 0.28, 0.16, 8), pal.trim, sx, 3.25, -R * 0.56);
+        addMesh(root, new THREE.CylinderGeometry(0.26, 0.26, 0.14, 8), pal.hazard, sx, 3.55, -R * 0.56);
+        addMesh(root, new THREE.CylinderGeometry(0.16, 0.16, 0.1, 8), pal.glow, sx, 3.64, -R * 0.56);
+      }
+
+      // Animated DUAL sensor & satellite comms arrays on upper roof
+      const dishPrimary = new THREE.Group();
+      dishPrimary.position.set(0.78, 3.52, -0.22);
+      root.add(dishPrimary);
+      addMesh(dishPrimary, new THREE.CylinderGeometry(0.12, 0.18, 0.95, 8), pal.darkMetal, 0, 0.45, 0);
+      addMesh(dishPrimary, new THREE.CylinderGeometry(0.88, 0.22, 0.36, 10), pal.trim, 0, 1.02, 0.2, 0.88, 0, 0);
+      const feed1 = addMesh(dishPrimary, new THREE.SphereGeometry(0.15, 8, 6), pal.glow, 0, 1.18, 0.48);
+      animParts.radars.push({ obj: dishPrimary, speed: 1.45 });
+      animParts.beacons.push(feed1);
+
+      const scannerSecondary = new THREE.Group();
+      scannerSecondary.position.set(-0.82, 3.52, -0.05);
+      root.add(scannerSecondary);
+      addMesh(scannerSecondary, new THREE.CylinderGeometry(0.08, 0.12, 1.25, 6), pal.darkMetal, 0, 0.62, 0);
+      addMesh(scannerSecondary, new THREE.BoxGeometry(1.15, 0.22, 0.14), pal.armor, 0, 1.22, 0);
+      addMesh(scannerSecondary, new THREE.BoxGeometry(1.0, 0.08, 0.18), pal.glow, 0, 1.22, 0.04);
+      animParts.radars.push({ obj: scannerSecondary, speed: -2.45 });
+    } else {
+      // Nod Secret Shrine — Layered chamfered obsidian citadel + buttress fins + dual ritual sensor crown
+      // Stepped hexagonal obsidian lower vault
+      addMesh(root, new THREE.CylinderGeometry(R * 0.72, R * 0.88, 1.65, 6), pal.armor, 0, 1.45, 0);
+      // Recessed glowing crimson tactical slit ring around sanctuary waist
+      addMesh(root, new THREE.CylinderGeometry(R * 0.74, R * 0.74, 0.22, 6), pal.darkMetal, 0, 2.34, 0);
+      addMesh(root, new THREE.CylinderGeometry(R * 0.72, R * 0.72, 0.12, 6), pal.glow, 0, 2.34, 0);
+      // Chamfered upper temple deck & tapered spire crown
+      addMesh(root, new THREE.CylinderGeometry(R * 0.44, R * 0.64, 1.35, 6), pal.darkMetal, 0, 3.05, 0);
+      addMesh(root, new THREE.ConeGeometry(R * 0.42, 1.65, 6), pal.armor, 0, 4.45, 0);
+
+      // Armored front portal archway with recessed crimson slit & twin braziers
+      addMesh(root, new THREE.BoxGeometry(1.85, 1.55, 0.72), pal.darkMetal, 0, 1.35, R * 0.68);
+      addMesh(root, new THREE.BoxGeometry(1.12, 1.15, 0.22), pal.glass, 0, 1.25, R * 0.96);
+      addMesh(root, new THREE.BoxGeometry(1.45, 0.16, 0.26), pal.glow, 0, 1.98, R * 0.98);
+
+      // 6 dramatic angled armored obsidian buttress ribs & glowing crimson ritual blades
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 + Math.PI / 6;
+        const fin = new THREE.Group();
+        fin.rotation.y = a;
+        root.add(fin);
+        addMesh(fin, new THREE.BoxGeometry(0.42, 3.25, 0.98), pal.darkMetal, 0, 2.05, R * 0.66, -0.22, 0, 0);
+        addMesh(fin, new THREE.BoxGeometry(0.24, 2.45, 0.42), pal.trim, 0, 2.15, R * 0.82, -0.22, 0, 0);
+        const strip = addMesh(fin, new THREE.BoxGeometry(0.14, 2.55, 0.16), pal.glow, 0, 2.15, R * 0.92, -0.22, 0, 0);
+        animParts.beacons.push(strip);
+      }
+
+      // Twin rear angled heat-exhaust vents
+      for (const sx of [-1.05, 1.05]) {
+        addMesh(root, new THREE.CylinderGeometry(0.18, 0.26, 1.5, 6), pal.darkMetal, sx, 2.55, -R * 0.58, -0.18, 0, 0);
+        addMesh(root, new THREE.CylinderGeometry(0.14, 0.14, 0.12, 6), pal.glow, sx, 3.28, -R * 0.72, -0.18, 0, 0);
+      }
+
+      // Dual animated apex sensor/ritual arrays: spinning inner crimson crystal + counter-rotating sensor ring
+      const orb = addMesh(root, new THREE.OctahedronGeometry(0.54, 0), pal.glow, 0, 5.45, 0);
+      animParts.rotators.push({ obj: orb, speed: 1.75, axis: 'y' });
+      animParts.beacons.push(orb);
+
+      const sensorRing = new THREE.Group();
+      sensorRing.position.set(0, 4.75, 0);
+      root.add(sensorRing);
+      addMesh(sensorRing, new THREE.TorusGeometry(1.18, 0.09, 6, 12), pal.trim, 0, 0, 0, Math.PI / 2, 0, 0);
+      addMesh(sensorRing, new THREE.BoxGeometry(2.5, 0.12, 0.16), pal.darkMetal, 0, 0, 0);
+      addMesh(sensorRing, new THREE.BoxGeometry(0.16, 0.12, 2.5), pal.glow, 0, 0, 0);
+      animParts.rotators.push({ obj: sensorRing, speed: -1.35, axis: 'y' });
+    }
+  } else if (bType === 'techcenter') {
+    const R = radius || 4.4;
+    // Layered octagonal concrete apron + armored plinth
+    addMesh(root, new THREE.CylinderGeometry(R * 0.94, R * 1.04, 0.52, 8), pal.concrete, 0, 0.26, 0);
+    addMesh(root, new THREE.CylinderGeometry(R * 0.86, R * 0.92, 0.24, 8), pal.darkMetal, 0, 0.62, 0);
+
+    if (isGdi) {
+      // GDI High-Tech Research & Command Complex — Chamfered multi-deck silhouette!
+      // Lower sloped octagonal armored citadel
+      addMesh(root, new THREE.CylinderGeometry(R * 0.74, R * 0.86, 1.95, 8), pal.armor, 0, 1.65, 0, 0, Math.PI / 8, 0);
+      // Recessed front atrium glass & cyan tactical slit windows
+      addMesh(root, new THREE.BoxGeometry(R * 1.15, 0.62, 0.34), pal.darkMetal, 0, 1.85, R * 0.72);
+      addMesh(root, new THREE.BoxGeometry(R * 1.02, 0.38, 0.18), pal.glass, 0, 1.88, R * 0.86);
+      addMesh(root, new THREE.BoxGeometry(R * 0.98, 0.1, 0.2), pal.glow, 0, 1.62, R * 0.87);
+
+      // Layered chamfered upper research deck (stepped octagon + forward cantilevered lab wing)
+      addMesh(root, new THREE.CylinderGeometry(R * 0.52, R * 0.68, 1.38, 8), pal.trim, 0, 3.25, -0.18, 0, Math.PI / 8, 0);
+      addMesh(root, new THREE.BoxGeometry(R * 1.24, 0.72, R * 0.82), pal.armor, 0, 3.85, 0.42);
+      addMesh(root, new THREE.BoxGeometry(R * 1.12, 0.24, R * 0.72), pal.darkMetal, 0, 4.3, 0.38);
+      // Upper glowing tactical slit windows (panoramic front + side slits)
+      addMesh(root, new THREE.BoxGeometry(R * 1.08, 0.24, 0.16), pal.glass, 0, 3.9, 0.82);
+      addMesh(root, new THREE.BoxGeometry(R * 1.02, 0.1, 0.18), pal.glow, 0, 3.72, 0.83);
+      for (const sx of [-1, 1]) {
+        addMesh(root, new THREE.BoxGeometry(0.16, 0.2, R * 0.56), pal.glass, sx * R * 0.62, 3.9, 0.42);
+        addMesh(root, new THREE.BoxGeometry(0.18, 0.08, R * 0.52), pal.glow, sx * R * 0.63, 3.72, 0.42);
+      }
+
+      // 4 heavy angled armored buttress ribs with glowing cyan energy conduits
+      for (let i = 0; i < 4; i++) {
+        const g = new THREE.Group();
+        g.rotation.y = i * Math.PI * 0.5 + Math.PI * 0.25;
+        root.add(g);
+        addMesh(g, new THREE.BoxGeometry(0.72, 3.15, 1.18), pal.darkMetal, 0, 2.02, R * 0.72, -0.22, 0, 0);
+        addMesh(g, new THREE.BoxGeometry(0.42, 2.65, 0.44), pal.armor, 0, 2.1, R * 0.9, -0.22, 0, 0);
+        const conduit = addMesh(g, new THREE.BoxGeometry(0.16, 2.1, 0.16), pal.glow, 0, 2.15, R * 0.96, -0.22, 0, 0);
+        animParts.beacons.push(conduit);
+      }
+
+      // 4 industrial cooling exhaust stacks along rear reactor gallery
+      for (const sx of [-1.55, -0.78, 0.78, 1.55]) {
+        addMesh(root, new THREE.CylinderGeometry(0.24, 0.34, 2.25, 8), pal.darkMetal, sx, 2.95, -R * 0.66);
+        addMesh(root, new THREE.CylinderGeometry(0.32, 0.32, 0.18, 8), pal.trim, sx, 3.65, -R * 0.66);
+        addMesh(root, new THREE.CylinderGeometry(0.28, 0.28, 0.14, 8), pal.hazard, sx, 3.98, -R * 0.66);
+        addMesh(root, new THREE.CylinderGeometry(0.17, 0.17, 0.1, 8), pal.glow, sx, 4.1, -R * 0.66);
+      }
+
+      // Animated DUAL satellite / sensor arrays: primary orbital uplink dish + secondary telemetry radar
+      const dishPrimary = new THREE.Group();
+      dishPrimary.position.set(-0.75, 4.42, -0.32);
+      root.add(dishPrimary);
+      addMesh(dishPrimary, new THREE.CylinderGeometry(0.24, 0.36, 1.05, 8), pal.darkMetal, 0, 0.48, 0);
+      addMesh(dishPrimary, new THREE.CylinderGeometry(1.48, 0.32, 0.56, 12), pal.armor, 0, 1.28, 0.26, 0.85, 0, 0);
+      addMesh(dishPrimary, new THREE.CylinderGeometry(1.52, 1.46, 0.1, 12), pal.trim, 0, 1.42, 0.42, 0.85, 0, 0);
+      const emitter1 = addMesh(dishPrimary, new THREE.SphereGeometry(0.24, 8, 8), pal.glow, 0, 1.52, 0.72);
+      animParts.radars.push({ obj: dishPrimary, speed: 1.15 });
+      animParts.beacons.push(emitter1);
+
+      const radarSecondary = new THREE.Group();
+      radarSecondary.position.set(1.38, 4.42, 0.12);
+      root.add(radarSecondary);
+      addMesh(radarSecondary, new THREE.CylinderGeometry(0.14, 0.22, 1.35, 8), pal.darkMetal, 0, 0.68, 0);
+      addMesh(radarSecondary, new THREE.BoxGeometry(1.65, 0.36, 0.16), pal.trim, 0, 1.38, 0);
+      addMesh(radarSecondary, new THREE.BoxGeometry(1.45, 0.12, 0.2), pal.glow, 0, 1.38, 0.05);
+      const emitter2 = addMesh(radarSecondary, new THREE.SphereGeometry(0.16, 8, 6), pal.glow, 0, 1.72, 0);
+      animParts.radars.push({ obj: radarSecondary, speed: -2.2 });
+      animParts.beacons.push(emitter2);
+    } else {
+      // Nod Obsidian Tech Lab — Chamfered multi-tier monolith, containment ribs, exhaust stacks & dual emitter arrays
+      // Stepped lower hexagonal bunker deck
+      addMesh(root, new THREE.CylinderGeometry(R * 0.76, R * 0.92, 1.85, 6), pal.darkMetal, 0, 1.55, 0);
+      // Chamfered mid laboratory gallery with recessed crimson tactical slit windows
+      addMesh(root, new THREE.CylinderGeometry(R * 0.62, R * 0.76, 1.35, 6), pal.armor, 0, 3.05, 0);
+      for (let i = 0; i < 6; i++) {
+        const g = new THREE.Group();
+        g.rotation.y = (i / 6) * Math.PI * 2;
+        root.add(g);
+        addMesh(g, new THREE.BoxGeometry(1.55, 0.28, 0.18), pal.glass, 0, 3.05, R * 0.68);
+        addMesh(g, new THREE.BoxGeometry(1.42, 0.1, 0.2), pal.glow, 0, 2.86, R * 0.69);
+      }
+      // Chamfered upper vault deck
+      addMesh(root, new THREE.CylinderGeometry(R * 0.42, R * 0.58, 1.15, 6), pal.darkMetal, 0, 4.25, 0);
+
+      // Glowing crimson Tiberium research containment core visible through ribs
+      const core = addMesh(root, new THREE.CylinderGeometry(1.02, 1.02, 4.15, 10), pal.glow, 0, 3.25, 0);
+      animParts.beacons.push(core);
+
+      // 6 angled armored obsidian containment buttress claws
+      for (let i = 0; i < 6; i++) {
+        const g = new THREE.Group();
+        g.rotation.y = (i / 6) * Math.PI * 2 + Math.PI / 6;
+        root.add(g);
+        addMesh(g, new THREE.BoxGeometry(0.62, 4.35, 1.15), pal.armor, 0, 2.75, R * 0.62, -0.22, 0, 0);
+        addMesh(g, new THREE.BoxGeometry(0.34, 3.55, 0.45), pal.trim, 0, 2.82, R * 0.82, -0.22, 0, 0);
+        const blade = addMesh(g, new THREE.BoxGeometry(0.16, 3.45, 0.18), pal.glow, 0, 2.88, R * 0.92, -0.22, 0, 0);
+        animParts.beacons.push(blade);
+      }
+
+      // 4 angled cooling exhaust stacks along the rear flanks
+      for (const [sx, sz] of [[-1.65, -R * 0.58], [-0.85, -R * 0.74], [0.85, -R * 0.74], [1.65, -R * 0.58]]) {
+        addMesh(root, new THREE.CylinderGeometry(0.22, 0.32, 2.2, 6), pal.darkMetal, sx, 2.75, sz, -0.14, 0, 0);
+        addMesh(root, new THREE.CylinderGeometry(0.28, 0.28, 0.16, 6), pal.trim, sx, 3.55, sz - 0.1, -0.14, 0, 0);
+        addMesh(root, new THREE.CylinderGeometry(0.16, 0.16, 0.12, 6), pal.glow, sx, 3.85, sz - 0.14, -0.14, 0, 0);
+      }
+
+      // Animated DUAL sensor / emitter arrays: primary spinning halo + secondary counter-rotating obsidian dish spire
       const halo = new THREE.Group();
       halo.position.set(0, 5.15, 0);
       root.add(halo);
-      addMesh(halo, new THREE.TorusGeometry(1.55, 0.14, 8, 18), pal.trim, 0, 0, 0, Math.PI / 2, 0, 0);
-      addMesh(halo, new THREE.BoxGeometry(3.2, 0.16, 0.22), pal.glow, 0, 0, 0);
+      addMesh(halo, new THREE.TorusGeometry(1.72, 0.14, 8, 18), pal.trim, 0, 0, 0, Math.PI / 2, 0, 0);
+      addMesh(halo, new THREE.BoxGeometry(3.45, 0.16, 0.22), pal.glow, 0, 0, 0);
       animParts.rotators.push({ obj: halo, speed: 1.45, axis: 'y' });
+
+      const spireDish = new THREE.Group();
+      spireDish.position.set(0, 5.55, 0);
+      root.add(spireDish);
+      addMesh(spireDish, new THREE.CylinderGeometry(0.16, 0.26, 1.15, 6), pal.darkMetal, 0, 0.45, 0);
+      addMesh(spireDish, new THREE.BoxGeometry(0.24, 1.15, 1.65), pal.armor, 0, 1.15, 0.2, 0.35, 0, 0);
+      const apex = addMesh(spireDish, new THREE.OctahedronGeometry(0.32, 0), pal.glow, 0, 1.75, 0.35);
+      animParts.radars.push({ obj: spireDish, speed: -2.1 });
+      animParts.beacons.push(apex);
     }
   } else if (bType === 'aa') {
     const R = radius || 2.1;
     // Armored octagonal AA emplacement
-    addMesh(root, new THREE.CylinderGeometry(R * 0.92, R * 1.0, 0.55, 8), pal.concrete, 0, 0.275, 0);
-    addMesh(root, new THREE.CylinderGeometry(R * 0.72, R * 0.84, 0.85, 8), pal.darkMetal, 0, 0.95, 0);
+    addMesh(root, new THREE.CylinderGeometry(R * 0.92, R * 1.04, 0.55, 8), pal.concrete, 0, 0.275, 0);
+    addMesh(root, new THREE.CylinderGeometry(R * 0.72, R * 0.86, 0.88, 8), pal.darkMetal, 0, 0.96, 0);
     // Rotating turret assembly (tracks targets via building.turretYaw!)
     const turret = new THREE.Group();
     turret.position.set(0, 1.42, 0);
@@ -805,13 +1102,17 @@ function buildProceduralStructure(modelKey, faction, radius, palettes) {
     animParts.turret = turret;
 
     if (isGdi) {
-      // GDI Twin Flak Autocannon Battery
-      addMesh(turret, new THREE.BoxGeometry(1.7, 1.05, 1.9), pal.armor, 0, 0.55, -0.1);
+      // GDI Twin Flak Autocannon Battery with articulated recoiling barrels
+      addMesh(turret, new THREE.BoxGeometry(1.72, 1.05, 1.92), pal.armor, 0, 0.55, -0.1);
       addMesh(turret, new THREE.BoxGeometry(1.3, 0.22, 0.25), pal.glow, 0, 1.12, 0.45);
-      // Twin elevated flak barrels
       for (const sx of [-0.46, 0.46]) {
-        addMesh(turret, new THREE.CylinderGeometry(0.13, 0.17, 2.35, 8), pal.darkMetal, sx, 1.15, 1.15, 1.12, 0, 0);
-        addMesh(turret, new THREE.CylinderGeometry(0.2, 0.2, 0.32, 8), pal.hazard, sx, 1.62, 2.15, 1.12, 0, 0);
+        const bGroup = new THREE.Group();
+        bGroup.position.set(sx, 0.92, 0.45);
+        bGroup.rotation.x = -0.45; // Elevated flak pitch
+        turret.add(bGroup);
+        addMesh(bGroup, new THREE.CylinderGeometry(0.13, 0.18, 2.4, 8), pal.darkMetal, 0, 0, 1.15, Math.PI / 2, 0, 0);
+        addMesh(bGroup, new THREE.CylinderGeometry(0.21, 0.21, 0.34, 8), pal.hazard, 0, 0, 2.2, Math.PI / 2, 0, 0);
+        animParts.recoilBarrels.push({ obj: bGroup, baseZ: 0.45 });
       }
       // Side target acquisition radar
       const dish = addMesh(turret, new THREE.BoxGeometry(0.18, 0.85, 0.9), pal.trim, 1.02, 0.95, -0.2);
@@ -829,14 +1130,15 @@ function buildProceduralStructure(modelKey, faction, radius, palettes) {
         addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, 0.16, 0.16, 0.98, Math.PI / 2, 0, 0);
         addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, -0.16, -0.16, 0.98, Math.PI / 2, 0, 0);
         addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, 0.16, -0.16, 0.98, Math.PI / 2, 0, 0);
+        animParts.recoilBarrels.push({ obj: pod, baseZ: 0.15 });
       }
       addMesh(turret, new THREE.BoxGeometry(0.42, 0.26, 0.75), pal.glow, 0, 1.15, 0.25);
     }
   } else {
     // Graceful tactical fallback structure while GLB is streaming
     const R = radius || 3.4;
-    addMesh(root, new THREE.CylinderGeometry(R * 0.9, R * 0.96, 0.45, 8), pal.concrete, 0, 0.225, 0);
-    addMesh(root, new THREE.BoxGeometry(R * 1.35, 1.85, R * 1.25), pal.armor, 0, 1.35, 0);
+    addMesh(root, new THREE.CylinderGeometry(R * 0.9, R * 0.98, 0.45, 8), pal.concrete, 0, 0.225, 0);
+    addMesh(root, new THREE.CylinderGeometry(R * 0.68, R * 0.8, 1.85, 8), pal.armor, 0, 1.35, 0, 0, Math.PI / 8, 0);
     addMesh(root, new THREE.BoxGeometry(R * 0.95, 0.9, R * 0.9), pal.trim, 0, 2.65, 0);
     addMesh(root, new THREE.BoxGeometry(R * 1.2, 0.18, 0.2), pal.glow, 0, 2.1, R * 0.64);
   }
@@ -1003,10 +1305,28 @@ export class ModelManager {
     this.rootGroup.name = 'EntityModelsRoot';
     this.scene.add(this.rootGroup);
 
+    // Shared photorealistic PBR WebP textures (riveted steel & poured concrete)
+    const maxAniso =
+      this.renderer && this.renderer.capabilities && typeof this.renderer.capabilities.getMaxAnisotropy === 'function'
+        ? Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
+        : 4;
+    this._pbrTex = loadProceduralPBRTextures(maxAniso, () => {
+      for (const pal of Object.values(this.palettes || {})) {
+        for (const mat of Object.values(pal)) mat.needsUpdate = true;
+      }
+      // Refresh any already-cached V2 procedural structure portraits once WebP maps decode
+      for (const key of Array.from(this.portraits.keys())) {
+        if (/:(crane|silo|airfield|armory|techcenter|def_aa|aa)$/.test(key)) {
+          const fac = key.startsWith('nod') ? 'nod' : 'gdi';
+          this._enqueuePortrait(key, fac);
+        }
+      }
+    });
+
     // Shared procedural palettes & tactical assets
     this.palettes = {
-      gdi: createPalette('gdi'),
-      nod: createPalette('nod'),
+      gdi: createPalette('gdi', this._pbrTex),
+      nod: createPalette('nod', this._pbrTex),
     };
     this._sharedGeo = {
       shadowPlane: new THREE.PlaneGeometry(1, 1),
@@ -1016,7 +1336,16 @@ export class ModelManager {
       selRing: new THREE.PlaneGeometry(1, 1),
       obeliskOrb: new THREE.SphereGeometry(0.45, 12, 10),
       smokePuff: new THREE.PlaneGeometry(1, 1),
+      padRing: new THREE.RingGeometry(1.24, 1.58, 24),
+      padDisc: new THREE.CircleGeometry(1.22, 24),
+      vtolCone: new THREE.ConeGeometry(0.32, 1.45, 10, 1, true),
+      vtolCore: new THREE.ConeGeometry(0.16, 0.92, 8, 1, true),
     };
+    // Shift thruster cone pivots to their nozzle base so scaling Y elongates smoothly downward
+    this._sharedGeo.vtolCone.rotateX(Math.PI);
+    this._sharedGeo.vtolCone.translate(0, -0.725, 0);
+    this._sharedGeo.vtolCore.rotateX(Math.PI);
+    this._sharedGeo.vtolCore.translate(0, -0.46, 0);
     this._sharedTex = {
       contactShadow: createContactShadowTexture(),
       wrenchBeacon: createWrenchBeaconTexture(),
@@ -1126,6 +1455,9 @@ export class ModelManager {
     this._portraitFallback = new Map();
     this._studio = null;
 
+    // Reusable per-frame lookup map (zero GC)
+    this._unitById = new Map();
+
     // Optional external visibility callback
     this._visibilityFn = null;
     this._elapsed = 0;
@@ -1144,10 +1476,28 @@ export class ModelManager {
         }),
         this.bus.on('weapon:fired', (ev) => {
           if (!ev || !ev.src) return;
+          const fireYaw =
+            ev.tx !== undefined && ev.sx !== undefined
+              ? Math.atan2(ev.tx - ev.sx, ev.tz - ev.sz)
+              : null;
+          const isHeavyWpn =
+            ev.wpn === 'cannon' ||
+            ev.wpn === 'railgun' ||
+            ev.wpn === 'artillery' ||
+            ev.wpn === 'epic' ||
+            ev.wpn === 'obelisk' ||
+            ev.wpn === 'sonic';
+          const kickAmt = isHeavyWpn ? 1.0 : 0.72;
           const uNode = this.unitNodes.get(ev.src.id);
-          if (uNode) uNode.fireRecoil = Math.min(1, uNode.fireRecoil + 0.85);
+          if (uNode) {
+            uNode.fireRecoil = Math.min(1.15, uNode.fireRecoil * 0.35 + kickAmt);
+            if (fireYaw !== null) uNode.recoilYaw = fireYaw;
+          }
           const bNode = this.buildingNodes.get(ev.src.id);
-          if (bNode) bNode.fireRecoil = Math.min(1, bNode.fireRecoil + 0.85);
+          if (bNode) {
+            bNode.fireRecoil = Math.min(1.15, bNode.fireRecoil * 0.35 + kickAmt);
+            if (fireYaw !== null) bNode.recoilYaw = fireYaw;
+          }
         })
       );
     }
@@ -1158,6 +1508,33 @@ export class ModelManager {
 
   setVisibilityFn(fn) {
     this._visibilityFn = fn;
+  }
+
+  // Consistent world-space muzzle height & forward point lookup for vehicles/defenses
+  getMuzzlePoint(entityId, fallback = null) {
+    const uNode = this.unitNodes.get(entityId);
+    if (uNode) {
+      const yaw = uNode.recoilYaw ?? uNode.tiltGroup.rotation.y ?? 0;
+      const fwd = uNode.muzzleForward || 1.2;
+      const h = uNode.muzzleHeight || 1.4;
+      return {
+        x: uNode.root.position.x + Math.sin(yaw) * fwd,
+        y: uNode.root.position.y + (uNode.spec && uNode.spec.air ? uNode.altitude : 0) + h,
+        z: uNode.root.position.z + Math.cos(yaw) * fwd,
+      };
+    }
+    const bNode = this.buildingNodes.get(entityId);
+    if (bNode) {
+      const yaw = bNode.recoilYaw ?? bNode.root.rotation.y ?? 0;
+      const fwd = bNode.muzzleForward || 1.4;
+      const h = bNode.muzzleHeight || bNode.visualHeight * 0.72;
+      return {
+        x: bNode.root.position.x + Math.sin(yaw) * fwd,
+        y: bNode.root.position.y + h,
+        z: bNode.root.position.z + Math.cos(yaw) * fwd,
+      };
+    }
+    return fallback;
   }
 
   // --------------------------------------------------------------------------
@@ -1279,8 +1656,8 @@ export class ModelManager {
         else wave2.push(['unit', k, cfg]);
       }
 
-      // Stream Wave 1 first (limited concurrency so frame rate stays silky smooth)
-      const runPool = async (items, concurrency = 4) => {
+      // Stream Wave 1 first (6 concurrent requests so hero buildings & tanks appear immediately!)
+      const runPool = async (items, concurrency = 6) => {
         let idx = 0;
         const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
           while (idx < items.length) {
@@ -1291,8 +1668,8 @@ export class ModelManager {
         await Promise.all(workers);
       };
 
-      await runPool(wave1, 4);
-      await runPool(wave2, 3);
+      await runPool(wave1, 6);
+      await runPool(wave2, 4);
     })();
     this._lastLoadPromise = p;
     return p;
@@ -1612,19 +1989,116 @@ export class ModelManager {
       node.animParts = null;
       node.usingPlaceholder = false;
       node.visualHeight = Math.max(2.6, tmpl.height);
+      node.muzzleHeight = node.type === 'def_heavy' ? tmpl.height * 0.92 : tmpl.height * 0.68;
+      node.muzzleForward = node.radius * 0.85;
       // GLB defense turrets rotate whole turret mesh cleanly while base shadow stays put
       node.turretTrackWhole = node.type === 'def_antiinf' || node.type === 'def_antiveh';
       if (node.chargeOrb) {
         node.chargeOrb.position.y = tmpl.height * 0.92;
       }
     } else {
-      const g = buildProceduralStructure(node.modelKey, node.faction, node.radius, this.palettes);
+      const g = buildProceduralStructure(node.modelKey, node.faction, node.radius, this.palettes, this._sharedGeo);
       node.bodyHolder.add(g);
       node.animParts = g.userData.animParts || null;
       node.usingPlaceholder = !isV2ProceduralKey;
       node.turretTrackWhole = false;
-      node.visualHeight = node.type === 'silo' ? 3.9 : node.type === 'crane' ? 6.0 : Math.max(3.2, node.radius * 1.15);
+      node.visualHeight =
+        node.type === 'silo'
+          ? 4.35
+          : node.type === 'crane'
+          ? 6.0
+          : node.type === 'techcenter'
+          ? 6.4
+          : node.type === 'armory'
+          ? 5.2
+          : Math.max(3.2, node.radius * 1.15);
+      node.muzzleHeight = node.type === 'def_aa' ? 2.85 : node.visualHeight * 0.65;
+      node.muzzleForward = node.type === 'def_aa' ? 2.1 : node.radius * 0.8;
     }
+  }
+
+  _createVTOLThrusters(unitType, faction, tiltGroup) {
+    const isGdi = faction !== 'nod';
+    const outerHex =
+      unitType === 'gdi_firehawk'
+        ? 0x58e2ff
+        : unitType === 'nod_vertigo'
+        ? 0xff2848
+        : isGdi
+        ? 0x3ec8ff
+        : 0xff3a42;
+    const innerHex = isGdi ? 0xe6fbff : 0xffc880;
+
+    // Nozzle placements per aircraft class (beneath VTOL ducts / ventral nacelles)
+    let nozzles;
+    if (unitType === 'gdi_orca') {
+      nozzles = [
+        { x: -1.12, y: 0.36, z: -0.15, rx: 0.14, scale: 1.05, phase: 0.0 },
+        { x: 1.12, y: 0.36, z: -0.15, rx: 0.14, scale: 1.05, phase: 1.4 },
+      ];
+    } else if (unitType === 'gdi_firehawk') {
+      nozzles = [
+        { x: -0.78, y: 0.42, z: -1.15, rx: 0.42, scale: 1.18, phase: 0.2 },
+        { x: 0.78, y: 0.42, z: -1.15, rx: 0.42, scale: 1.18, phase: 1.8 },
+        { x: -0.62, y: 0.32, z: 0.32, rx: 0.05, scale: 0.72, phase: 0.9 },
+        { x: 0.62, y: 0.32, z: 0.32, rx: 0.05, scale: 0.72, phase: 2.3 },
+      ];
+    } else if (unitType === 'nod_venom') {
+      nozzles = [
+        { x: -1.04, y: 0.34, z: -0.12, rx: 0.12, scale: 0.98, phase: 0.4 },
+        { x: 1.04, y: 0.34, z: -0.12, rx: 0.12, scale: 0.98, phase: 1.9 },
+      ];
+    } else if (unitType === 'nod_vertigo') {
+      nozzles = [
+        { x: -0.92, y: 0.38, z: -0.55, rx: 0.28, scale: 1.08, phase: 0.6 },
+        { x: 0.92, y: 0.38, z: -0.55, rx: 0.28, scale: 1.08, phase: 2.1 },
+      ];
+    } else {
+      nozzles = [
+        { x: -0.85, y: 0.35, z: -0.2, rx: 0.14, scale: 0.95, phase: 0.0 },
+        { x: 0.85, y: 0.35, z: -0.2, rx: 0.14, scale: 0.95, phase: 1.5 },
+      ];
+    }
+
+    const outerMat = new THREE.MeshBasicMaterial({
+      color: outerHex,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const innerMat = new THREE.MeshBasicMaterial({
+      color: innerHex,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    const holder = new THREE.Group();
+    tiltGroup.add(holder);
+    const cones = [];
+    for (const nz of nozzles) {
+      const g = new THREE.Group();
+      g.position.set(nz.x, nz.y, nz.z);
+      g.rotation.x = nz.rx;
+      holder.add(g);
+
+      const outer = new THREE.Mesh(this._sharedGeo.vtolCone, outerMat);
+      outer.userData.sharedGeo = true;
+      outer.renderOrder = 8;
+      g.add(outer);
+
+      const inner = new THREE.Mesh(this._sharedGeo.vtolCore, innerMat);
+      inner.userData.sharedGeo = true;
+      inner.renderOrder = 9;
+      g.add(inner);
+
+      cones.push({ group: g, outer, inner, baseScale: nz.scale, phase: nz.phase });
+    }
+    return { holder, cones, outerMat, innerMat };
   }
 
   // --------------------------------------------------------------------------
@@ -1652,6 +2126,12 @@ export class ModelManager {
       const mh = new THREE.Group();
       tiltGroup.add(mh);
       memberHolders.push(mh);
+    }
+
+    // Glowing VTOL thruster flame/glow cones beneath flying aircraft
+    let vtolThrusters = null;
+    if (spec.air) {
+      vtolThrusters = this._createVTOLThrusters(u.type, u.faction, tiltGroup);
     }
 
     // Harvester glowing Tiberium cargo hopper
@@ -1720,6 +2200,7 @@ export class ModelManager {
     root.add(overlay.selMesh);
     root.add(overlay.hpGroup);
 
+    const initHeight = spec.air ? 2.1 : isSquad ? 1.85 : Math.max(2.0, u.radius * 1.45);
     const node = {
       id: u.id,
       type: u.type,
@@ -1731,17 +2212,22 @@ export class ModelManager {
       tiltGroup,
       shadow,
       memberHolders,
+      vtolThrusters,
       cargoMesh,
       avatarAddons,
       dozerMesh,
       overlay,
       usingPlaceholder: false,
-      visualHeight: spec.air ? 2.1 : isSquad ? 1.85 : Math.max(2.0, u.radius * 1.45),
+      visualHeight: initHeight,
+      muzzleHeight: spec.air ? 0.65 : isSquad ? 1.05 : initHeight * 0.62,
+      muzzleForward: isSquad ? 0.65 : Math.max(1.2, (u.radius || 1.5) * 1.1),
       walkPhase: Math.random() * Math.PI * 2,
       bankRoll: 0,
       pitchTilt: 0,
       altitude: spec.air ? (u.landed ? 0.25 : 7.0) : 0,
+      thrusterPower: spec.air ? (u.landed ? 0.08 : 1.0) : 0,
       fireRecoil: 0,
+      recoilYaw: u.yaw ?? 0,
       isStealthVisual: false,
       smokeTimer: 0,
     };
@@ -1772,6 +2258,13 @@ export class ModelManager {
         if (!node.isSquad) attachUnitVariantDetails(node.type, g, this.palettes);
         else if (node.type === 'nod_shadow') attachUnitVariantDetails(node.type, g, this.palettes);
         node.visualHeight = Math.max(1.65, tmpl.height);
+        node.muzzleHeight = node.spec.air
+          ? tmpl.height * 0.35
+          : node.isSquad
+          ? tmpl.height * 0.64
+          : tmpl.height * 0.66;
+        const spanZ = tmpl.bbox ? Math.max(1.0, tmpl.bbox.max.z - tmpl.bbox.min.z) : 2.4;
+        node.muzzleForward = node.isSquad ? 0.65 : spanZ * 0.56;
       } else {
         const g = buildProceduralUnit(node.spec, this.palettes);
         mh.add(g);
@@ -1898,6 +2391,14 @@ export class ModelManager {
     const camQuat = this.camera ? this.camera.quaternion : new THREE.Quaternion();
     const map = state.map;
 
+    // Index live units once per frame for O(1) Airfield pad reloading checks
+    this._unitById.clear();
+    const unitsList = state.units || [];
+    for (let i = 0; i < unitsList.length; i++) {
+      const u = unitsList[i];
+      if (u && !u.dead) this._unitById.set(u.id, u);
+    }
+
     // Gentle stealth shimmer opacity modulation
     this._sharedMat.stealthGdi.opacity = 0.34 + 0.08 * Math.sin(t * 7.2);
     this._sharedMat.stealthNod.opacity = 0.30 + 0.08 * Math.sin(t * 7.2 + 1.1);
@@ -1947,7 +2448,7 @@ export class ModelManager {
       // Power status dimming & offline indicator
       const team = state.teams && state.teams[b.team];
       const lowPower = !!(b.poweredDown || (team && team.lowPower));
-      node.fireRecoil = Math.max(0, node.fireRecoil - safeDt * 4.5);
+      node.fireRecoil = Math.max(0, node.fireRecoil - safeDt * 5.4);
       if (node.powerOffSpr) {
         const showOff = prog >= 1 && (b.poweredDown || (team && team.lowPower && (b.spec && (b.spec.power < 0 || b.spec.needsPower))));
         node.powerOffSpr.visible = !!showOff;
@@ -1958,7 +2459,7 @@ export class ModelManager {
         }
       }
 
-      // Animated procedural sub-parts (radars, cranes, AA turrets, beacons)
+      // Animated procedural sub-parts (radars, cranes, AA turrets, beacons, airfield pad rings)
       if (node.animParts) {
         const powerMult = lowPower ? 0.15 : 1.0;
         for (const r of node.animParts.radars) {
@@ -1969,18 +2470,94 @@ export class ModelManager {
         }
         if (node.animParts.turret) {
           const targetLocalYaw = angDiff(b.turretYaw ?? b.yaw ?? 0, b.yaw || 0);
-          node.animParts.turret.rotation.y = damp(node.animParts.turret.rotation.y, targetLocalYaw, 12, safeDt);
-          node.animParts.turret.position.z = -node.fireRecoil * 0.28;
+          node.animParts.turret.rotation.y = damp(node.animParts.turret.rotation.y, targetLocalYaw, 14, safeDt);
+          const ty = node.animParts.turret.rotation.y;
+          const kick = node.fireRecoil * 0.24;
+          node.animParts.turret.position.x = -Math.sin(ty) * kick;
+          node.animParts.turret.position.z = -Math.cos(ty) * kick;
+          if (node.animParts.recoilBarrels && node.animParts.recoilBarrels.length > 0) {
+            for (const rb of node.animParts.recoilBarrels) {
+              rb.obj.position.z = rb.baseZ - node.fireRecoil * 0.38;
+            }
+          }
         }
         for (const bc of node.animParts.beacons) {
-          const pulse = lowPower ? 0.2 : 0.75 + 0.35 * Math.sin(t * 5.5 + b.id);
+          const pulse = lowPower ? 0.2 : 0.78 + 0.32 * Math.sin(t * 5.5 + b.id);
           bc.scale.setScalar(clamp(pulse, 0.5, 1.15));
         }
+
+        // Airfield / Air Tower Pad Holographic Alignment Rings & Rising Rearm Sparks!
+        if (node.animParts.padRings && node.animParts.padRings.length > 0) {
+          const pads = b.pads || [];
+          const byaw = b.yaw || 0;
+          const cosY = Math.cos(byaw);
+          const sinY = Math.sin(byaw);
+          for (let pi = 0; pi < node.animParts.padRings.length; pi++) {
+            const pr = node.animParts.padRings[pi];
+            const pad = pads[pi];
+            const airUnit = pad && pad.unitId != null ? this._unitById.get(pad.unitId) : null;
+            const isReloading =
+              prog >= 1 &&
+              !lowPower &&
+              airUnit &&
+              airUnit.team === b.team &&
+              airUnit.landed &&
+              (airUnit.maxAmmo || 0) > 0 &&
+              (airUnit.ammo ?? 0) < airUnit.maxAmmo;
+            const isRepairingOnPad =
+              prog >= 1 &&
+              !lowPower &&
+              airUnit &&
+              airUnit.team === b.team &&
+              airUnit.landed &&
+              airUnit.hp < airUnit.maxHp * 0.99;
+
+            if (isReloading || isRepairingOnPad) {
+              pr.group.visible = true;
+              const phase = t * (isReloading ? 6.5 : 3.4) + pi * 1.3;
+              const pulse = 0.5 + 0.5 * Math.sin(phase);
+              const scanCycle = (t * (isReloading ? 1.35 : 0.75) + pi * 0.25) % 1;
+              pr.outerRing.rotation.z += safeDt * (isReloading ? 2.2 : 1.0);
+              pr.upperRing.rotation.z -= safeDt * (isReloading ? 2.8 : 1.2);
+              const sc = isReloading ? 0.96 + pulse * 0.14 : 0.95 + pulse * 0.06;
+              pr.outerRing.scale.setScalar(sc);
+              pr.outerMat.opacity = isReloading ? 0.58 + pulse * 0.38 : 0.34 + pulse * 0.22;
+              pr.discMat.opacity = isReloading ? 0.14 + pulse * 0.2 : 0.08 + pulse * 0.08;
+              pr.upperRing.position.y = 0.12 + scanCycle * 1.45;
+              pr.upperRing.scale.setScalar(lerp(0.95, 0.62, scanCycle));
+              pr.upperMat.opacity = (1 - scanCycle) * (isReloading ? 0.78 : 0.38);
+
+              // Emit occasional rising cyan/crimson rearm sparks around reloading aircraft
+              if (isReloading && this.bus) {
+                pr.sparkTimer -= safeDt;
+                if (pr.sparkTimer <= 0) {
+                  pr.sparkTimer = 0.28 + Math.random() * 0.26;
+                  const ang = Math.random() * Math.PI * 2;
+                  const rad = 0.7 + Math.random() * 0.65;
+                  const wx = b.x + pr.lx * cosY + pr.lz * sinY + Math.cos(ang) * rad;
+                  const wz = b.z - pr.lx * sinY + pr.lz * cosY + Math.sin(ang) * rad;
+                  this.bus.emit('vfx:spark', {
+                    x: wx,
+                    y: b.y + 0.85,
+                    z: wz,
+                    color: b.faction === 'nod' ? 0xff3850 : 0x4ce8ff,
+                    rising: true,
+                  });
+                }
+              }
+            } else {
+              pr.group.visible = false;
+            }
+          }
+        }
       } else if (node.turretTrackWhole) {
-        // Rotate GLB defense turret cleanly toward turretYaw
+        // Rotate GLB defense turret cleanly toward turretYaw & recoil along actual barrel axis!
         const localYaw = angDiff(b.turretYaw ?? b.yaw ?? 0, b.yaw || 0);
-        node.bodyHolder.rotation.y = damp(node.bodyHolder.rotation.y, localYaw, 10, safeDt);
-        node.bodyHolder.position.z = -node.fireRecoil * 0.22;
+        node.bodyHolder.rotation.y = damp(node.bodyHolder.rotation.y, localYaw, 12, safeDt);
+        const ty = node.bodyHolder.rotation.y;
+        const kick = node.fireRecoil * 0.28;
+        node.bodyHolder.position.x = -Math.sin(ty) * kick;
+        node.bodyHolder.position.z = -Math.cos(ty) * kick;
       }
 
       // Obelisk of Light / Sonic Emitter charge glow orb
@@ -1993,13 +2570,13 @@ export class ModelManager {
         node.chargeOrb.material.opacity = charging ? 0.95 : 0.45;
       }
 
-      // Damage smoke at < 50% HP
+      // Persistent billowing dark damage smoke at < 50% HP
       const hpFrac = b.maxHp > 0 ? b.hp / b.maxHp : 1;
       if (hpFrac < 0.5 && prog >= 1) {
         node.smokeTimer -= safeDt;
         if (node.smokeTimer <= 0 && this.bus) {
-          node.smokeTimer = hpFrac < 0.25 ? 0.18 : 0.36;
-          this.bus.emit('vfx:smoke', {
+          node.smokeTimer = hpFrac < 0.25 ? 0.18 : 0.34;
+          this.bus.emit('vfx:damageSmoke', {
             x: b.x + (Math.random() - 0.5) * b.radius * 0.9,
             y: b.y + node.visualHeight * 0.65,
             z: b.z + (Math.random() - 0.5) * b.radius * 0.9,
@@ -2036,7 +2613,7 @@ export class ModelManager {
 
     // ================= 2. SYNC UNITS =================
     const activeUnitIds = new Set();
-    for (const u of state.units || []) {
+    for (const u of unitsList) {
       if (u.dead) continue;
       activeUnitIds.add(u.id);
       let node = this.unitNodes.get(u.id);
@@ -2062,11 +2639,11 @@ export class ModelManager {
       const isStealthed = !!(u.cloaked && (u.revealTimer || 0) <= 0);
       this._setUnitStealthAppearance(node, isStealthed);
 
-      // Decay visual recoil
+      // Smooth exponential recoil recovery
       const recoil = Math.max(u.recoil || 0, node.fireRecoil);
-      node.fireRecoil = Math.max(0, node.fireRecoil - safeDt * 5.2);
+      node.fireRecoil = Math.max(0, node.fireRecoil - safeDt * 5.6);
 
-      // Aircraft altitude, banking & airfield landing vs ground vehicles & squads
+      // Aircraft altitude, banking, VTOL thruster glow cones & airfield landing
       if (node.spec.air) {
         const targetAlt = u.landed ? 0.35 : 7.2 + Math.sin(t * 2.2 + u.id) * 0.25;
         node.altitude = damp(node.altitude, targetAlt, u.landed ? 5.5 : 3.5, safeDt);
@@ -2079,6 +2656,27 @@ export class ModelManager {
         node.tiltGroup.position.set(0, node.altitude, 0);
         _euler.set(node.pitchTilt, iyaw, node.bankRoll, 'YXZ');
         node.tiltGroup.quaternion.setFromEuler(_euler);
+
+        // Animate VTOL thruster flame/glow cones: vibrant pulse in flight, dim pilot glow when landed!
+        if (node.vtolThrusters) {
+          const targetPower = u.landed ? 0.1 : clamp(0.86 + speed * 0.018, 0.85, 1.25);
+          node.thrusterPower = damp(node.thrusterPower, targetPower, u.landed ? 4.8 : 7.5, safeDt);
+          const pwr = node.thrusterPower;
+          const stealthAtten = isStealthed ? 0.3 : 1.0;
+          node.vtolThrusters.holder.visible = pwr > 0.04;
+          if (node.vtolThrusters.holder.visible) {
+            const flicker = 0.88 + 0.18 * Math.sin(t * 24 + u.id * 2.3) + 0.08 * Math.cos(t * 41 + u.id);
+            node.vtolThrusters.outerMat.opacity = clamp(0.68 * pwr * flicker * stealthAtten, 0.04, 0.88);
+            node.vtolThrusters.innerMat.opacity = clamp(0.92 * pwr * flicker * stealthAtten, 0.05, 0.98);
+            for (const c of node.vtolThrusters.cones) {
+              const localPulse = 0.9 + 0.18 * Math.sin(t * 20 + c.phase + u.id);
+              const w = c.baseScale * (0.65 + 0.38 * pwr);
+              const len = c.baseScale * pwr * localPulse * (u.landed ? 0.42 : 1.15);
+              c.outer.scale.set(w, len, w);
+              c.inner.scale.set(w * 0.9, len * 0.95, w * 0.9);
+            }
+          }
+        }
 
         // Ground shadow scales & fades with altitude
         const shScale = lerp(u.radius * 2.3, u.radius * 1.4, clamp(node.altitude / 9, 0, 1));
@@ -2113,16 +2711,23 @@ export class ModelManager {
         // Ground vehicle, walker, or single-hero infantry
         const jumpAlt = (u.jumpTimer || 0) > 0 ? Math.sin(clamp(u.jumpTimer, 0, 1.2) * Math.PI / 1.2) * 5.2 : 0;
         const isWalker = u.type === 'gdi_jugg' || u.type === 'nod_avatar' || u.type === 'nod_redeemer';
+        const isHeavyTank =
+          u.type === 'gdi_mammoth' ||
+          u.type === 'gdi_predator' ||
+          u.type === 'gdi_marv' ||
+          u.type === 'nod_scorpion' ||
+          u.type === 'gdi_jugg';
         if (speed > 0.25) node.walkPhase += safeDt * (isWalker ? 5.6 : 8.0);
         const strideBob = isWalker && speed > 0.25 ? Math.abs(Math.sin(node.walkPhase)) * 0.24 : 0;
         const strideSway = isWalker && speed > 0.25 ? Math.sin(node.walkPhase) * 0.055 : 0;
 
-        // Tank recoil kickback along negative facing vector
-        const kick = recoil * 0.34;
+        // Crisp tank barrel/chassis recoil kickback along actual firing direction!
+        const kickYaw = recoil > 0.02 && node.recoilYaw != null ? node.recoilYaw : iyaw;
+        const kickMag = recoil * (isHeavyTank ? 0.42 : 0.30);
         node.tiltGroup.position.set(
-          -Math.sin(iyaw) * kick,
+          -Math.sin(kickYaw) * kickMag,
           (iy - baseTerrainY) + jumpAlt + strideBob,
-          -Math.cos(iyaw) * kick
+          -Math.cos(kickYaw) * kickMag
         );
 
         // Subtle hull tilt conforming to terrain slope normal
@@ -2149,13 +2754,14 @@ export class ModelManager {
           _qTarget.copy(_qYaw);
         }
 
-        // Apply firing pitch kick & walker sway
-        if (kick > 0.01 || Math.abs(strideSway) > 0.001) {
-          _euler.set(-kick * 0.18, 0, strideSway, 'YXZ');
+        // Apply crisp firing pitch-up kick & walker stride sway
+        if (kickMag > 0.01 || Math.abs(strideSway) > 0.001) {
+          const pitchKick = -kickMag * (isHeavyTank ? 0.24 : 0.16);
+          _euler.set(pitchKick, 0, strideSway, 'YXZ');
           _qSlope.setFromEuler(_euler);
           _qTarget.multiply(_qSlope);
         }
-        node.tiltGroup.quaternion.slerp(_qTarget, 1 - Math.exp(-12 * safeDt));
+        node.tiltGroup.quaternion.slerp(_qTarget, 1 - Math.exp(-13 * safeDt));
       }
 
       // Harvester glowing crystal cargo hopper
@@ -2184,17 +2790,17 @@ export class ModelManager {
         node.dozerMesh.visible = !!(team && team.upgrades && team.upgrades.nod_dozer);
       }
 
-      // Damaged vehicle smoke (< 45% HP)
+      // Persistent billowing dark damage smoke for low-HP vehicles (< 45% HP)
       const hpFrac = u.maxHp > 0 ? u.hp / u.maxHp : 1;
       if (!node.isSquad && hpFrac < 0.45) {
         node.smokeTimer -= safeDt;
         if (node.smokeTimer <= 0 && this.bus) {
-          node.smokeTimer = hpFrac < 0.22 ? 0.22 : 0.44;
-          this.bus.emit('vfx:smoke', {
+          node.smokeTimer = hpFrac < 0.22 ? 0.20 : 0.40;
+          this.bus.emit('vfx:damageSmoke', {
             x: ix,
             y: baseTerrainY + (node.spec.air ? node.altitude : node.visualHeight * 0.65),
             z: iz,
-            scale: u.radius * 0.52,
+            scale: u.radius * 0.55,
             fire: hpFrac < 0.22,
           });
         }
@@ -2240,15 +2846,15 @@ export class ModelManager {
       node.beaconSpr.scale.set(2.05 * pulse, 2.05 * pulse, 1);
       node.ring.rotation.z = t * 0.85;
 
-      // Occasional rising wreck sparks & dark smoke
+      // Occasional rising wreck sparks & billowing dark smoke
       node.sparkTimer -= safeDt;
       if (node.sparkTimer <= 0 && this.bus) {
         node.sparkTimer = 0.45 + Math.random() * 0.55;
-        this.bus.emit('vfx:smoke', {
+        this.bus.emit('vfx:damageSmoke', {
           x: h.x + (Math.random() - 0.5) * 1.2,
           y: h.y + 1.2,
           z: h.z + (Math.random() - 0.5) * 1.2,
-          scale: 1.15,
+          scale: 1.2,
           fire: Math.random() < 0.35,
         });
       }
@@ -2382,7 +2988,7 @@ export class ModelManager {
       if (tmpl && !isV2Proc) {
         obj = this._instantiateGLBTemplate(tmpl);
       } else if (isV2Proc) {
-        obj = buildProceduralStructure(meta.modelKey, meta.faction, (meta.spec && meta.spec.radius) || 3.4, this.palettes);
+        obj = buildProceduralStructure(meta.modelKey, meta.faction, (meta.spec && meta.spec.radius) || 3.4, this.palettes, this._sharedGeo);
       } else {
         // Wait until GLB arrives (don't waste a 3D snapshot on generic box fallback)
         return null;
@@ -2537,8 +3143,17 @@ export class ModelManager {
   // --------------------------------------------------------------------------
   _disposeNonShared(obj) {
     obj.traverse((o) => {
-      if (o.geometry && !o.userData.sharedGeo) {
+      if (o.geometry && !o.userData.sharedGeo && !Object.values(this._sharedGeo).includes(o.geometry)) {
         o.geometry.dispose();
+      }
+      if (
+        o.material &&
+        !Object.values(this._sharedMat).includes(o.material) &&
+        !Object.values(this.palettes.gdi).includes(o.material) &&
+        !Object.values(this.palettes.nod).includes(o.material) &&
+        !o.userData.origMat
+      ) {
+        if (o.material.dispose) o.material.dispose();
       }
     });
   }
@@ -2601,6 +3216,12 @@ export class ModelManager {
       } else if (t && t.dispose) {
         t.dispose();
       }
+    }
+    if (this._pbrTex) {
+      for (const t of Object.values(this._pbrTex)) {
+        if (t && t.dispose) t.dispose();
+      }
+      this._pbrTex = null;
     }
     for (const pal of Object.values(this.palettes)) {
       for (const m of Object.values(pal)) m.dispose();

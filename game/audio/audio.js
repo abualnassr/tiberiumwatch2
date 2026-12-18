@@ -154,6 +154,291 @@ function nowSec() {
   return Date.now() * 0.001;
 }
 
+const AUDIO_STORAGE_KEY = 'tw2_audio_v1';
+const DEFAULT_VOLUMES = { music: 0.72, sfx: 0.85, voice: 0.85 };
+const BARK_COOLDOWN_SEC = 1.6;
+
+let _activeAudioEngine = null;
+
+function loadStoredVolumes() {
+  const out = { ...DEFAULT_VOLUMES };
+  if (typeof localStorage === 'undefined') return out;
+  try {
+    const raw = localStorage.getItem(AUDIO_STORAGE_KEY);
+    if (!raw) return out;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      if (Number.isFinite(Number(parsed.music))) out.music = clamp(Number(parsed.music), 0, 1);
+      if (Number.isFinite(Number(parsed.sfx))) out.sfx = clamp(Number(parsed.sfx), 0, 1);
+      if (Number.isFinite(Number(parsed.voice))) out.voice = clamp(Number(parsed.voice), 0, 1);
+    }
+  } catch (_err) {}
+  return out;
+}
+
+function saveStoredVolumes(vols) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(AUDIO_STORAGE_KEY, JSON.stringify({
+      music: clamp(Number(vols.music ?? DEFAULT_VOLUMES.music), 0, 1),
+      sfx: clamp(Number(vols.sfx ?? DEFAULT_VOLUMES.sfx), 0, 1),
+      voice: clamp(Number(vols.voice ?? DEFAULT_VOLUMES.voice), 0, 1),
+    }));
+  } catch (_err) {}
+}
+
+export function setVolumes(opts = {}) {
+  if (_activeAudioEngine) {
+    return _activeAudioEngine.setVolumes(opts);
+  }
+  const cur = loadStoredVolumes();
+  if (opts.music !== undefined) cur.music = clamp(Number(opts.music), 0, 1);
+  if (opts.sfx !== undefined) cur.sfx = clamp(Number(opts.sfx), 0, 1);
+  if (opts.voice !== undefined) cur.voice = clamp(Number(opts.voice), 0, 1);
+  saveStoredVolumes(cur);
+  return { ...cur };
+}
+
+export function getVolumes() {
+  if (_activeAudioEngine) {
+    return _activeAudioEngine.getVolumes();
+  }
+  return loadStoredVolumes();
+}
+
+// Authentic C&C 3-style military radio callouts per faction & unit class
+const UNIT_BARKS = {
+  // === GDI INFANTRY ===
+  gdi_rifle: {
+    select: ['Riflemen ready.', 'Reporting for duty.', 'Squad standing by.'],
+    move: ['Moving out!', 'Double time!', 'On the move.'],
+    attack: ['Engaging hostiles!', 'Open fire!', 'Suppressing target!'],
+    ability: ['Digging foxhole!', 'Fortifying position!'],
+  },
+  gdi_missile: {
+    select: ['Missile squad ready.', 'Anti-armor standing by.'],
+    move: ['Copy that, moving.', 'Advancing!'],
+    attack: ['Target locked!', 'Rockets away!'],
+    ability: ['Standing by!'],
+  },
+  gdi_eng: {
+    select: ['Engineer ready.', 'Tools ready, Commander.'],
+    move: ['On my way.', 'Heading over.'],
+    attack: ['Moving to capture.', 'Engineering on site.'],
+    ability: ['Repairs underway.'],
+  },
+  gdi_grenadier: {
+    select: ['Grenadiers ready.', 'Got the grenades!'],
+    move: ['Advancing!', 'Moving in!'],
+    attack: ['Frag out!', 'Clearing them out!'],
+    ability: ['Breaching target!'],
+  },
+  gdi_sniper: {
+    select: ['Sniper team in position.', 'Eyes on target.'],
+    move: ['Relocating.', 'Staying low.'],
+    attack: ['One shot, one kill.', 'Target sighted.'],
+    ability: ['Marking coordinates.'],
+  },
+  gdi_zone: {
+    select: ['Zone Troopers ready!', 'Exo-suits online.'],
+    move: ['Advancing!', 'Thrusters ready, moving.'],
+    attack: ['Railguns hot!', 'Light them up!'],
+    ability: ['Jumpjets engaged!', 'Airborne!'],
+  },
+  gdi_commando: {
+    select: ['Commando ready!', 'Got a present for ya!'],
+    move: ['On the move!', 'Watch this!'],
+    attack: ['Time to rock and roll!', 'C4 armed!'],
+    ability: ['Jumpjets hot!'],
+  },
+  // === GDI VEHICLES & WALKERS ===
+  gdi_harv: {
+    select: ['Harvester online.', 'Ready to harvest.'],
+    move: ['En route to Tiberium.', 'Rolling out.'],
+    attack: ['Defensive gun online.'],
+    ability: ['Returning to Refinery.'],
+  },
+  gdi_pitbull: {
+    select: ['Pitbull ready to roll.', 'Recon online.'],
+    move: ['Full throttle!', 'Scouting ahead.'],
+    attack: ['Locking on!', 'Rockets hot!'],
+    ability: ['Scanning sector.'],
+  },
+  gdi_apc: {
+    select: ['Guardian APC ready.', 'Armored transport online.'],
+    move: ['Rolling out.', 'Moving to coordinates.'],
+    attack: ['Autocannon firing!', 'Engaging hostiles!'],
+    ability: ['Deploying troops!', 'Evacuating passengers!'],
+  },
+  gdi_predator: {
+    select: ['Predator ready.', 'Armor division standing by.'],
+    move: ['Acknowledged, moving.', 'Rolling to position.'],
+    attack: ['Target acquired!', 'Fire at will!'],
+    ability: ['Main gun ready!'],
+  },
+  gdi_surveyor: {
+    select: ['Surveyor ready.', 'Outpost rig online.'],
+    move: ['Heading to expansion.', 'Moving out.'],
+    attack: ['Moving to sector.'],
+    ability: ['Deploying outpost!'],
+  },
+  gdi_jugg: {
+    select: ['Juggernaut online.', 'Artillery walker ready.'],
+    move: ['Heavy walker advancing.', 'Stomping forward.'],
+    attack: ['Bombardment commencing!', 'Rain of fire!'],
+    ability: ['Locking artillery grid!'],
+  },
+  gdi_mammoth: {
+    select: ['Mammoth tank assembled.', 'Armor superiority online.'],
+    move: ['Rolling over them.', 'Mammoth advancing.'],
+    attack: ['Crush them all!', 'Twin cannons engaging!'],
+    ability: ['Unstoppable!'],
+  },
+  gdi_marv: {
+    select: ['MARV online!', 'Reclamation vehicle operational.'],
+    move: ['Nothing stops the MARV.', 'Rolling over them.'],
+    attack: ['Sonic cannons firing!', 'Obliterating target!'],
+    ability: ['Full reclamation power!'],
+  },
+  gdi_mcv: {
+    select: ['MCV standing by.', 'Construction rig ready.'],
+    move: ['Relocating base.', 'Moving to build site.'],
+    attack: ['Moving out.'],
+    ability: ['Deploying Construction Yard!'],
+  },
+  // === GDI AIRCRAFT ===
+  gdi_orca: {
+    select: ['Orca airborne!', 'Gunship ready for orders.'],
+    move: ['Adjusting flight path.', 'Inbound.'],
+    attack: ['Locked on, firing!', 'Orca engaging!'],
+    ability: ['Returning to Airfield.'],
+  },
+  gdi_firehawk: {
+    select: ['Firehawk supersonic!', 'Cleared for takeoff.'],
+    move: ['Vector locked.', 'High speed transit.'],
+    attack: ['Bombs away!', 'Strike run initiated!'],
+    ability: ['Stratofighter boosters engaged!', 'Returning to Airfield.'],
+  },
+  // === NOD INFANTRY ===
+  nod_militant: {
+    select: ['For the Brotherhood!', 'Militants ready.'],
+    move: ['We march for Kane!', 'Moving!'],
+    attack: ['Down with GDI!', 'Strike them down!'],
+    ability: ['For Kane!'],
+  },
+  nod_rocket: {
+    select: ['Rocket militants ready.', 'For the Brotherhood!'],
+    move: ['Advancing in Kane name.', 'On the move.'],
+    attack: ['Rockets away!', 'Burn their armor!'],
+    ability: ['Brotherhood missiles armed!'],
+  },
+  nod_eng: {
+    select: ['Saboteur ready.', 'Infiltration tools prepared.'],
+    move: ['Slipping through.', 'Moving in.'],
+    attack: ['Claiming for Nod!', 'Sabotage underway.'],
+    ability: ['Securing structure!'],
+  },
+  nod_blackhand: {
+    select: ['The Black Hand has arrived.', 'Purify them in flame!'],
+    move: ['Marching forward.', 'Advancing!'],
+    attack: ['Burn them all!', 'Cleanse the heretics!'],
+    ability: ['Purifying flame!'],
+  },
+  nod_shadow: {
+    select: ['Shadows awaiting orders.', 'Silent and deadly.'],
+    move: ['Gliding in.', 'Moving unseen.'],
+    attack: ['Strike from the shadows!', 'Charges ready!'],
+    ability: ['Deploying gliders!'],
+  },
+  nod_commando: {
+    select: ['Brotherhood assassin ready.', 'Watch closely.'],
+    move: ['Vanishing.', 'Swift and silent.'],
+    attack: ['Target eliminated.', 'Time to die!'],
+    ability: ['Silent strike!'],
+  },
+  // === NOD VEHICLES & WALKERS ===
+  nod_harv: {
+    select: ['Stealth harvester ready.', 'Cloak operational.'],
+    move: ['Harvesting the crystal.', 'Moving unseen.'],
+    attack: ['Relocating.'],
+    ability: ['Returning to Refinery.'],
+  },
+  nod_bike: {
+    select: ['Attack bike ready!', 'Fast and lethal.'],
+    move: ['Full speed!', 'Flanking!'],
+    attack: ['Hit and run!', 'Missiles away!'],
+    ability: ['Recon sweep!'],
+  },
+  nod_scorpion: {
+    select: ['Scorpion ready.', 'Brotherhood armor online.'],
+    move: ['Advancing for Nod.', 'Moving out.'],
+    attack: ['Sting them!', 'Engaging target!'],
+    ability: ['Powering lasers!'],
+  },
+  nod_flame: {
+    select: ['Flame tank fueled.', 'The fire rises.'],
+    move: ['Rolling forward.', 'Bringing the flame.'],
+    attack: ['Incinerate them!', 'Burn!'],
+    ability: ['Igniting!'],
+  },
+  nod_stealth: {
+    select: ['Unseen, unheard.', 'Cloak engaged.'],
+    move: ['Moving under cover.', 'Phantom online.'],
+    attack: ['Ambush sprung!', 'Missiles locked!'],
+    ability: ['Stealth field active.'],
+  },
+  nod_emissary: {
+    select: ['Emissary ready.', 'Brotherhood expansion rig.'],
+    move: ['Expanding the Brotherhood.', 'Moving out.'],
+    attack: ['Advancing.'],
+    ability: ['Deploying outpost!'],
+  },
+  nod_avatar: {
+    select: ['Avatar ready.', 'Peace through power!'],
+    move: ['Advancing!', 'They will fall.'],
+    attack: ['Laser locked!', 'Obliterate them!'],
+    ability: ['Commandeering upgrade!', 'Power absorbed!'],
+  },
+  nod_redeemer: {
+    select: ['The Redeemer awakens!', 'Peace through power!'],
+    move: ['March of destruction!', 'None shall stand.'],
+    attack: ['Witness our wrath!', 'Obliterate them!'],
+    ability: ['Rage generator active!'],
+  },
+  nod_mcv: {
+    select: ['Nod MCV ready.', 'Mobile base online.'],
+    move: ['Relocating base.', 'Moving to build zone.'],
+    attack: ['Moving out.'],
+    ability: ['Deploying Construction Yard!'],
+  },
+  // === NOD AIRCRAFT ===
+  nod_venom: {
+    select: ['Venom patrol airborne.', 'Scanning below.'],
+    move: ['Hovering to sector.', 'Moving fast.'],
+    attack: ['Strafing run!', 'Opening fire!'],
+    ability: ['Sweeping sector.'],
+  },
+  nod_vertigo: {
+    select: ['Vertigo cloaked and ready.', 'Payload armed.'],
+    move: ['Stealth approach.', 'Inbound unseen.'],
+    attack: ['Dropping warhead!', 'Bombs away!'],
+    ability: ['Returning to Air Tower.'],
+  },
+  // === FALLBACKS ===
+  _gdi: {
+    select: ['Unit ready.', 'Awaiting orders, Commander.'],
+    move: ['Roger that, moving.', 'Affirmative.'],
+    attack: ['Engaging target!', 'Attacking!'],
+    ability: ['Executing order!'],
+  },
+  _nod: {
+    select: ['For the Brotherhood!', 'Peace through power!'],
+    move: ['For Kane!', 'Moving out.'],
+    attack: ['Destroy them!', 'Strike now!'],
+    ability: ['In Kane name!'],
+  },
+};
+
 export class AudioEngine {
   constructor(bus, sceneRenderer) {
     this.bus = bus || null;
@@ -165,17 +450,25 @@ export class AudioEngine {
     this.voiceEnabled = true;
     this.faction = 'gdi';
 
+    // Persisted 3-channel mixer levels (music, sfx, voice)
+    this.volumes = loadStoredVolumes();
+
     // Web Audio nodes
     this.ctx = null;
     this.masterComp = null;
     this.masterGain = null;
     this.muteGain = null;
+    this.musicGain = null;
+    this.sfxGain = null;
+    this.voiceGain = null;
     this.sfxBus = null;
     this.musicBus = null;
     this.reconBus = null;
     this.combatBus = null;
     this.reverbNode = null;
     this.reverbGain = null;
+    this.musicReverbNode = null;
+    this.musicReverbGain = null;
 
     // Reusable noise buffers & distortion curves
     this.bufWhite = null;
@@ -201,18 +494,21 @@ export class AudioEngine {
     this._activeVoices = 0;
     this._maxVoices = 30;
 
-    // EVA / CABAL speech state
+    // EVA / CABAL speech & tactical unit bark state
     this._voicesLoaded = false;
     this._evaVoiceGdi = null;
     this._evaVoiceNod = null;
     this._lastSpeakKey = Object.create(null);
     this._lastSpeakAny = -10;
+    this._lastBarkAt = -10;
+    this._barkCursor = Object.create(null);
 
     // Cleanup handles
     this._unsubs = [];
     this._gestureBound = false;
     this._onGesture = () => this.unlock();
 
+    _activeAudioEngine = this;
     this._bindGestureUnlock();
     this._initSpeechVoices();
     this._wireBusEvents();
@@ -280,15 +576,31 @@ export class AudioEngine {
       this.masterGain = masterGain;
       this.muteGain = muteGain;
 
-      // SFX Bus
+      // 3 Independent Master Mixer Channels feeding masterComp:
+      // 1) Music Channel
+      this.musicGain = ctx.createGain();
+      this.musicGain.gain.value = this.volumes.music;
+      this.musicGain.connect(comp);
+
+      // 2) Combat / World SFX Channel
+      this.sfxGain = ctx.createGain();
+      this.sfxGain.gain.value = this.volumes.sfx;
+      this.sfxGain.connect(comp);
+
+      // 3) EVA / CABAL & Tactical Unit Voice Channel (radio squelch & voice FX)
+      this.voiceGain = ctx.createGain();
+      this.voiceGain.gain.value = this.volumes.voice;
+      this.voiceGain.connect(comp);
+
+      // SFX Bus -> sfxGain
       this.sfxBus = ctx.createGain();
       this.sfxBus.gain.value = 0.90;
-      this.sfxBus.connect(comp);
+      this.sfxBus.connect(this.sfxGain);
 
-      // Music Bus with Recon/Ambient and Combat sub-layers
+      // Music Bus with Recon/Ambient and Combat sub-layers -> musicGain
       this.musicBus = ctx.createGain();
       this.musicBus.gain.value = 0.34;
-      this.musicBus.connect(comp);
+      this.musicBus.connect(this.musicGain);
 
       this.reconBus = ctx.createGain();
       this.reconBus.gain.value = 0.90;
@@ -298,7 +610,7 @@ export class AudioEngine {
       this.combatBus.gain.value = 0.0001;
       this.combatBus.connect(this.musicBus);
 
-      // Stereo Metallic-Canyon Reverb Send
+      // Stereo Metallic-Canyon Reverb Sends (isolated per SFX & Music mixer channel)
       const sr = ctx.sampleRate;
       const revLen = Math.floor(sr * 1.65);
       const impulse = ctx.createBuffer(2, revLen, sr);
@@ -317,7 +629,14 @@ export class AudioEngine {
       this.reverbGain = ctx.createGain();
       this.reverbGain.gain.value = 0.24;
       this.reverbNode.connect(this.reverbGain);
-      this.reverbGain.connect(comp);
+      this.reverbGain.connect(this.sfxGain);
+
+      this.musicReverbNode = ctx.createConvolver();
+      this.musicReverbNode.buffer = impulse;
+      this.musicReverbGain = ctx.createGain();
+      this.musicReverbGain.gain.value = 0.20;
+      this.musicReverbNode.connect(this.musicReverbGain);
+      this.musicReverbGain.connect(this.musicGain);
 
       // Generate White, Pink, and Brown noise buffers (2 seconds each)
       this._buildNoiseBuffers(sr);
@@ -410,11 +729,13 @@ export class AudioEngine {
     filter.connect(droneGain);
     droneGain.connect(this.reconBus);
 
-    // Subtle dark reverb tail on the drone
-    const revSend = ctx.createGain();
-    revSend.gain.value = 0.22;
-    droneGain.connect(revSend);
-    revSend.connect(this.reverbNode);
+    // Subtle dark reverb tail on the drone (routed into Music mixer reverb)
+    if (this.musicReverbNode) {
+      const revSend = ctx.createGain();
+      revSend.gain.value = 0.22;
+      droneGain.connect(revSend);
+      revSend.connect(this.musicReverbNode);
+    }
 
     oscA.start(t);
     oscB.start(t);
@@ -427,6 +748,49 @@ export class AudioEngine {
   // --------------------------------------------------------------------------
   // Public Control API
   // --------------------------------------------------------------------------
+  setVolumes({ music, sfx, voice } = {}) {
+    if (music !== undefined && Number.isFinite(Number(music))) {
+      this.volumes.music = clamp(Number(music), 0, 1);
+    }
+    if (sfx !== undefined && Number.isFinite(Number(sfx))) {
+      this.volumes.sfx = clamp(Number(sfx), 0, 1);
+    }
+    if (voice !== undefined && Number.isFinite(Number(voice))) {
+      this.volumes.voice = clamp(Number(voice), 0, 1);
+    }
+
+    saveStoredVolumes(this.volumes);
+
+    if (this.ctx) {
+      const t = this.ctx.currentTime;
+      if (this.musicGain) {
+        this.musicGain.gain.setTargetAtTime(this.volumes.music, t, 0.03);
+      }
+      if (this.sfxGain) {
+        this.sfxGain.gain.setTargetAtTime(this.volumes.sfx, t, 0.03);
+      }
+      if (this.voiceGain) {
+        this.voiceGain.gain.setTargetAtTime(this.volumes.voice, t, 0.03);
+      }
+    }
+
+    if (this.volumes.voice <= 0.01 && typeof speechSynthesis !== 'undefined') {
+      try {
+        speechSynthesis.cancel();
+      } catch (_err) {}
+    }
+
+    return this.getVolumes();
+  }
+
+  getVolumes() {
+    return {
+      music: this.volumes.music,
+      sfx: this.volumes.sfx,
+      voice: this.volumes.voice,
+    };
+  }
+
   setMuted(muted) {
     this.muted = !!muted;
     if (this.muteGain && this.ctx) {
@@ -589,9 +953,13 @@ export class AudioEngine {
     chain.connect(g);
     g.connect(dest);
 
-    if (rev > 0 && this.reverbNode) {
-      const rg = this._createGain(this.reverbNode, rev);
-      g.connect(rg);
+    if (rev > 0) {
+      const isMusicDest = dest === this.reconBus || dest === this.combatBus || dest === this.musicBus;
+      const revTarget = isMusicDest ? this.musicReverbNode : (dest === this.voiceGain ? null : this.reverbNode);
+      if (revTarget) {
+        const rg = this._createGain(revTarget, rev);
+        g.connect(rg);
+      }
     }
 
     this._activeVoices++;
@@ -646,9 +1014,13 @@ export class AudioEngine {
     flt.connect(g);
     g.connect(dest);
 
-    if (rev > 0 && this.reverbNode) {
-      const rg = this._createGain(this.reverbNode, rev);
-      g.connect(rg);
+    if (rev > 0) {
+      const isMusicDest = dest === this.reconBus || dest === this.combatBus || dest === this.musicBus;
+      const revTarget = isMusicDest ? this.musicReverbNode : (dest === this.voiceGain ? null : this.reverbNode);
+      if (revTarget) {
+        const rg = this._createGain(revTarget, rev);
+        g.connect(rg);
+      }
     }
 
     this._activeVoices++;
@@ -1087,8 +1459,39 @@ export class AudioEngine {
       this._evaVoiceGdi;
   }
 
+  _playRadioSquelch(faction = this.faction, isBark = false) {
+    if (!this.ready || !this.ctx || !this.voiceGain || this.muted || this.paused) return;
+    if (this.volumes.voice <= 0.01) return;
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    const isNod = faction === 'nod';
+    // Brief subtle military radio push-to-talk squelch click routed through voiceGain
+    this._noise({
+      buf: 'white',
+      dur: isBark ? 0.032 : 0.045,
+      f0: isNod ? 1750 : 2700,
+      f1: isNod ? 720 : 1250,
+      type: 'bandpass',
+      q: isBark ? 3.2 : 2.6,
+      gain: isBark ? 0.065 : 0.085,
+      dest: this.voiceGain,
+      rev: 0,
+    });
+    this._osc({
+      type: 'triangle',
+      f0: isNod ? 920 : 1380,
+      f1: isNod ? 640 : 1020,
+      dur: 0.022,
+      gain: isBark ? 0.042 : 0.055,
+      dest: this.voiceGain,
+      rev: 0,
+    });
+  }
+
   speak(text, faction = this.faction, dedupKey = text, minGapSec = 4.2) {
     if (!text || this.muted || !this.voiceEnabled || this.paused) return;
+    if (this.volumes.voice <= 0.01) return;
     if (typeof speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') return;
 
     const now = nowSec();
@@ -1107,35 +1510,89 @@ export class AudioEngine {
       if (!this._voicesLoaded) this._pickVoices();
       const fac = faction === 'nod' ? 'nod' : 'gdi';
 
-      // Subtle tactical radio squelch chirp right before transmission
-      if (this.ready && this.ctx && this.sfxBus) {
-        this._noise({
-          buf: 'white',
-          dur: 0.045,
-          f0: fac === 'nod' ? 1700 : 2600,
-          f1: fac === 'nod' ? 700 : 1200,
-          type: 'bandpass',
-          q: 2.6,
-          gain: 0.075,
-          dest: this.sfxBus,
-          rev: 0.12,
-        });
-      }
+      // Subtle tactical radio squelch chirp right before transmission (routed through voiceGain)
+      this._playRadioSquelch(fac, false);
 
       if (speechSynthesis.speaking) {
         speechSynthesis.cancel();
       }
       const utter = new SpeechSynthesisUtterance(String(text));
+      const vScale = clamp(this.volumes.voice, 0, 1);
       if (fac === 'nod') {
         if (this._evaVoiceNod) utter.voice = this._evaVoiceNod;
         utter.rate = 0.94;
         utter.pitch = 0.68;
-        utter.volume = 0.78;
+        utter.volume = clamp(0.86 * vScale, 0, 1);
       } else {
         if (this._evaVoiceGdi) utter.voice = this._evaVoiceGdi;
         utter.rate = 1.08;
         utter.pitch = 1.02;
-        utter.volume = 0.76;
+        utter.volume = clamp(0.84 * vScale, 0, 1);
+      }
+      speechSynthesis.speak(utter);
+    } catch (_err) {
+      // Safely ignore speech synthesis browser restrictions
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Tactical Unit Voice Barks (C&C 3 Radio Callouts, Rate-Limited ~1.6s)
+  // --------------------------------------------------------------------------
+  playBark(faction, unitType, action = 'select') {
+    if (this.muted || !this.voiceEnabled || this.paused) return;
+    if (this.volumes.voice <= 0.01) return;
+
+    const now = nowSec();
+    if (now - this._lastBarkAt < BARK_COOLDOWN_SEC) return;
+    // Do not interrupt a high-priority EVA/CABAL transmission that just started
+    if (now - this._lastSpeakAny < 1.1) return;
+
+    const fac = faction === 'nod' || (typeof unitType === 'string' && unitType.startsWith('nod_')) ? 'nod' : 'gdi';
+    const act = action === 'move' || action === 'attack' || action === 'ability' ? action : 'select';
+
+    const unitEntry = (unitType && UNIT_BARKS[unitType]) || UNIT_BARKS[fac === 'nod' ? '_nod' : '_gdi'];
+    const lines = (unitEntry && unitEntry[act]) || (unitEntry && unitEntry.select) || UNIT_BARKS[fac === 'nod' ? '_nod' : '_gdi'].select;
+    if (!lines || lines.length === 0) return;
+
+    const cursorKey = `${unitType || fac}:${act}`;
+    const idx = (this._barkCursor[cursorKey] || 0) % lines.length;
+    this._barkCursor[cursorKey] = idx + 1;
+    const line = lines[idx];
+
+    this._lastBarkAt = now;
+
+    // Brief subtle radio-squelch click before the bark (routed through voiceGain)
+    this._playRadioSquelch(fac, true);
+
+    if (typeof speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') return;
+    try {
+      if (!this._voicesLoaded) this._pickVoices();
+      if (speechSynthesis.speaking) {
+        speechSynthesis.cancel();
+      }
+      const utter = new SpeechSynthesisUtterance(line);
+      const vScale = clamp(this.volumes.voice, 0, 1);
+
+      // Subtle vocal character tuning per unit weight & faction
+      const ut = String(unitType || '');
+      const isHeavyWalker = /mammoth|marv|jugg|avatar|redeemer|mcv/i.test(ut);
+      const isAir = /orca|firehawk|venom|vertigo/i.test(ut);
+      const isStealth = /stealth|shadow|sniper|commando/i.test(ut);
+
+      if (fac === 'nod') {
+        if (this._evaVoiceNod) utter.voice = this._evaVoiceNod;
+        utter.pitch = isHeavyWalker ? 0.62 : isStealth ? 0.78 : isAir ? 0.88 : 0.76;
+        utter.rate = isAir ? 1.12 : isHeavyWalker ? 0.90 : 1.02;
+        utter.volume = clamp(0.80 * vScale, 0, 1);
+      } else {
+        if (this._evaVoiceNod && (isHeavyWalker || /rifle|missile|grenadier|zone|predator/i.test(ut))) {
+          utter.voice = this._evaVoiceNod;
+        } else if (this._evaVoiceGdi) {
+          utter.voice = this._evaVoiceGdi;
+        }
+        utter.pitch = isHeavyWalker ? 0.72 : isAir ? 1.06 : isStealth ? 0.92 : 0.96;
+        utter.rate = isAir ? 1.15 : isHeavyWalker ? 0.93 : 1.08;
+        utter.volume = clamp(0.78 * vScale, 0, 1);
       }
       speechSynthesis.speak(utter);
     } catch (_err) {
@@ -1625,6 +2082,12 @@ export class AudioEngine {
           this.speak(line, this.faction, e.key || line);
         }
       }
+    });
+
+    on('unit:bark', (payload) => {
+      if (!payload) return;
+      const { faction, unitType, action } = payload;
+      this.playBark(faction, unitType, action);
     });
   }
 }

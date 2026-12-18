@@ -11,6 +11,76 @@ const MAX_BUILD_RINGS = 20;
 const MAX_RALLY_LINES = 6;
 const MAX_CMD_MARKERS = 16;
 const MAX_FORMATION_PIPS = 16;
+const MAX_EMBER_DECALS = 24;
+
+// Fading Hot Crater & Beam/Flame Ember Shader (cracked molten glow cooling to ash)
+const EMBER_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv * 2.0 - 1.0;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const EMBER_FRAG = /* glsl */ `
+  uniform float uLife;    // 1.0 (fresh hot) -> 0.0 (cooled)
+  uniform float uTime;
+  uniform float uSeed;
+  uniform float uIsBeam;  // 0.0 = crater ember bowl, 1.0 = directional laser/obelisk/flame streak
+
+  varying vec2 vUv;
+
+  float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+  }
+
+  float noise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+
+  void main() {
+    vec2 p = vUv;
+    float r = length(p);
+    if (r > 1.0) discard;
+
+    float heat = clamp(uLife, 0.0, 1.0);
+    float flicker = 0.84 + 0.16 * sin(uTime * 11.0 + uSeed * 6.28 + r * 5.0);
+
+    float mask;
+    if (uIsBeam > 0.5) {
+      // Directional molten gouge core along local Y axis
+      float coreLine = exp(-abs(p.x) * 6.5) * smoothstep(1.0, 0.15, abs(p.y));
+      float n = noise2(p * 5.5 + vec2(uSeed * 7.0, uTime * 0.6));
+      mask = coreLine * (0.65 + 0.55 * n);
+    } else {
+      // Cracked radial molten magma fissures inside crater center
+      float ang = atan(p.y, p.x);
+      float crack = abs(sin(ang * 5.0 + noise2(p * 4.0 + uSeed * 5.0) * 3.2));
+      float fissures = pow(1.0 - crack, 3.2) * (1.0 - smoothstep(0.18, 0.92, r));
+      float core = pow(max(0.0, 1.0 - r * 1.25), 2.2);
+      float n = noise2(p * 6.0 + vec2(uSeed * 9.0, -uSeed * 4.0));
+      mask = (core * 0.85 + fissures * 0.95) * (0.55 + 0.45 * n);
+    }
+
+    float intensity = mask * pow(heat, 1.35) * flicker;
+    if (intensity < 0.015) discard;
+
+    // Cool from white-orange molten core -> fiery orange -> deep dull ember red
+    vec3 coolCol = vec3(0.75, 0.11, 0.02);
+    vec3 hotCol = vec3(1.65, 0.68, 0.14);
+    vec3 col = mix(coolCol, hotCol, clamp(heat * 1.15 * (0.55 + mask * 0.65), 0.0, 1.0));
+    gl_FragColor = vec4(col, clamp(intensity * 0.95, 0.0, 0.95));
+  }
+`;
 
 // Animated Water / River Shader with Shoreline Depth Foam & Specular Caustics
 const WATER_VERT = /* glsl */ `
@@ -274,6 +344,7 @@ export class TerrainRenderer {
     this._fogMesh = null;
     this._splatTex = null;
     this._tibHeightTex = null;
+    this._roadDataTex = null;
 
     // Fog of war smooth texture buffer (180x180)
     this._fogSmooth = new Float32Array(GRID_RES * GRID_RES);
@@ -286,16 +357,34 @@ export class TerrainRenderer {
     this._fogTex.wrapT = THREE.ClampToEdgeWrapping;
     this._fogUpdateAccum = 0;
 
-    // Build reusable tactical overlay pools
+    // Build reusable tactical overlay pools & fading hot crater/beam ember decals
     this._initTacticalOverlays();
+    this._initEmberPool();
 
-    // Subscribe to EventBus decals & command markers
+    // Subscribe to EventBus decals, weapon directional scorches & command markers
     this._unsubs = [];
     if (this.bus) {
       this._unsubs.push(
         this.bus.on('scar:decal', (p) => {
           if (!p) return;
           this.stampScar(p.kind || 'crater', p.x, p.z, p.radius || 2.5, p.yaw || 0);
+        }),
+        this.bus.on('weapon:fired', (ev) => {
+          if (!ev || !Number.isFinite(ev.tx) || !Number.isFinite(ev.tz)) return;
+          const wpn = ev.wpn;
+          if (wpn !== 'obelisk' && wpn !== 'laser' && wpn !== 'flame' && wpn !== 'epic') return;
+          const dx = ev.tx - (ev.sx ?? ev.tx);
+          const dz = ev.tz - (ev.sz ?? ev.tz);
+          const beamYaw = Math.hypot(dx, dz) > 0.25 ? Math.atan2(dx, dz) : 0;
+          if (wpn === 'obelisk') {
+            this.stampScar('obelisk', ev.tx, ev.tz, 3.1, beamYaw);
+          } else if (wpn === 'flame') {
+            this.stampScar('flame', ev.tx, ev.tz, 2.7, beamYaw);
+          } else if (wpn === 'epic') {
+            this.stampScar('obelisk', ev.tx, ev.tz, 3.8, beamYaw);
+          } else {
+            this.stampScar('laser', ev.tx, ev.tz, 1.9, beamYaw);
+          }
         }),
         this.bus.on('ui:commandMarker', (p) => {
           if (!p) return;
@@ -348,6 +437,10 @@ export class TerrainRenderer {
       this._tibHeightTex.dispose();
       this._tibHeightTex = null;
     }
+    if (this._roadDataTex) {
+      this._roadDataTex.dispose();
+      this._roadDataTex = null;
+    }
     this._terrainMesh = null;
     this._skirtMesh = null;
     this._waterMesh = null;
@@ -357,14 +450,95 @@ export class TerrainRenderer {
     this._fogUniforms = null;
   }
 
+  _initEmberPool() {
+    const quadGeo = new THREE.PlaneGeometry(2, 2);
+    quadGeo.rotateX(-Math.PI / 2);
+    this._emberGeo = quadGeo;
+    this._emberDecals = [];
+
+    for (let i = 0; i < MAX_EMBER_DECALS; i++) {
+      const mat = new THREE.ShaderMaterial({
+        vertexShader: EMBER_VERT,
+        fragmentShader: EMBER_FRAG,
+        uniforms: {
+          uLife: { value: 0 },
+          uTime: { value: 0 },
+          uSeed: { value: (i + 1) * 0.371 },
+          uIsBeam: { value: 0 },
+        },
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const mesh = new THREE.Mesh(quadGeo, mat);
+      mesh.visible = false;
+      mesh.renderOrder = 4;
+      this._overlayGroup.add(mesh);
+      this._emberDecals.push({
+        mesh,
+        mat,
+        active: false,
+        age: 0,
+        duration: 5.0,
+      });
+    }
+  }
+
+  _spawnEmberGlow(x, z, radius, duration = 5.2, yaw = 0, isBeam = false) {
+    if (!this._emberDecals || this._emberDecals.length === 0) return;
+    let slot = this._emberDecals.find((e) => !e.active);
+    if (!slot) {
+      slot = this._emberDecals.reduce((a, b) => (a.age / a.duration > b.age / b.duration ? a : b));
+    }
+    const y = this.map?.heightAt ? this.map.heightAt(x, z) : 0;
+    slot.active = true;
+    slot.age = 0;
+    slot.duration = duration;
+    slot.mesh.visible = true;
+    slot.mesh.position.set(x, y + 0.12, z);
+    slot.mesh.rotation.set(0, yaw, 0);
+    if (isBeam) {
+      slot.mesh.scale.set(radius * 0.55, 1, radius * 1.45);
+    } else {
+      slot.mesh.scale.set(radius, 1, radius);
+    }
+    slot.mat.uniforms.uLife.value = 1.0;
+    slot.mat.uniforms.uIsBeam.value = isBeam ? 1.0 : 0.0;
+    slot.mat.uniforms.uSeed.value = Math.abs(Math.sin(x * 12.9898 + z * 78.233));
+  }
+
+  _updateEmbers(dt) {
+    if (!this._emberDecals) return;
+    const t = this._time;
+    for (let i = 0; i < this._emberDecals.length; i++) {
+      const e = this._emberDecals[i];
+      if (!e.active) continue;
+      e.age += dt;
+      if (e.age >= e.duration) {
+        e.active = false;
+        e.mesh.visible = false;
+        continue;
+      }
+      e.mat.uniforms.uLife.value = clamp(1 - e.age / e.duration, 0, 1);
+      e.mat.uniforms.uTime.value = t;
+    }
+  }
+
   clearScars() {
     this._scarCtx.clearRect(0, 0, SCAR_SIZE, SCAR_SIZE);
     this._scarTex.needsUpdate = true;
     this._scarDirty = false;
+    if (this._emberDecals) {
+      for (const e of this._emberDecals) {
+        e.active = false;
+        e.mesh.visible = false;
+      }
+    }
   }
 
   /**
-   * Stamp dynamic battle scars (craters, scorches, tank treads, Tiberium splashes) onto 1024x1024 decal map.
+   * Stamp dynamic battle scars (deep craters w/ rubble & ember fade, defined tank treads,
+   * directional laser/flame/obelisk scorch streaks, Tiberium splashes) onto 1024x1024 decal map.
    */
   stampScar(kind, x, z, radius = 2.4, yaw = 0) {
     const u = (x + MAP_HALF) / MAP_SIZE;
@@ -375,72 +549,404 @@ export class TerrainRenderer {
     const cx = u * SCAR_SIZE;
     const cy = v * SCAR_SIZE;
     const rPx = Math.max(2.5, (radius / MAP_SIZE) * SCAR_SIZE);
+    const seed = x * 1.73 + z * 2.41;
 
     ctx.save();
     ctx.translate(cx, cy);
 
     if (kind === 'tread') {
-      ctx.rotate(yaw);
-      const halfSpan = Math.max(2.2, rPx * 0.58);
-      const len = Math.max(3.5, rPx * 0.95);
-      const width = Math.max(1.4, rPx * 0.28);
-      ctx.fillStyle = 'rgba(26, 22, 18, 0.24)';
+      // Heading (sin(yaw), cos(yaw)) maps to canvas (+X, +Y) via rotate(-yaw)
+      ctx.rotate(-yaw);
+      const halfSpan = Math.max(2.6, rPx * 0.62);
+      const len = Math.max(5.2, rPx * 1.32);
+      const width = Math.max(1.8, rPx * 0.34);
+
+      // Subtle displaced dust shoulders along outer track edges
+      ctx.fillStyle = 'rgba(72, 60, 44, 0.14)';
+      ctx.fillRect(-halfSpan - width * 0.72, -len * 0.5, width * 1.44, len);
+      ctx.fillRect(halfSpan - width * 0.72, -len * 0.5, width * 1.44, len);
+
+      // Defined dark compacted dual tank track impressions
+      ctx.fillStyle = 'rgba(22, 18, 13, 0.34)';
       ctx.fillRect(-halfSpan - width * 0.5, -len * 0.5, width, len);
       ctx.fillRect(halfSpan - width * 0.5, -len * 0.5, width, len);
+
+      // Crisp individual tread grouser cleat bars across both tracks
+      const cleats = 4;
+      const cleatH = Math.max(0.7, len / (cleats * 2.2));
+      ctx.fillStyle = 'rgba(12, 10, 8, 0.44)';
+      for (let i = 0; i < cleats; i++) {
+        const ty = -len * 0.42 + (i / (cleats - 1)) * (len * 0.84) - cleatH * 0.5;
+        ctx.fillRect(-halfSpan - width * 0.46, ty, width * 0.92, cleatH);
+        ctx.fillRect(halfSpan - width * 0.46, ty, width * 0.92, cleatH);
+      }
     } else if (kind === 'tib') {
-      const grad = ctx.createRadialGradient(0, 0, rPx * 0.1, 0, 0, rPx * 1.15);
-      grad.addColorStop(0, 'rgba(32, 230, 120, 0.52)');
-      grad.addColorStop(0.55, 'rgba(18, 125, 72, 0.36)');
+      const grad = ctx.createRadialGradient(0, 0, rPx * 0.08, 0, 0, rPx * 1.2);
+      grad.addColorStop(0, 'rgba(38, 238, 126, 0.58)');
+      grad.addColorStop(0.5, 'rgba(18, 132, 74, 0.38)');
       grad.addColorStop(1, 'rgba(12, 48, 30, 0.0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.arc(0, 0, rPx * 1.15, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (kind === 'scorch') {
-      const grad = ctx.createRadialGradient(0, 0, rPx * 0.08, 0, 0, rPx * 1.15);
-      grad.addColorStop(0, 'rgba(14, 12, 10, 0.68)');
-      grad.addColorStop(0.55, 'rgba(24, 20, 16, 0.42)');
-      grad.addColorStop(1, 'rgba(24, 20, 16, 0.0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(0, 0, rPx * 1.15, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      // 'crater' — blasted dusty ejecta rim + charred sunken center + blast streaks
-      const rimGrad = ctx.createRadialGradient(0, 0, rPx * 0.52, 0, 0, rPx * 1.25);
-      rimGrad.addColorStop(0, 'rgba(85, 72, 58, 0.0)');
-      rimGrad.addColorStop(0.45, 'rgba(112, 98, 82, 0.38)');
-      rimGrad.addColorStop(1, 'rgba(72, 62, 50, 0.0)');
-      ctx.fillStyle = rimGrad;
-      ctx.beginPath();
-      ctx.arc(0, 0, rPx * 1.25, 0, Math.PI * 2);
+      ctx.arc(0, 0, rPx * 1.2, 0, Math.PI * 2);
       ctx.fill();
 
-      const coreGrad = ctx.createRadialGradient(0, 0, rPx * 0.05, 0, 0, rPx * 0.9);
-      coreGrad.addColorStop(0, 'rgba(10, 9, 8, 0.85)');
-      coreGrad.addColorStop(0.52, 'rgba(22, 18, 15, 0.62)');
-      coreGrad.addColorStop(0.85, 'rgba(38, 32, 26, 0.22)');
-      coreGrad.addColorStop(1, 'rgba(38, 32, 26, 0.0)');
+      // Crystalline mineral vein specks
+      ctx.fillStyle = 'rgba(72, 255, 148, 0.42)';
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 + seed;
+        const distR = rPx * (0.3 + ((i * 37) % 10) * 0.05);
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * distR, Math.sin(a) * distR, Math.max(0.8, rPx * 0.09), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (kind === 'laser' || kind === 'obelisk' || kind === 'flame' || kind === 'beam' || kind === 'scorch') {
+      // Directional elongated scorch streaks for laser, Obelisk, flame & cannon/rocket hits
+      const isBeam = kind === 'laser' || kind === 'obelisk' || kind === 'beam';
+      const isFlame = kind === 'flame';
+      ctx.rotate(-yaw);
+
+      const stretchX = isBeam ? 0.62 : isFlame ? 0.86 : 0.82;
+      const stretchY = isBeam ? 1.62 : isFlame ? 1.48 : 1.24;
+
+      ctx.save();
+      ctx.scale(stretchX, stretchY);
+
+      // Outer heat-singed / oxidized soot halo
+      const haloGrad = ctx.createRadialGradient(0, rPx * 0.14, rPx * 0.1, 0, rPx * 0.14, rPx * 1.25);
+      if (isFlame || kind === 'obelisk') {
+        haloGrad.addColorStop(0, 'rgba(42, 22, 12, 0.62)');
+        haloGrad.addColorStop(0.5, 'rgba(62, 30, 14, 0.34)');
+        haloGrad.addColorStop(1, 'rgba(38, 22, 14, 0.0)');
+      } else {
+        haloGrad.addColorStop(0, 'rgba(18, 15, 12, 0.56)');
+        haloGrad.addColorStop(0.55, 'rgba(30, 24, 19, 0.32)');
+        haloGrad.addColorStop(1, 'rgba(26, 20, 16, 0.0)');
+      }
+      ctx.fillStyle = haloGrad;
+      ctx.beginPath();
+      ctx.arc(0, rPx * 0.14, rPx * 1.25, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Deep carbonized directional burn core
+      const coreGrad = ctx.createRadialGradient(0, 0, rPx * 0.04, 0, 0, rPx * 0.88);
+      coreGrad.addColorStop(0, 'rgba(7, 6, 6, 0.86)');
+      coreGrad.addColorStop(0.45, 'rgba(16, 13, 11, 0.64)');
+      coreGrad.addColorStop(0.85, 'rgba(24, 19, 16, 0.24)');
+      coreGrad.addColorStop(1, 'rgba(24, 19, 16, 0.0)');
       ctx.fillStyle = coreGrad;
       ctx.beginPath();
-      ctx.arc(0, 0, rPx * 0.9, 0, Math.PI * 2);
+      ctx.arc(0, 0, rPx * 0.88, 0, Math.PI * 2);
       ctx.fill();
 
-      // Subtle jagged soot rays
-      ctx.strokeStyle = 'rgba(18, 15, 12, 0.34)';
-      ctx.lineWidth = Math.max(1.0, rPx * 0.14);
-      const rays = 6;
-      for (let i = 0; i < rays; i++) {
-        const a = (i / rays) * Math.PI * 2 + (x * 1.7 + z * 0.9);
+      ctx.restore();
+
+      // Directional streaking soot plumes & thermal gouge lines along beam/flame axis
+      const streakCount = isBeam ? 5 : isFlame ? 7 : 4;
+      for (let i = 0; i < streakCount; i++) {
+        const spread = ((i / Math.max(1, streakCount - 1)) - 0.5) * rPx * (isBeam ? 0.48 : 0.95);
+        const startY = -rPx * (0.45 + ((i * 19) % 5) * 0.12);
+        const endY = rPx * (1.05 + ((i * 29) % 6) * 0.14);
+        ctx.strokeStyle = i === Math.floor(streakCount / 2) && isBeam
+          ? 'rgba(5, 4, 4, 0.78)'
+          : 'rgba(16, 13, 10, 0.42)';
+        ctx.lineWidth = Math.max(0.85, rPx * (isBeam ? 0.11 : 0.14));
         ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * rPx * 0.25, Math.sin(a) * rPx * 0.25);
-        ctx.lineTo(Math.cos(a) * rPx * 1.15, Math.sin(a) * rPx * 1.15);
+        ctx.moveTo(spread * 0.45, startY);
+        ctx.lineTo(spread, endY);
         ctx.stroke();
       }
+
+      // Superheated molten center slit + subtle hot ember fade for laser/obelisk/flame hits
+      if (isBeam || isFlame) {
+        ctx.strokeStyle = isBeam ? 'rgba(95, 42, 18, 0.42)' : 'rgba(84, 38, 16, 0.34)';
+        ctx.lineWidth = Math.max(0.8, rPx * 0.08);
+        ctx.beginPath();
+        ctx.moveTo(0, -rPx * 0.55);
+        ctx.lineTo(0, rPx * 0.95);
+        ctx.stroke();
+        this._spawnEmberGlow(x, z, Math.max(1.2, radius * 0.62), isFlame ? 3.2 : 2.3, yaw, isBeam);
+      }
+    } else {
+      // 'crater' — deep sculpted blast crater: ejecta rim + faux-3D bowl shading + charred soot ring + cracked rubble + hot ember fade
+      // 1. Wide outer blasted dust / ejecta apron
+      const apronGrad = ctx.createRadialGradient(0, 0, rPx * 0.45, 0, 0, rPx * 1.48);
+      apronGrad.addColorStop(0, 'rgba(64, 54, 42, 0.0)');
+      apronGrad.addColorStop(0.42, 'rgba(104, 90, 72, 0.42)');
+      apronGrad.addColorStop(0.75, 'rgba(72, 60, 48, 0.24)');
+      apronGrad.addColorStop(1, 'rgba(58, 48, 38, 0.0)');
+      ctx.fillStyle = apronGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, rPx * 1.48, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 2. Faux-3D directional bowl lighting (sunlit inner/outer earthen rim vs deep recessed shadow wall)
+      const rimHi = ctx.createRadialGradient(rPx * 0.2, -rPx * 0.2, rPx * 0.32, rPx * 0.14, -rPx * 0.14, rPx * 1.12);
+      rimHi.addColorStop(0, 'rgba(155, 138, 114, 0.0)');
+      rimHi.addColorStop(0.68, 'rgba(148, 132, 108, 0.34)');
+      rimHi.addColorStop(1, 'rgba(120, 104, 86, 0.0)');
+      ctx.fillStyle = rimHi;
+      ctx.beginPath();
+      ctx.arc(0, 0, rPx * 1.15, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3. Charred radial soot ring
+      const sootGrad = ctx.createRadialGradient(0, 0, rPx * 0.22, 0, 0, rPx * 1.28);
+      sootGrad.addColorStop(0, 'rgba(12, 10, 9, 0.72)');
+      sootGrad.addColorStop(0.55, 'rgba(20, 17, 14, 0.64)');
+      sootGrad.addColorStop(0.82, 'rgba(26, 22, 18, 0.28)');
+      sootGrad.addColorStop(1, 'rgba(26, 22, 18, 0.0)');
+      ctx.fillStyle = sootGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, rPx * 1.28, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 4. Deep shadowed recessed pit core (offset slightly to amplify depth)
+      const pitGrad = ctx.createRadialGradient(-rPx * 0.12, rPx * 0.12, rPx * 0.04, 0, 0, rPx * 0.82);
+      pitGrad.addColorStop(0, 'rgba(5, 4, 4, 0.94)');
+      pitGrad.addColorStop(0.5, 'rgba(14, 12, 10, 0.82)');
+      pitGrad.addColorStop(0.84, 'rgba(30, 25, 20, 0.38)');
+      pitGrad.addColorStop(1, 'rgba(30, 25, 20, 0.0)');
+      ctx.fillStyle = pitGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, rPx * 0.82, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 5. Jagged radiating blast soot streaks around crater rim
+      const rays = 11;
+      for (let i = 0; i < rays; i++) {
+        const a = (i / rays) * Math.PI * 2 + seed + Math.sin(i * 2.7 + seed) * 0.22;
+        const rayLen = rPx * (0.95 + ((i * 17) % 5) * 0.14);
+        ctx.strokeStyle = i % 2 === 0 ? 'rgba(14, 11, 9, 0.44)' : 'rgba(28, 22, 17, 0.32)';
+        ctx.lineWidth = Math.max(0.9, rPx * (0.09 + (i % 3) * 0.03));
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * rPx * 0.22, Math.sin(a) * rPx * 0.22);
+        ctx.lineTo(Math.cos(a) * rayLen, Math.sin(a) * rayLen);
+        ctx.stroke();
+      }
+
+      // 6. Cracked fracture lines & blasted angular rubble fragments inside crater center
+      ctx.strokeStyle = 'rgba(4, 3, 3, 0.78)';
+      ctx.lineWidth = Math.max(0.75, rPx * 0.065);
+      const cracks = 6;
+      for (let i = 0; i < cracks; i++) {
+        const a = (i / cracks) * Math.PI * 2 + seed * 1.4;
+        const midR = rPx * 0.36;
+        const endR = rPx * (0.62 + (i % 2) * 0.16);
+        const bend = a + (i % 2 === 0 ? 0.24 : -0.22);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(a) * midR, Math.sin(a) * midR);
+        ctx.lineTo(Math.cos(bend) * endR, Math.sin(bend) * endR);
+        ctx.stroke();
+      }
+
+      // Blasted rubble pebbles inside crater bowl & rim
+      for (let i = 0; i < 9; i++) {
+        const a = (i / 9) * Math.PI * 2 + seed * 2.1;
+        const distR = rPx * (0.18 + ((i * 23) % 10) * 0.075);
+        const sz = Math.max(0.8, rPx * (0.07 + (i % 3) * 0.035));
+        ctx.fillStyle = i % 3 === 0 ? 'rgba(84, 76, 66, 0.65)' : 'rgba(34, 30, 26, 0.75)';
+        ctx.fillRect(Math.cos(a) * distR - sz * 0.5, Math.sin(a) * distR - sz * 0.5, sz, sz * 0.8);
+      }
+
+      // Subtle warm residual ember glow inside crater center that cools & fades over ~5.2s
+      this._spawnEmberGlow(x, z, Math.max(1.1, radius * 0.68), 5.2, 0, false);
     }
 
     ctx.restore();
     this._scarDirty = true;
+  }
+
+  /**
+   * Build 362x362 Road Geometry DataTexture from splat asphalt channel:
+   *   R = exact Euclidean distance from road edge (0..6m normalized)
+   *   G = crisp road centerline mask (suppressed at wide junctions/plazas)
+   *   B = cos(2 * roadTangentAngle) * 0.5 + 0.5  (bilinear-safe sign-invariant tangent!)
+   *   A = sin(2 * roadTangentAngle) * 0.5 + 0.5
+   */
+  _buildRoadDataTexture(splatSrc, V) {
+    const N = V * V;
+    const INF = 1e7;
+    const Z_INF = 1e12;
+    const grid = new Float32Array(N);
+
+    for (let i = 0; i < N; i++) {
+      grid[i] = splatSrc[i * 4 + 2] >= 92 ? INF : 0;
+    }
+
+    // Exact separable 1D parabolic Euclidean distance transform (Felzenszwalb-Huttenlocher)
+    const fBuf = new Float32Array(V);
+    const dBuf = new Float32Array(V);
+    const vBuf = new Int32Array(V);
+    const zBuf = new Float32Array(V + 1);
+    const tmp = new Float32Array(N);
+
+    const edt1d = (n) => {
+      let k = 0;
+      vBuf[0] = 0;
+      zBuf[0] = -Z_INF;
+      zBuf[1] = Z_INF;
+      for (let q = 1; q < n; q++) {
+        let s = ((fBuf[q] + q * q) - (fBuf[vBuf[k]] + vBuf[k] * vBuf[k])) / (2 * (q - vBuf[k]));
+        while (k > 0 && s <= zBuf[k]) {
+          k--;
+          s = ((fBuf[q] + q * q) - (fBuf[vBuf[k]] + vBuf[k] * vBuf[k])) / (2 * (q - vBuf[k]));
+        }
+        k++;
+        vBuf[k] = q;
+        zBuf[k] = s;
+        zBuf[k + 1] = Z_INF;
+      }
+      k = 0;
+      for (let q = 0; q < n; q++) {
+        while (zBuf[k + 1] < q) k++;
+        const dq = q - vBuf[k];
+        dBuf[q] = dq * dq + fBuf[vBuf[k]];
+      }
+    };
+
+    // Pass 1: columns
+    for (let x = 0; x < V; x++) {
+      for (let z = 0; z < V; z++) fBuf[z] = grid[z * V + x];
+      edt1d(V);
+      for (let z = 0; z < V; z++) tmp[z * V + x] = dBuf[z];
+    }
+    // Pass 2: rows
+    const dEdge = new Float32Array(N);
+    for (let z = 0; z < V; z++) {
+      const row = z * V;
+      for (let x = 0; x < V; x++) fBuf[x] = tmp[row + x];
+      edt1d(V);
+      for (let x = 0; x < V; x++) {
+        const d2 = dBuf[x];
+        dEdge[row + x] = d2 < INF * 0.5 ? Math.sqrt(d2) : 0;
+      }
+    }
+
+    // Light 3x3 Gaussian smooth of distance field for silky gradients
+    const dSmooth = new Float32Array(N);
+    for (let z = 1; z < V - 1; z++) {
+      for (let x = 1; x < V - 1; x++) {
+        const i = z * V + x;
+        dSmooth[i] =
+          (dEdge[i] * 4 +
+            (dEdge[i - 1] + dEdge[i + 1] + dEdge[i - V] + dEdge[i + V]) * 2 +
+            (dEdge[i - V - 1] + dEdge[i - V + 1] + dEdge[i + V - 1] + dEdge[i + V + 1])) /
+          16;
+      }
+    }
+
+    // Sobel gradients of dSmooth
+    const gxArr = new Float32Array(N);
+    const gzArr = new Float32Array(N);
+    for (let z = 1; z < V - 1; z++) {
+      for (let x = 1; x < V - 1; x++) {
+        const i = z * V + x;
+        gxArr[i] =
+          (dSmooth[i - V + 1] + 2 * dSmooth[i + 1] + dSmooth[i + V + 1]) -
+          (dSmooth[i - V - 1] + 2 * dSmooth[i - 1] + dSmooth[i + V - 1]);
+        gzArr[i] =
+          (dSmooth[i + V - 1] + 2 * dSmooth[i + V] + dSmooth[i + V + 1]) -
+          (dSmooth[i - V - 1] + 2 * dSmooth[i - V] + dSmooth[i - V + 1]);
+      }
+    }
+
+    // 5x5 Structure Tensor -> noise-free across-road normal (nx, nz) & double-angle tangent (cos2T, sin2T)
+    const nxArr = new Float32Array(N);
+    const nzArr = new Float32Array(N);
+    const cos2T = new Float32Array(N);
+    const sin2T = new Float32Array(N);
+    for (let z = 2; z < V - 2; z++) {
+      for (let x = 2; x < V - 2; x++) {
+        const i = z * V + x;
+        if (dSmooth[i] < 0.05) continue;
+        let jxx = 0;
+        let jzz = 0;
+        let jxz = 0;
+        for (let dz = -2; dz <= 2; dz++) {
+          const row = (z + dz) * V;
+          for (let dx = -2; dx <= 2; dx++) {
+            const k = row + x + dx;
+            const gx = gxArr[k];
+            const gz = gzArr[k];
+            jxx += gx * gx;
+            jzz += gz * gz;
+            jxz += gx * gz;
+          }
+        }
+        const thetaN = 0.5 * Math.atan2(2 * jxz, jxx - jzz);
+        nxArr[i] = Math.cos(thetaN);
+        nzArr[i] = Math.sin(thetaN);
+        // Tangent is thetaN + PI/2 -> 2 * thetaT = 2 * thetaN + PI -> (-cos(2*thetaN), -sin(2*thetaN))
+        cos2T[i] = -Math.cos(2 * thetaN);
+        sin2T[i] = -Math.sin(2 * thetaN);
+      }
+    }
+
+    const sampleBilin = (arr, fx, fz) => {
+      const cx = clamp(fx, 0, V - 1.001);
+      const cz = clamp(fz, 0, V - 1.001);
+      const x0 = Math.floor(cx);
+      const z0 = Math.floor(cz);
+      const tx = cx - x0;
+      const tz = cz - z0;
+      const i00 = z0 * V + x0;
+      return lerp(
+        lerp(arr[i00], arr[i00 + 1], tx),
+        lerp(arr[i00 + V], arr[i00 + V + 1], tx),
+        tz
+      );
+    };
+
+    const smoothstep = (e0, e1, v) => {
+      const t = clamp((v - e0) / (e1 - e0), 0, 1);
+      return t * t * (3 - 2 * t);
+    };
+
+    // Pack crisp 2x resolution (362x362) Road DataTexture
+    const RSIZE = V * 2;
+    const roadPixels = new Uint8Array(RSIZE * RSIZE * 4);
+    for (let rz = 0; rz < RSIZE; rz++) {
+      const fz = (rz / (RSIZE - 1)) * (V - 1);
+      const iz = clamp(Math.round(fz), 0, V - 1);
+      for (let rx = 0; rx < RSIZE; rx++) {
+        const fx = (rx / (RSIZE - 1)) * (V - 1);
+        const ix = clamp(Math.round(fx), 0, V - 1);
+        const idx = iz * V + ix;
+        const dHere = sampleBilin(dSmooth, fx, fz);
+
+        let centerMask = 0;
+        if (dHere > 1.35) {
+          const nx = nxArr[idx];
+          const nz = nzArr[idx];
+          if (nx * nx + nz * nz > 0.25) {
+            const step = 1.65;
+            const dPlus = sampleBilin(dSmooth, fx + nx * step, fz + nz * step);
+            const dMinus = sampleBilin(dSmooth, fx - nx * step, fz - nz * step);
+            const distFromCenter = Math.abs(dPlus - dMinus) * 0.5;
+            const ridge = dHere - 0.5 * (dPlus + dMinus);
+            const corridor = smoothstep(0.28, 0.72, ridge);
+            const widthOk = smoothstep(1.45, 2.15, dHere);
+            centerMask = (1 - smoothstep(0.08, 0.34, distFromCenter)) * corridor * widthOk;
+          }
+        }
+
+        const o = (rz * RSIZE + rx) * 4;
+        roadPixels[o] = clamp(Math.round((dHere / 6.0) * 255), 0, 255);
+        roadPixels[o + 1] = clamp(Math.round(centerMask * 255), 0, 255);
+        roadPixels[o + 2] = clamp(Math.round((cos2T[idx] * 0.5 + 0.5) * 255), 0, 255);
+        roadPixels[o + 3] = clamp(Math.round((sin2T[idx] * 0.5 + 0.5) * 255), 0, 255);
+      }
+    }
+
+    const tex = new THREE.DataTexture(roadPixels, RSIZE, RSIZE, THREE.RGBAFormat);
+    tex.flipY = false;
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    return tex;
   }
 
   /**
@@ -466,7 +972,7 @@ export class TerrainRenderer {
     const V = GRID_RES + 1; // 181
     const waterLevel = typeof map.waterLevel === 'number' ? map.waterLevel : -2.2;
 
-    // 1. Splat DataTexture (RGBA = base, rock, asphalt, concrete)
+    // 1. Splat DataTexture (RGBA = base, rock, asphalt, concrete) + Road Markings DataTexture
     const splatSrc = map.splat instanceof Uint8Array ? map.splat : new Uint8Array(V * V * 4);
     this._splatTex = new THREE.DataTexture(splatSrc, V, V, THREE.RGBAFormat);
     this._splatTex.flipY = false;
@@ -475,6 +981,8 @@ export class TerrainRenderer {
     this._splatTex.wrapS = THREE.ClampToEdgeWrapping;
     this._splatTex.wrapT = THREE.ClampToEdgeWrapping;
     this._splatTex.needsUpdate = true;
+
+    this._roadDataTex = this._buildRoadDataTexture(splatSrc, V);
 
     // 2. Pack Tiberium ground-glow mask (R), terrain height (G), and Blue-Tib hint (B)
     const tibData = new Uint8Array(V * V * 4);
@@ -534,6 +1042,7 @@ export class TerrainRenderer {
       uTime: { value: 0 },
       uWaterLevel: { value: waterLevel },
       uSplatMap: { value: this._splatTex },
+      uRoadData: { value: this._roadDataTex },
       uTibMap: { value: this._tibHeightTex },
       uScarMap: { value: this._scarTex },
       uBaseAlbedo: { value: basePBR.albedo },
@@ -558,7 +1067,7 @@ export class TerrainRenderer {
       metalness: 0.04,
       envMapIntensity: 0.85,
     });
-    terrainMat.customProgramCacheKey = () => 'tw-v2-pbr-splat-terrain-v1';
+    terrainMat.customProgramCacheKey = () => 'tw-v2-pbr-splat-terrain-v2';
     terrainMat.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, uniforms);
 
@@ -584,6 +1093,7 @@ export class TerrainRenderer {
           uniform float uTime;
           uniform float uWaterLevel;
           uniform sampler2D uSplatMap;
+          uniform sampler2D uRoadData;
           uniform sampler2D uTibMap;
           uniform sampler2D uScarMap;
           uniform sampler2D uBaseAlbedo;
@@ -662,6 +1172,44 @@ export class TerrainRenderer {
           colBase *= macroMod;
           colRock *= mix(0.82, 1.14, macroN);
 
+          // Authentic highway detail: weathered dashed yellow centerlines, white edge stripes, shoulder dust wear & tire lanes
+          float twTireWear = 0.0;
+          float twShoulderWear = 0.0;
+          if (wAsph > 0.02) {
+            vec4 twRd = texture2D(uRoadData, twMapUv);
+            float edgeDist = twRd.r * 6.0;
+            float centerMask = twRd.g;
+            vec2 dAng = twRd.ba * 2.0 - 1.0;
+            float angLen = length(dAng);
+            float halfAng = angLen > 0.05 ? 0.5 * atan(dAng.y, dAng.x) : -0.7854;
+            vec2 roadTan = vec2(cos(halfAng), sin(halfAng));
+            float alongRoad = dot(vTwWorldPos.xz, roadTan);
+
+            // Battle-worn paint flaking & surface weathering
+            float paintChip = twNoise(vTwWorldPos.xz * 0.92) * 0.62 + twNoise(vTwWorldPos.xz * 2.75) * 0.38;
+            float wearKeep = smoothstep(0.24, 0.62, paintChip);
+
+            // Darker compacted convoy tire lanes flanking the centerline
+            twTireWear = smoothstep(0.95, 1.55, edgeDist) * (1.0 - smoothstep(2.15, 2.75, edgeDist)) * (1.0 - centerMask * 0.85) * smoothstep(0.35, 0.75, wAsph);
+            colAsph *= mix(1.0, 0.84, twTireWear);
+
+            // Dusty cracked road-edge shoulder wear transitioning into surrounding terrain
+            twShoulderWear = (1.0 - smoothstep(0.05, 0.82, edgeDist)) * smoothstep(0.08, 0.55, wAsph);
+            float dustPatch = smoothstep(0.30, 0.74, twNoise(vTwWorldPos.xz * 0.55 + vec2(3.1, 7.4)));
+            vec3 shoulderDust = colBase * 0.88 + vec3(0.05, 0.045, 0.038);
+            colAsph = mix(colAsph, shoulderDust, twShoulderWear * (0.28 + 0.34 * dustPatch));
+
+            // Weathered dashed yellow highway center lane markings (sign-invariant cos along roadTan)
+            float dashMask = smoothstep(0.08, 0.28, cos(alongRoad * 1.12));
+            float yellowLine = centerMask * dashMask * mix(0.42, 0.90, wearKeep) * smoothstep(0.45, 0.78, wAsph);
+            colAsph = mix(colAsph, vec3(0.84, 0.64, 0.17), yellowLine * 0.88);
+
+            // Weathered faded white outer road-edge lane lines
+            float whiteBand = smoothstep(0.56, 0.72, edgeDist) * (1.0 - smoothstep(0.86, 1.04, edgeDist));
+            float whiteLine = whiteBand * mix(0.28, 0.72, wearKeep) * smoothstep(0.38, 0.72, wAsph);
+            colAsph = mix(colAsph, vec3(0.78, 0.79, 0.76), whiteLine * 0.72);
+          }
+
           vec3 twAlbedo = colBase * wBase + colRock * wRock + colAsph * wAsph + colConc * wConc;
           twAlbedo *= uZoneTint;
 
@@ -674,14 +1222,16 @@ export class TerrainRenderer {
           twAlbedo = mix(twAlbedo, twAlbedo * vec3(0.45, 0.62, 0.50), smoothstep(0.05, 0.75, twTib) * 0.65);
 
           // Composite dynamic 1024x1024 battle-scar decals (craters, scorches, treads, tib stains)
-          twAlbedo = mix(twAlbedo, twScar.rgb, clamp(twScar.a * 0.92, 0.0, 0.92));
+          twAlbedo = mix(twAlbedo, twScar.rgb, clamp(twScar.a * 0.94, 0.0, 0.94));
 
           diffuseColor.rgb *= twAlbedo;`
         )
         .replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
-          float twLayerRough = 0.90 * wBase + 0.88 * wRock + 0.64 * wAsph + 0.76 * wConc;
+          float twAsphRough = mix(0.64, 0.48, twTireWear * 0.85);
+          twAsphRough = mix(twAsphRough, 0.86, twShoulderWear * 0.75);
+          float twLayerRough = 0.90 * wBase + 0.88 * wRock + twAsphRough * wAsph + 0.76 * wConc;
           twLayerRough = mix(twLayerRough, 0.24, twWet * 0.88);
           twLayerRough = mix(twLayerRough, 0.95, clamp(twScar.a * 0.7, 0.0, 0.7));
           roughnessFactor = clamp(twLayerRough, 0.18, 0.97);`
@@ -1346,6 +1896,7 @@ export class TerrainRenderer {
       this._scarDirty = false;
     }
 
+    this._updateEmbers(step);
     this._updateFogTexture(step, state);
     this._updateTacticalOverlays(step, state, overlayState);
   }
@@ -1358,6 +1909,14 @@ export class TerrainRenderer {
     this._fogTex.dispose();
     this._fallbackAlbedo.dispose();
     this._fallbackNormal.dispose();
+    if (this._emberGeo) {
+      this._emberGeo.dispose();
+      this._emberGeo = null;
+    }
+    if (this._emberDecals) {
+      for (const e of this._emberDecals) e.mat.dispose();
+      this._emberDecals.length = 0;
+    }
     for (const set of this._pbrCache.values()) {
       set.albedo.dispose();
       set.normal.dispose();

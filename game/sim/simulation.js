@@ -40,6 +40,7 @@ export class Simulation {
     this.bus = bus;
     this._evaCooldowns = new Map();
     this._fogTick = 0;
+    this._lastGlobalFlankPopup = -99;
   }
 
   allocId() {
@@ -92,6 +93,7 @@ export class Simulation {
     s.alerts = [];
     this._evaCooldowns.clear();
     this._fogTick = 0;
+    this._lastGlobalFlankPopup = -99;
 
     // Generate full 180x180 theater map
     const map = generateMap(mapId, seed);
@@ -203,41 +205,41 @@ export class Simulation {
       placeInit('def_antiinf', 17, -14);
       placeInit('def_antiveh', 16, -21);
 
-      // Mixed-arms Tier 3 strike force
+      // Neat forward staging lines facing the enemy (zero overlapping units on frame 1!)
+      const toCenterLen = Math.hypot(-start.x, -start.z) || 1;
+      const fx = -start.x / toCenterLen;
+      const fz = -start.z / toCenterLen;
+      const rx = fz;
+      const rz = -fx;
+      const frontYaw = Math.atan2(fx, fz);
+
+      const spawnStageLine = (types, forwardDist, spacing) => {
+        const half = (types.length - 1) * 0.5;
+        for (let i = 0; i < types.length; i++) {
+          const type = types[i];
+          const spec = UNITS[type];
+          const lat = (i - half) * spacing;
+          const wx = start.x + fx * forwardDist + rx * lat;
+          const wz = start.z + fz * forwardDist + rz * lat;
+          const spot = s.map.findFreeSpot(wx, wz, (spec.rad || 1.5) + 0.75, s.units);
+          this._spawnUnitDirect(teamId, type, spot.x, spot.z, frontYaw);
+        }
+      };
+
+      // Mixed-arms Tier 3 strike force in 3 crisp staging ranks
       if (faction === 'gdi') {
-        spawnInitUnit('gdi_mammoth', 19, -8);
-        spawnInitUnit('gdi_mammoth', 22, -13);
-        spawnInitUnit('gdi_predator', 16, -4);
-        spawnInitUnit('gdi_predator', 20, -4);
-        spawnInitUnit('gdi_predator', 18, -1);
-        spawnInitUnit('gdi_pitbull', 23, -8);
-        spawnInitUnit('gdi_pitbull', 21, -17);
-        spawnInitUnit('gdi_jugg', 13, 4);
-        spawnInitUnit('gdi_zone', 17, 3);
-        spawnInitUnit('gdi_zone', 20, 2);
-        spawnInitUnit('gdi_rifle', 22, -2);
-        spawnInitUnit('gdi_missile', 19, 6);
-        spawnInitUnit('gdi_sniper', 15, 7);
-        spawnInitUnit('gdi_orca', -12, 11, baseYaw, airfield);
-        spawnInitUnit('gdi_orca', -14, 13, baseYaw, airfield);
+        spawnStageLine(['gdi_predator', 'gdi_mammoth', 'gdi_predator', 'gdi_mammoth', 'gdi_predator'], 31.5, 5.8);
+        spawnStageLine(['gdi_pitbull', 'gdi_jugg', 'gdi_pitbull'], 26.2, 6.0);
+        spawnStageLine(['gdi_sniper', 'gdi_zone', 'gdi_rifle', 'gdi_zone', 'gdi_missile'], 21.5, 4.4);
+        spawnInitUnit('gdi_orca', -12, 11, frontYaw, airfield);
+        spawnInitUnit('gdi_orca', -14, 13, frontYaw, airfield);
       } else {
-        spawnInitUnit('nod_avatar', 19, -8);
-        spawnInitUnit('nod_avatar', 22, -13);
-        spawnInitUnit('nod_scorpion', 16, -4);
-        spawnInitUnit('nod_scorpion', 20, -4);
-        spawnInitUnit('nod_scorpion', 18, -1);
-        spawnInitUnit('nod_scorpion', 22, -2);
-        spawnInitUnit('nod_bike', 23, -8);
-        spawnInitUnit('nod_bike', 21, -17);
-        spawnInitUnit('nod_flame', 15, 4);
-        spawnInitUnit('nod_stealth', 13, 7);
-        spawnInitUnit('nod_blackhand', 17, 3);
-        spawnInitUnit('nod_blackhand', 20, 2);
-        spawnInitUnit('nod_militant', 19, 6);
-        spawnInitUnit('nod_rocket', 16, 7);
-        spawnInitUnit('nod_venom', -12, 11, baseYaw, airfield);
-        spawnInitUnit('nod_venom', -14, 13, baseYaw, airfield);
-        spawnInitUnit('nod_vertigo', -11, 14, baseYaw, airfield);
+        spawnStageLine(['nod_scorpion', 'nod_avatar', 'nod_scorpion', 'nod_scorpion', 'nod_avatar', 'nod_scorpion'], 31.5, 5.4);
+        spawnStageLine(['nod_bike', 'nod_flame', 'nod_stealth', 'nod_bike'], 26.2, 5.4);
+        spawnStageLine(['nod_rocket', 'nod_blackhand', 'nod_militant', 'nod_blackhand'], 21.5, 4.6);
+        spawnInitUnit('nod_venom', -12, 11, frontYaw, airfield);
+        spawnInitUnit('nod_venom', -14, 13, frontYaw, airfield);
+        spawnInitUnit('nod_vertigo', -11, 14, frontYaw, airfield);
       }
     } else {
       // Classic Skirmish start: crisp action right away!
@@ -778,11 +780,12 @@ export class Simulation {
           const remCost = Math.max(0, item.cost - item.paid);
           const pay = Math.min(remCost, stepCost);
 
-          if (item.progress < 0.999) {
+          if (item.progress < 1) {
             if (pay <= 0.001 || team.credits >= pay) {
               team.credits = Math.max(0, team.credits - pay);
               item.paid += pay;
               item.progress = Math.min(1, item.progress + stepFrac);
+              if (item.progress >= 0.9999) item.progress = 1;
             }
           }
 
@@ -1129,35 +1132,105 @@ export class Simulation {
   // --------------------------------------------------------------------------
   // HARVESTER LOGIC (GDI Armored MG + Nod Stealth Harvester + Silo Storage Cap)
   // --------------------------------------------------------------------------
+  _getHarvesterDockPos(u, ref) {
+    const s = this.state;
+    const baseSlot = ((u.id + (u._dockSlotShift || 0)) % 6 + 6) % 6;
+    const slotFan = [0, 1, -1, 2, -2, 3];
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const idx = (baseSlot + attempt) % 6;
+      const step = slotFan[idx];
+      const angleOffset = step * 0.52; // Staggered radial slots around refinery exit
+      const dockYaw = ref.yaw + angleOffset;
+      const dockR = ref.radius + 2.6 + (Math.abs(step) >= 2 ? 0.65 : 0);
+      const dx = clamp(ref.x + Math.sin(dockYaw) * dockR, -MAP_HALF + 3, MAP_HALF - 3);
+      const dz = clamp(ref.z + Math.cos(dockYaw) * dockR, -MAP_HALF + 3, MAP_HALF - 3);
+      const { gx, gz } = s.map.worldToCell(dx, dz);
+      if (s.map.isWalkable(gx, gz)) {
+        return { x: dx, z: dz };
+      }
+    }
+    return s.map.findFreeSpot(
+      ref.x + Math.sin(ref.yaw) * (ref.radius + 2.8),
+      ref.z + Math.cos(ref.yaw) * (ref.radius + 2.8),
+      (u.radius || 1.7) + 0.35
+    );
+  }
+
   _updateHarvester(u, team, dt) {
     const s = this.state;
 
-    // Allow manual move override if player explicitly ordered move
-    if (u.order === 'move' && u.path.length > 0) {
-      const done = this._moveGroundUnitAlongPath(u, dt);
-      if (done) {
-        u.order = 'harvest';
-        u.harvState = u.cargo >= u.spec.cap * 0.8 ? 'return' : 'seek';
-      }
-      return;
-    }
+    const resetStuck = () => {
+      u._stuckT = 0;
+      u._stuckX = u.x;
+      u._stuckZ = u.z;
+      u._stuckCount = 0;
+    };
 
-    const findRefinery = () => {
+    const tickStuck = () => {
+      if (u._stuckX === undefined || u._stuckZ === undefined) {
+        u._stuckX = u.x;
+        u._stuckZ = u.z;
+        u._stuckT = 0;
+        return false;
+      }
+      if (dist(u.x, u.z, u._stuckX, u._stuckZ) >= 0.35) {
+        u._stuckX = u.x;
+        u._stuckZ = u.z;
+        u._stuckT = 0;
+        return false;
+      }
+      u._stuckT = (u._stuckT || 0) + dt;
+      if (u._stuckT >= 2.4) {
+        u._stuckT = 0;
+        u._stuckX = u.x;
+        u._stuckZ = u.z;
+        u._stuckCount = (u._stuckCount || 0) + 1;
+        return true;
+      }
+      return false;
+    };
+
+    const nudgeAroundBlocker = () => {
+      const side = (u._stuckCount || 1) % 2 === 1 ? 1 : -1;
+      const nudgeAng = u.yaw + side * (Math.PI * 0.5) + (u._stuckCount || 0) * 0.45;
+      const candX = clamp(u.x + Math.sin(nudgeAng) * 2.2, -MAP_HALF + 3, MAP_HALF - 3);
+      const candZ = clamp(u.z + Math.cos(nudgeAng) * 2.2, -MAP_HALF + 3, MAP_HALF - 3);
+      const spot = s.map.findFreeSpot(candX, candZ, (u.radius || 1.7) + 0.3, s.units);
+      if (dist(u.x, u.z, spot.x, spot.z) <= 6.5) {
+        u.x = spot.x;
+        u.z = spot.z;
+        u.y = s.map.heightAt(u.x, u.z);
+        u._stuckX = u.x;
+        u._stuckZ = u.z;
+      }
+    };
+
+    const findRefinery = (excludeId = null) => {
       let best = null;
-      let bestD = Infinity;
+      let bestScore = Infinity;
       for (let i = 0; i < s.buildings.length; i++) {
         const b = s.buildings[i];
         if (b.dead || b.team !== u.team || b.type !== 'refinery' || b.constructProg < 0.99) continue;
-        const d = dist2(u.x, u.z, b.x, b.z);
-        if (d < bestD) {
-          bestD = d;
+        if (excludeId != null && b.id === excludeId) continue;
+        // Mild load-balance penalty if multiple harvesters already dock at this refinery
+        let assigned = 0;
+        for (let k = 0; k < s.units.length; k++) {
+          const o = s.units[k];
+          if (o !== u && !o.dead && o.team === u.team && o.spec.harvester && o.harvRefId === b.id) {
+            assigned++;
+          }
+        }
+        const score = dist(u.x, u.z, b.x, b.z) + assigned * 5.0;
+        if (score < bestScore) {
+          bestScore = score;
           best = b;
         }
       }
       return best;
     };
 
-    const findBestCrystal = () => {
+    const findBestCrystal = (skipAvoided = true) => {
+      const avoid = skipAvoided && u._avoidCrystal && s.time < u._avoidCrystal.until ? u._avoidCrystal : null;
       let bestField = null;
       let bestCrystal = null;
       let bestScore = Infinity;
@@ -1166,6 +1239,7 @@ export class Simulation {
         for (let cIdx = 0; cIdx < f.crystals.length; cIdx++) {
           const c = f.crystals[cIdx];
           if (c.amount < 30) continue;
+          if (avoid && dist2(c.x, c.z, avoid.x, avoid.z) < 9.0) continue;
           const d = dist(u.x, u.z, c.x, c.z) * (f.blue ? 0.72 : 1.0);
           if (d < bestScore) {
             bestScore = d;
@@ -1174,14 +1248,38 @@ export class Simulation {
           }
         }
       }
+      if (!bestCrystal && avoid) {
+        return findBestCrystal(false);
+      }
       return { field: bestField, crystal: bestCrystal };
     };
+
+    // Allow manual move override if player explicitly ordered move
+    if (u.order === 'move' && u.path.length > 0) {
+      const done = this._moveGroundUnitAlongPath(u, dt);
+      if (done) {
+        resetStuck();
+        u.order = 'harvest';
+        u.harvState = u.cargo >= u.spec.cap * 0.8 ? 'return' : 'seek';
+      } else if (tickStuck()) {
+        nudgeAroundBlocker();
+        if (u._stuckCount >= 2) {
+          u.path = [];
+          u.order = 'harvest';
+          u.harvState = u.cargo >= u.spec.cap * 0.8 ? 'return' : 'seek';
+        } else {
+          u.path = s.map.findPath(u.x, u.z, u.moveX, u.moveZ, 1800);
+        }
+      }
+      return;
+    }
 
     if (!u.harvState) u.harvState = 'seek';
 
     if (u.harvState === 'seek') {
-      const { field, crystal } = findBestCrystal();
+      const { field, crystal } = findBestCrystal(true);
       if (!crystal) {
+        resetStuck();
         if (u.cargo > 0) u.harvState = 'return';
         return;
       }
@@ -1189,17 +1287,31 @@ export class Simulation {
       if (dist(u.x, u.z, crystal.x, crystal.z) <= 3.5) {
         u.harvState = 'harvest';
         u.path = [];
+        resetStuck();
       } else {
         if (u.path.length === 0 || dist(u.moveX, u.moveZ, crystal.x, crystal.z) > 4.5) {
           this._issueUnitMove(u, crystal.x, crystal.z, { keepOrder: true });
           u.order = 'harvest';
         }
         this._moveGroundUnitAlongPath(u, dt);
+        if (tickStuck()) {
+          nudgeAroundBlocker();
+          // Skip blocked crystal and fall back to next nearest crystal with a clean re-path!
+          u._avoidCrystal = { x: crystal.x, z: crystal.z, until: s.time + 8.0 };
+          const alt = findBestCrystal(true);
+          const targetCrystal = alt.crystal || crystal;
+          u.path = s.map.findPath(u.x, u.z, targetCrystal.x, targetCrystal.z, 1800);
+          u.moveX = targetCrystal.x;
+          u.moveZ = targetCrystal.z;
+          u.order = 'harvest';
+        }
       }
     } else if (u.harvState === 'harvest') {
-      const { field, crystal } = findBestCrystal();
+      resetStuck();
+      const { field, crystal } = findBestCrystal(false);
       if (!crystal || dist(u.x, u.z, crystal.x, crystal.z) > 5.2) {
         u.harvState = u.cargo >= u.spec.cap * 0.9 ? 'return' : 'seek';
+        u.path = [];
         return;
       }
       const rate = 220 * dt;
@@ -1217,36 +1329,63 @@ export class Simulation {
         u.path = [];
       }
     } else if (u.harvState === 'return') {
-      const ref = this._findBuilding(u.harvRefId) || findRefinery();
+      let ref = this._findBuilding(u.harvRefId);
+      if (!ref || ref.dead || ref.type !== 'refinery' || ref.constructProg < 0.99) {
+        ref = findRefinery();
+      }
       if (!ref || ref.dead) return;
       u.harvRefId = ref.id;
-      const dockX = ref.x + Math.sin(ref.yaw) * (ref.radius + 2.4);
-      const dockZ = ref.z + Math.cos(ref.yaw) * (ref.radius + 2.4);
-      if (dist(u.x, u.z, ref.x, ref.z) <= ref.radius + 4.0) {
+
+      const dock = this._getHarvesterDockPos(u, ref);
+      const distToDock = dist(u.x, u.z, dock.x, dock.z);
+      const distToRef = dist(u.x, u.z, ref.x, ref.z);
+      if (distToDock <= 2.3 || distToRef <= ref.radius + 3.0) {
         u.harvState = 'unload';
         u.path = [];
+        u._capWaitT = 0;
+        u._unloadedCash = 0;
+        resetStuck();
       } else {
-        if (u.path.length === 0 || dist(u.moveX, u.moveZ, dockX, dockZ) > 4.0) {
-          this._issueUnitMove(u, dockX, dockZ, { keepOrder: true });
+        if (u.path.length === 0 || dist(u.moveX, u.moveZ, dock.x, dock.z) > 3.5) {
+          this._issueUnitMove(u, dock.x, dock.z, { keepOrder: true });
           u.order = 'harvest';
         }
         this._moveGroundUnitAlongPath(u, dt);
+        if (tickStuck()) {
+          nudgeAroundBlocker();
+          // Rotate to another radial docking slot or fall back to next nearest refinery!
+          u._dockSlotShift = ((u._dockSlotShift || 0) + 1) % 6;
+          if (u._stuckCount >= 2) {
+            const altRef = findRefinery(ref.id);
+            if (altRef) {
+              ref = altRef;
+              u.harvRefId = altRef.id;
+            }
+          }
+          const newDock = this._getHarvesterDockPos(u, ref);
+          u.path = s.map.findPath(u.x, u.z, newDock.x, newDock.z, 1800);
+          u.moveX = newDock.x;
+          u.moveZ = newDock.z;
+          u.order = 'harvest';
+        }
       }
     } else if (u.harvState === 'unload') {
+      resetStuck();
       const ref = this._findBuilding(u.harvRefId) || findRefinery();
       if (!ref || ref.dead) {
         u.harvState = 'return';
+        u.path = [];
         return;
       }
       // Nod Harvester visibly decloaks while docking/unloading
       u.cloaked = false;
+      u.yaw = angDamp(u.yaw, Math.atan2(ref.x - u.x, ref.z - u.z), 5, dt);
 
       const valueMult = u.cargoBlue ? ECON.BLUE_TIB_VALUE : ECON.GREEN_TIB_VALUE;
       const dump = Math.min(u.cargo, 520 * dt);
       const cash = dump * valueMult;
 
-      // Silo Storage Cap enforcement!
-      // Preserve starting cash above cap, but cap NEW harvested cash at storageCap until silos are built!
+      // Silo Storage Cap enforcement with clean 1.5s retry window before overflow trickle
       const effectiveCap = Math.max(team.storageCap, 0);
       if (team.credits >= effectiveCap) {
         this._emitEva(u.team, 'silosNeeded', {
@@ -1258,20 +1397,28 @@ export class Simulation {
           x: ref.x,
           z: ref.z,
         });
-        // Still finish unloading slowly at 25% overflow so game never soft-locks, or wait if completely full
-        const trickle = cash * 0.15;
+        u._capWaitT = (u._capWaitT || 0) + dt;
+        if (u._capWaitT < 1.5) {
+          // Pause briefly up to 1.5s to retry full-value unload once credits drop below cap
+          return;
+        }
+        // Still capped after 1.5s retry: trickle-unload at 25% so harvester never stalls permanently
+        const trickle = cash * 0.25;
         team.credits += trickle;
         team.stats.tiberiumHarvested += trickle;
+        u._unloadedCash = (u._unloadedCash || 0) + trickle;
         u.cargo -= dump;
       } else {
+        u._capWaitT = 0;
         const allowed = Math.min(cash, effectiveCap - team.credits);
         team.credits += allowed;
         team.stats.tiberiumHarvested += allowed;
+        u._unloadedCash = (u._unloadedCash || 0) + allowed;
         u.cargo -= dump;
       }
 
       if (u.cargo <= 1) {
-        const totalDisplay = Math.round(u.spec.cap * valueMult);
+        const totalDisplay = Math.max(1, Math.round(u._unloadedCash || u.spec.cap * valueMult));
         if (u.team === s.playerTeam) {
           this.bus.emit('popup:text', {
             x: ref.x,
@@ -1283,6 +1430,9 @@ export class Simulation {
         }
         u.cargo = 0;
         u.cargoBlue = false;
+        u._capWaitT = 0;
+        u._unloadedCash = 0;
+        u.path = [];
         u.harvState = 'seek';
       }
     }
@@ -1367,10 +1517,22 @@ export class Simulation {
 
     // Handle RTB / Landing / Reloading on Airfield pad
     if (u.order === 'rtb' || u.landed) {
+      const wasLanded = u.landed;
       let af = this._findBuilding(u.homeAirfieldId);
       if (!af || af.dead) {
         af = this._findAvailableAirfield(u.team);
-        if (af) this._assignAirfieldPad(u, af);
+        if (af) {
+          this._assignAirfieldPad(u, af);
+          if (!wasLanded && u.landed && u.maxAmmo > 0 && u.ammo < u.maxAmmo) {
+            this.bus.emit('popup:text', {
+              x: u.x,
+              y: af.y + 3.4,
+              z: u.z,
+              text: 'REARMING',
+              color: '#4cc3ff',
+            });
+          }
+        }
       }
 
       if (u.landed && af && !af.dead && u.order === 'rtb') {
@@ -1400,6 +1562,15 @@ export class Simulation {
           u.landed = true;
           u.vx = 0;
           u.vz = 0;
+          if (u.maxAmmo > 0 && u.ammo < u.maxAmmo) {
+            this.bus.emit('popup:text', {
+              x: padPos.x,
+              y: af.y + 3.4,
+              z: padPos.z,
+              text: 'REARMING',
+              color: '#4cc3ff',
+            });
+          }
           return;
         }
         this._flyAircraftToward(u, padPos.x, padPos.z, dt);
@@ -2106,6 +2277,13 @@ export class Simulation {
       const hitD = (u.radius + o.radius) * 0.85;
       if (dist2(u.x, u.z, o.x, o.z) <= hitD * hitD) {
         this._awardXp(u, o.spec.cost || 300);
+        this.bus.emit('popup:text', {
+          x: o.x,
+          y: o.y + 2.8,
+          z: o.z,
+          text: 'CRUSHED!',
+          color: '#ff9644',
+        });
         this._killUnit(o, true);
       }
     }
@@ -2525,6 +2703,20 @@ export class Simulation {
       if (!u.spec.squadSize && !u.spec.air && srcX !== undefined && srcZ !== undefined) {
         const arc = hitArc(u.x, u.z, u.yaw, srcX, srcZ);
         dmg *= DIR_MULT[arc] || 1.0;
+        if (arc === 'REAR' && dmg >= 12) {
+          const now = this.state.time;
+          if (now - (u._lastFlankPopup || -99) >= 1.6 && now - this._lastGlobalFlankPopup >= 0.45) {
+            u._lastFlankPopup = now;
+            this._lastGlobalFlankPopup = now;
+            this.bus.emit('popup:text', {
+              x: u.x,
+              y: u.y + 3.2,
+              z: u.z,
+              text: 'FLANK +50%',
+              color: '#ff9644',
+            });
+          }
+        }
       }
     }
 
@@ -4036,9 +4228,49 @@ export class Simulation {
   fireSuperweapon(teamId, x, z) {
     const s = this.state;
     const team = s.teams[teamId];
-    if (!team.superweapon.ready || !team.superweapon.buildingId) return false;
+    if (!team) return false;
 
     const kind = team.faction === 'gdi' ? 'ion' : 'nuke';
+    const swLabel = kind === 'ion' ? 'Ion Cannon' : 'Nuclear Missile';
+    const swB = team.superweapon.buildingId ? this._findBuilding(team.superweapon.buildingId) : null;
+
+    if (!swB || swB.dead) {
+      this._emitEva(teamId, 'sw_unbuilt', {
+        text: `${swLabel} unavailable — construct ${kind === 'ion' ? 'Ion Cannon Control' : 'Temple of Nod'}.`,
+        sound: 'eva_alert',
+        color: '#ffaa33',
+        cooldown: 3,
+      });
+      return false;
+    }
+
+    if (team.lowPower || swB.poweredDown) {
+      this._emitEva(teamId, 'sw_low_power', {
+        text: `${swLabel} offline — ${swB.poweredDown ? 'structure powered down.' : 'insufficient power!'}`,
+        sound: 'eva_alert',
+        color: '#ff5252',
+        cooldown: 3,
+        x: swB.x,
+        z: swB.z,
+      });
+      return false;
+    }
+
+    if (!team.superweapon.ready) {
+      const remSec = Math.max(1, Math.ceil(team.superweapon.maxCharge - team.superweapon.charge));
+      const mins = Math.floor(remSec / 60);
+      const secs = String(remSec % 60).padStart(2, '0');
+      this._emitEva(teamId, 'sw_charging', {
+        text: `${swLabel} charging (${mins}:${secs} remaining).`,
+        sound: 'eva_alert',
+        color: '#ffaa33',
+        cooldown: 3,
+        x: swB.x,
+        z: swB.z,
+      });
+      return false;
+    }
+
     team.superweapon.ready = false;
     team.superweapon.charge = 0;
 
