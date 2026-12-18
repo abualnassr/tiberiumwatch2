@@ -682,10 +682,174 @@ function createPalette(faction, pbrTex = null) {
 }
 
 // ----------------------------------------------------------------------------
+// Static Geometry Batcher: collapses same-material static sub-meshes into 1 Mesh
+// per material while preserving all animated sub-parts (rotators, radars, turrets, etc.)
+// ----------------------------------------------------------------------------
+const _mergeInvRoot = new THREE.Matrix4();
+const _mergeRelMat = new THREE.Matrix4();
+const _mergeNormMat = new THREE.Matrix3();
+const _mergePos = new THREE.Vector3();
+const _mergeNrm = new THREE.Vector3();
+
+function mergeGroupByMaterial(group, excludeSet = null) {
+  if (!group) return;
+  group.updateMatrixWorld(true);
+  _mergeInvRoot.copy(group.matrixWorld).invert();
+
+  const buckets = new Map();
+  const toRemove = [];
+  const staticGroups = [];
+
+  const collect = (parent, isDirectRoot) => {
+    const children = parent.children;
+    for (let i = 0; i < children.length; i++) {
+      const ch = children[i];
+      if (excludeSet && excludeSet.has(ch)) continue;
+      if (ch.isMesh && ch.geometry && ch.material) {
+        const geo = ch.geometry;
+        const posAttr = geo.attributes && geo.attributes.position;
+        if (!posAttr) continue;
+        const relMat = new THREE.Matrix4().multiplyMatrices(_mergeInvRoot, ch.matrixWorld);
+        let bk = buckets.get(ch.material);
+        if (!bk) {
+          bk = { items: [], vTotal: 0, iTotal: 0, castShadow: false, receiveShadow: false };
+          buckets.set(ch.material, bk);
+        }
+        const vc = posAttr.count;
+        const ic = geo.index ? geo.index.count : vc;
+        bk.items.push({ mesh: ch, geo, relMat, vc, ic, isDirectRoot });
+        bk.vTotal += vc;
+        bk.iTotal += ic;
+        if (ch.castShadow) bk.castShadow = true;
+        if (ch.receiveShadow) bk.receiveShadow = true;
+        toRemove.push(ch);
+      } else if (ch.children && ch.children.length > 0) {
+        collect(ch, false);
+        staticGroups.push(ch);
+      }
+    }
+  };
+
+  collect(group, true);
+
+  // Merge each material bucket with >=2 meshes or nested meshes into 1 single BufferGeometry Mesh
+  for (const [mat, bk] of buckets.entries()) {
+    if (bk.items.length === 1 && bk.items[0].isDirectRoot) {
+      // Already a single direct child mesh for this material — keep as-is
+      const keepMesh = bk.items[0].mesh;
+      const idx = toRemove.indexOf(keepMesh);
+      if (idx !== -1) toRemove.splice(idx, 1);
+      continue;
+    }
+
+    const P = new Float32Array(bk.vTotal * 3);
+    const N = new Float32Array(bk.vTotal * 3);
+    const U = new Float32Array(bk.vTotal * 2);
+    const use16 = bk.vTotal < 65536;
+    const I = use16 ? new Uint16Array(bk.iTotal) : new Uint32Array(bk.iTotal);
+
+    let vOff = 0;
+    let iOff = 0;
+    for (let k = 0; k < bk.items.length; k++) {
+      const it = bk.items[k];
+      const geo = it.geo;
+      const posAttr = geo.attributes.position;
+      const nrmAttr = geo.attributes.normal || null;
+      const uvAttr = geo.attributes.uv || null;
+      const idxAttr = geo.index || null;
+      const relMat = it.relMat;
+      _mergeNormMat.getNormalMatrix(relMat);
+      const flipWinding = relMat.determinant() < 0;
+
+      for (let i = 0; i < it.vc; i++) {
+        _mergePos.fromBufferAttribute(posAttr, i).applyMatrix4(relMat);
+        const d3 = (vOff + i) * 3;
+        P[d3] = _mergePos.x;
+        P[d3 + 1] = _mergePos.y;
+        P[d3 + 2] = _mergePos.z;
+
+        if (nrmAttr) {
+          _mergeNrm.fromBufferAttribute(nrmAttr, i).applyMatrix3(_mergeNormMat).normalize();
+          N[d3] = _mergeNrm.x;
+          N[d3 + 1] = _mergeNrm.y;
+          N[d3 + 2] = _mergeNrm.z;
+        } else {
+          N[d3] = 0;
+          N[d3 + 1] = 1;
+          N[d3 + 2] = 0;
+        }
+
+        if (uvAttr) {
+          const d2 = (vOff + i) * 2;
+          U[d2] = uvAttr.getX(i);
+          U[d2 + 1] = uvAttr.getY(i);
+        }
+      }
+
+      if (idxAttr) {
+        for (let i = 0; i < it.ic; i += 3) {
+          if (flipWinding && i + 2 < it.ic) {
+            I[iOff + i] = idxAttr.getX(i) + vOff;
+            I[iOff + i + 1] = idxAttr.getX(i + 2) + vOff;
+            I[iOff + i + 2] = idxAttr.getX(i + 1) + vOff;
+          } else {
+            I[iOff + i] = idxAttr.getX(i) + vOff;
+            if (i + 1 < it.ic) I[iOff + i + 1] = idxAttr.getX(i + 1) + vOff;
+            if (i + 2 < it.ic) I[iOff + i + 2] = idxAttr.getX(i + 2) + vOff;
+          }
+        }
+      } else {
+        for (let i = 0; i < it.ic; i += 3) {
+          if (flipWinding && i + 2 < it.ic) {
+            I[iOff + i] = vOff + i;
+            I[iOff + i + 1] = vOff + i + 2;
+            I[iOff + i + 2] = vOff + i + 1;
+          } else {
+            I[iOff + i] = vOff + i;
+            if (i + 1 < it.ic) I[iOff + i + 1] = vOff + i + 1;
+            if (i + 2 < it.ic) I[iOff + i + 2] = vOff + i + 2;
+          }
+        }
+      }
+
+      vOff += it.vc;
+      iOff += it.ic;
+    }
+
+    const mergedGeo = new THREE.BufferGeometry();
+    mergedGeo.setAttribute('position', new THREE.BufferAttribute(P, 3));
+    mergedGeo.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+    mergedGeo.setAttribute('uv', new THREE.BufferAttribute(U, 2));
+    mergedGeo.setIndex(new THREE.BufferAttribute(I, 1));
+    mergedGeo.computeBoundingBox();
+    mergedGeo.computeBoundingSphere();
+
+    const mergedMesh = new THREE.Mesh(mergedGeo, mat);
+    mergedMesh.castShadow = bk.castShadow;
+    mergedMesh.receiveShadow = bk.receiveShadow;
+    group.add(mergedMesh);
+  }
+
+  // Remove merged source meshes and dispose temporary primitive geometries
+  for (let i = 0; i < toRemove.length; i++) {
+    const m = toRemove[i];
+    if (m.parent) m.parent.remove(m);
+    if (m.geometry && !m.userData.sharedGeo) m.geometry.dispose();
+  }
+  // Prune now-empty static sub-groups (e.g. buttress rib containers)
+  for (let i = 0; i < staticGroups.length; i++) {
+    const sg = staticGroups[i];
+    if (sg.children.length === 0 && sg.parent) {
+      sg.parent.remove(sg);
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
 // High-Detail Procedural V2 Structures (Crane, Silo, Airfield, Armory, TechCenter, AA)
 // + Crisp Procedural Fallback for any GLB while still streaming
 // ----------------------------------------------------------------------------
-function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo = null) {
+export function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo = null) {
   const pal = palettes[faction] || palettes.gdi;
   const isGdi = faction !== 'nod';
   const bType = modelKey.includes(':') ? modelKey.split(':')[1] : modelKey;
@@ -723,8 +887,8 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
     // Control bunker cab on side with glowing tactical visor & cooling stack
     addMesh(root, new THREE.BoxGeometry(R * 0.64, 1.32, R * 0.56), pal.armor, -R * 0.36, 1.56, R * 0.28);
     addMesh(root, new THREE.BoxGeometry(R * 0.56, 0.3, R * 0.48), pal.trim, -R * 0.36, 2.34, R * 0.28);
-    addMesh(root, new THREE.BoxGeometry(R * 0.48, 0.32, 0.14), pal.glass, -R * 0.36, 1.84, R * 0.56);
-    addMesh(root, new THREE.BoxGeometry(R * 0.44, 0.1, 0.16), pal.glow, -R * 0.36, 1.62, R * 0.57);
+    addMesh(root, new THREE.BoxGeometry(R * 0.48, 0.32, 0.14), pal.darkMetal, -R * 0.36, 1.84, R * 0.56);
+    addMesh(root, new THREE.BoxGeometry(R * 0.44, 0.14, 0.16), pal.glow, -R * 0.36, 1.78, R * 0.57);
     addMesh(root, new THREE.CylinderGeometry(0.14, 0.18, 1.1, 8), pal.darkMetal, -R * 0.56, 2.35, R * 0.08);
     // Heavy gantry pedestal
     addMesh(root, new THREE.CylinderGeometry(0.95, 1.32, 1.45, 8), pal.darkMetal, 0.35, 1.78, -0.2);
@@ -738,20 +902,20 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
     addMesh(jibPivot, new THREE.BoxGeometry(0.95, 3.85, 0.95), pal.armor, 0, 1.92, 0);
     addMesh(jibPivot, new THREE.BoxGeometry(1.14, 0.28, 1.14), pal.hazard, 0, 1.1, 0);
     addMesh(jibPivot, new THREE.BoxGeometry(1.14, 0.28, 1.14), pal.hazard, 0, 2.7, 0);
-    // Operator glass pod
+    // Operator cab pod
     addMesh(jibPivot, new THREE.BoxGeometry(1.15, 0.9, 1.25), pal.armor, 0.52, 3.2, 0.2);
-    addMesh(jibPivot, new THREE.BoxGeometry(0.75, 0.45, 0.85), pal.glass, 0.82, 3.25, 0.42);
+    addMesh(jibPivot, new THREE.BoxGeometry(0.75, 0.45, 0.85), pal.darkMetal, 0.82, 3.25, 0.42);
     // Long cantilevered crane boom arm
     addMesh(jibPivot, new THREE.BoxGeometry(0.62, 0.62, 5.45), pal.armor, 0, 3.9, 1.85);
     addMesh(jibPivot, new THREE.BoxGeometry(0.78, 0.18, 5.15), pal.hazard, 0, 4.24, 1.85);
     // Counterweight block on back
     addMesh(jibPivot, new THREE.BoxGeometry(1.25, 0.95, 1.65), pal.darkMetal, 0, 3.8, -1.55);
     // Tension struts from apex
-    addMesh(jibPivot, new THREE.CylinderGeometry(0.14, 0.35, 1.25, 6), pal.trim, 0, 4.72, 0);
+    addMesh(jibPivot, new THREE.CylinderGeometry(0.14, 0.35, 1.25, 6), pal.darkMetal, 0, 4.72, 0);
     addMesh(jibPivot, new THREE.CylinderGeometry(0.05, 0.05, 3.65, 5), pal.darkMetal, 0, 4.65, 1.6, 1.24, 0, 0);
     // Trolley & suspended hook
     addMesh(jibPivot, new THREE.BoxGeometry(0.85, 0.35, 0.9), pal.darkMetal, 0, 3.45, 3.6);
-    addMesh(jibPivot, new THREE.CylinderGeometry(0.04, 0.04, 1.8, 5), pal.trim, 0, 2.45, 3.6);
+    addMesh(jibPivot, new THREE.CylinderGeometry(0.04, 0.04, 1.8, 5), pal.darkMetal, 0, 2.45, 3.6);
     addMesh(jibPivot, new THREE.BoxGeometry(0.55, 0.35, 0.55), pal.hazard, 0, 1.45, 3.6);
     // Flashing hazard beacon atop mast
     const beacon = addMesh(jibPivot, new THREE.SphereGeometry(0.28, 10, 8), pal.glow, 0, 5.45, 0);
@@ -775,15 +939,15 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       // Domed top cap + pressure valve
       addMesh(root, new THREE.SphereGeometry(0.86, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.5), pal.trim, sx, 3.28, 0);
       addMesh(root, new THREE.CylinderGeometry(0.24, 0.3, 0.32, 8), pal.darkMetal, sx, 4.18, 0);
-      // Glowing emerald Tiberium glass sight-gauges (front & back!)
-      const gFront = addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, 0.86);
-      const gBack = addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, -0.86);
-      animParts.beacons.push(gFront, gBack);
+      // Glowing emerald Tiberium glass sight-gauges (front & back, batched into 1 tibGlass draw call!)
+      addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, 0.86);
+      addMesh(root, new THREE.BoxGeometry(0.38, 1.95, 0.22), pal.tibGlass, sx, 1.95, -0.86);
     }
     // Manifold intake pipe bridge connecting tanks
     addMesh(root, new THREE.CylinderGeometry(0.24, 0.24, R * 0.96, 8), pal.darkMetal, 0, 3.05, 0, 0, 0, Math.PI / 2);
     addMesh(root, new THREE.BoxGeometry(0.62, 0.56, 0.95), pal.hazard, 0, 0.98, 0);
-    addMesh(root, new THREE.BoxGeometry(0.34, 0.16, 0.16), pal.glow, 0, 3.38, 0);
+    const manifoldBeacon = addMesh(root, new THREE.BoxGeometry(0.34, 0.16, 0.16), pal.glow, 0, 3.38, 0);
+    animParts.beacons.push(manifoldBeacon);
   } else if (bType === 'airfield') {
     const R = radius || 4.8;
     // Wide armored concrete & steel tarmac flight deck with chamfered apron
@@ -814,10 +978,9 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       addMesh(root, new THREE.BoxGeometry(1.38, 0.05, 0.2), pal.hazard, px, 0.66, pz);
       addMesh(root, new THREE.BoxGeometry(0.2, 0.05, 1.12), pal.hazard, px - 0.6, 0.66, pz);
       addMesh(root, new THREE.BoxGeometry(0.2, 0.05, 1.12), pal.hazard, px + 0.6, 0.66, pz);
-      // Corner glowing approach beacons
+      // Corner glowing approach beacons (static emissive glow markers batched into 1 glow draw call!)
       for (const [bx, bz] of [[-1.24, -1.24], [1.24, -1.24], [-1.24, 1.24], [1.24, 1.24]]) {
-        const b = addMesh(root, new THREE.CylinderGeometry(0.1, 0.13, 0.24, 6), pal.glow, px + bx, 0.68, pz + bz);
-        animParts.beacons.push(b);
+        addMesh(root, new THREE.CylinderGeometry(0.1, 0.13, 0.24, 6), pal.glow, px + bx, 0.68, pz + bz);
       }
 
       // Holographic rearm / alignment ring (pulses bright cyan/crimson when aircraft reloads!)
@@ -911,11 +1074,11 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
         addMesh(root, new THREE.BoxGeometry(0.32, 2.8, 0.78), pal.darkMetal, sx, 1.95, -R * 0.82, 0, 0, sx < 0 ? -0.22 : 0.22);
       }
     }
-    // Spinning radar dish on tower roof
+    // Spinning radar dish on tower roof (2 merged draw calls: trim + glow)
     const radar = new THREE.Group();
     radar.position.set(0, isGdi ? 4.35 : 5.38, -R * 0.84);
     root.add(radar);
-    addMesh(radar, new THREE.CylinderGeometry(0.12, 0.18, 0.65, 6), pal.darkMetal, 0, 0.28, 0);
+    addMesh(radar, new THREE.CylinderGeometry(0.12, 0.18, 0.65, 6), pal.trim, 0, 0.28, 0);
     addMesh(radar, new THREE.BoxGeometry(1.9, 0.54, 0.16), pal.trim, 0, 0.68, 0);
     addMesh(radar, new THREE.BoxGeometry(1.65, 0.14, 0.2), pal.glow, 0, 0.68, 0.06);
     animParts.radars.push({ obj: radar, speed: 2.1 });
@@ -943,32 +1106,30 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
         addMesh(root, new THREE.BoxGeometry(0.18, 0.08, R * 0.48), pal.glow, sx * R * 0.49, 3.04, 0.26);
       }
 
-      // 4 heavy angled armored buttress ribs clamping the corners
+      // 4 heavy angled armored buttress ribs clamping the corners (baked into static root!)
       for (let i = 0; i < 4; i++) {
         const g = new THREE.Group();
         g.rotation.y = i * Math.PI * 0.5 + Math.PI * 0.25;
         root.add(g);
         addMesh(g, new THREE.BoxGeometry(0.56, 2.35, 0.95), pal.darkMetal, 0, 1.68, R * 0.68, -0.24, 0, 0);
         addMesh(g, new THREE.BoxGeometry(0.32, 1.95, 0.34), pal.armor, 0, 1.72, R * 0.82, -0.24, 0, 0);
-        const strip = addMesh(g, new THREE.BoxGeometry(0.14, 0.78, 0.14), pal.glow, 0, 2.32, R * 0.86, -0.24, 0, 0);
-        animParts.beacons.push(strip);
+        addMesh(g, new THREE.BoxGeometry(0.14, 0.78, 0.14), pal.glow, 0, 2.32, R * 0.86, -0.24, 0, 0);
       }
 
-      // Recessed armored infantry bay door + hazard lintel + glowing side bollards
+      // Recessed armored infantry bay door + gold lintel + glowing side bollards
       addMesh(root, new THREE.BoxGeometry(2.15, 1.55, 0.55), pal.darkMetal, 0, 1.32, R * 0.66);
       addMesh(root, new THREE.BoxGeometry(1.55, 1.18, 0.26), pal.glass, 0, 1.24, R * 0.88);
-      addMesh(root, new THREE.BoxGeometry(2.3, 0.22, 0.62), pal.hazard, 0, 2.12, R * 0.7);
+      addMesh(root, new THREE.BoxGeometry(2.3, 0.22, 0.62), pal.armor, 0, 2.12, R * 0.7);
       for (const sx of [-1.06, 1.06]) {
         addMesh(root, new THREE.BoxGeometry(0.32, 1.52, 0.42), pal.armor, sx, 1.35, R * 0.84);
-        const bol = addMesh(root, new THREE.BoxGeometry(0.14, 0.22, 0.14), pal.glow, sx, 2.18, R * 0.95);
-        animParts.beacons.push(bol);
+        addMesh(root, new THREE.BoxGeometry(0.14, 0.22, 0.14), pal.glow, sx, 2.18, R * 0.95);
       }
 
       // Twin industrial cooling exhaust stacks on rear flank
       for (const sx of [-0.95, 0.95]) {
         addMesh(root, new THREE.CylinderGeometry(0.22, 0.3, 1.75, 8), pal.darkMetal, sx, 2.75, -R * 0.56);
         addMesh(root, new THREE.CylinderGeometry(0.28, 0.28, 0.16, 8), pal.trim, sx, 3.25, -R * 0.56);
-        addMesh(root, new THREE.CylinderGeometry(0.26, 0.26, 0.14, 8), pal.hazard, sx, 3.55, -R * 0.56);
+        addMesh(root, new THREE.CylinderGeometry(0.26, 0.26, 0.14, 8), pal.armor, sx, 3.55, -R * 0.56);
         addMesh(root, new THREE.CylinderGeometry(0.16, 0.16, 0.1, 8), pal.glow, sx, 3.64, -R * 0.56);
       }
 
@@ -976,7 +1137,7 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       const dishPrimary = new THREE.Group();
       dishPrimary.position.set(0.78, 3.52, -0.22);
       root.add(dishPrimary);
-      addMesh(dishPrimary, new THREE.CylinderGeometry(0.12, 0.18, 0.95, 8), pal.darkMetal, 0, 0.45, 0);
+      addMesh(dishPrimary, new THREE.CylinderGeometry(0.12, 0.18, 0.95, 8), pal.trim, 0, 0.45, 0);
       addMesh(dishPrimary, new THREE.CylinderGeometry(0.88, 0.22, 0.36, 10), pal.trim, 0, 1.02, 0.2, 0.88, 0, 0);
       const feed1 = addMesh(dishPrimary, new THREE.SphereGeometry(0.15, 8, 6), pal.glow, 0, 1.18, 0.48);
       animParts.radars.push({ obj: dishPrimary, speed: 1.45 });
@@ -985,9 +1146,8 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       const scannerSecondary = new THREE.Group();
       scannerSecondary.position.set(-0.82, 3.52, -0.05);
       root.add(scannerSecondary);
-      addMesh(scannerSecondary, new THREE.CylinderGeometry(0.08, 0.12, 1.25, 6), pal.darkMetal, 0, 0.62, 0);
-      addMesh(scannerSecondary, new THREE.BoxGeometry(1.15, 0.22, 0.14), pal.armor, 0, 1.22, 0);
-      addMesh(scannerSecondary, new THREE.BoxGeometry(1.0, 0.08, 0.18), pal.glow, 0, 1.22, 0.04);
+      addMesh(scannerSecondary, new THREE.CylinderGeometry(0.08, 0.12, 1.25, 6), pal.trim, 0, 0.62, 0);
+      addMesh(scannerSecondary, new THREE.BoxGeometry(1.15, 0.22, 0.14), pal.trim, 0, 1.22, 0);
       animParts.radars.push({ obj: scannerSecondary, speed: -2.45 });
     } else {
       // Nod Secret Shrine — Layered chamfered obsidian citadel + buttress fins + dual ritual sensor crown
@@ -1013,8 +1173,7 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
         root.add(fin);
         addMesh(fin, new THREE.BoxGeometry(0.42, 3.25, 0.98), pal.darkMetal, 0, 2.05, R * 0.66, -0.22, 0, 0);
         addMesh(fin, new THREE.BoxGeometry(0.24, 2.45, 0.42), pal.trim, 0, 2.15, R * 0.82, -0.22, 0, 0);
-        const strip = addMesh(fin, new THREE.BoxGeometry(0.14, 2.55, 0.16), pal.glow, 0, 2.15, R * 0.92, -0.22, 0, 0);
-        animParts.beacons.push(strip);
+        addMesh(fin, new THREE.BoxGeometry(0.14, 2.55, 0.16), pal.glow, 0, 2.15, R * 0.92, -0.22, 0, 0);
       }
 
       // Twin rear angled heat-exhaust vents
@@ -1032,7 +1191,7 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       sensorRing.position.set(0, 4.75, 0);
       root.add(sensorRing);
       addMesh(sensorRing, new THREE.TorusGeometry(1.18, 0.09, 6, 12), pal.trim, 0, 0, 0, Math.PI / 2, 0, 0);
-      addMesh(sensorRing, new THREE.BoxGeometry(2.5, 0.12, 0.16), pal.darkMetal, 0, 0, 0);
+      addMesh(sensorRing, new THREE.BoxGeometry(2.5, 0.12, 0.16), pal.trim, 0, 0, 0);
       addMesh(sensorRing, new THREE.BoxGeometry(0.16, 0.12, 2.5), pal.glow, 0, 0, 0);
       animParts.rotators.push({ obj: sensorRing, speed: -1.35, axis: 'y' });
     }
@@ -1070,15 +1229,14 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
         root.add(g);
         addMesh(g, new THREE.BoxGeometry(0.72, 3.15, 1.18), pal.darkMetal, 0, 2.02, R * 0.72, -0.22, 0, 0);
         addMesh(g, new THREE.BoxGeometry(0.42, 2.65, 0.44), pal.armor, 0, 2.1, R * 0.9, -0.22, 0, 0);
-        const conduit = addMesh(g, new THREE.BoxGeometry(0.16, 2.1, 0.16), pal.glow, 0, 2.15, R * 0.96, -0.22, 0, 0);
-        animParts.beacons.push(conduit);
+        addMesh(g, new THREE.BoxGeometry(0.16, 2.1, 0.16), pal.glow, 0, 2.15, R * 0.96, -0.22, 0, 0);
       }
 
       // 4 industrial cooling exhaust stacks along rear reactor gallery
       for (const sx of [-1.55, -0.78, 0.78, 1.55]) {
         addMesh(root, new THREE.CylinderGeometry(0.24, 0.34, 2.25, 8), pal.darkMetal, sx, 2.95, -R * 0.66);
         addMesh(root, new THREE.CylinderGeometry(0.32, 0.32, 0.18, 8), pal.trim, sx, 3.65, -R * 0.66);
-        addMesh(root, new THREE.CylinderGeometry(0.28, 0.28, 0.14, 8), pal.hazard, sx, 3.98, -R * 0.66);
+        addMesh(root, new THREE.CylinderGeometry(0.28, 0.28, 0.14, 8), pal.armor, sx, 3.98, -R * 0.66);
         addMesh(root, new THREE.CylinderGeometry(0.17, 0.17, 0.1, 8), pal.glow, sx, 4.1, -R * 0.66);
       }
 
@@ -1086,8 +1244,8 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       const dishPrimary = new THREE.Group();
       dishPrimary.position.set(-0.75, 4.42, -0.32);
       root.add(dishPrimary);
-      addMesh(dishPrimary, new THREE.CylinderGeometry(0.24, 0.36, 1.05, 8), pal.darkMetal, 0, 0.48, 0);
-      addMesh(dishPrimary, new THREE.CylinderGeometry(1.48, 0.32, 0.56, 12), pal.armor, 0, 1.28, 0.26, 0.85, 0, 0);
+      addMesh(dishPrimary, new THREE.CylinderGeometry(0.24, 0.36, 1.05, 8), pal.trim, 0, 0.48, 0);
+      addMesh(dishPrimary, new THREE.CylinderGeometry(1.48, 0.32, 0.56, 12), pal.trim, 0, 1.28, 0.26, 0.85, 0, 0);
       addMesh(dishPrimary, new THREE.CylinderGeometry(1.52, 1.46, 0.1, 12), pal.trim, 0, 1.42, 0.42, 0.85, 0, 0);
       const emitter1 = addMesh(dishPrimary, new THREE.SphereGeometry(0.24, 8, 8), pal.glow, 0, 1.52, 0.72);
       animParts.radars.push({ obj: dishPrimary, speed: 1.15 });
@@ -1096,12 +1254,9 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       const radarSecondary = new THREE.Group();
       radarSecondary.position.set(1.38, 4.42, 0.12);
       root.add(radarSecondary);
-      addMesh(radarSecondary, new THREE.CylinderGeometry(0.14, 0.22, 1.35, 8), pal.darkMetal, 0, 0.68, 0);
+      addMesh(radarSecondary, new THREE.CylinderGeometry(0.14, 0.22, 1.35, 8), pal.trim, 0, 0.68, 0);
       addMesh(radarSecondary, new THREE.BoxGeometry(1.65, 0.36, 0.16), pal.trim, 0, 1.38, 0);
-      addMesh(radarSecondary, new THREE.BoxGeometry(1.45, 0.12, 0.2), pal.glow, 0, 1.38, 0.05);
-      const emitter2 = addMesh(radarSecondary, new THREE.SphereGeometry(0.16, 8, 6), pal.glow, 0, 1.72, 0);
       animParts.radars.push({ obj: radarSecondary, speed: -2.2 });
-      animParts.beacons.push(emitter2);
     } else {
       // Nod Obsidian Tech Lab — Chamfered multi-tier monolith, containment ribs, exhaust stacks & dual emitter arrays
       // Stepped lower hexagonal bunker deck
@@ -1119,8 +1274,7 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       addMesh(root, new THREE.CylinderGeometry(R * 0.42, R * 0.58, 1.15, 6), pal.darkMetal, 0, 4.25, 0);
 
       // Glowing crimson Tiberium research containment core visible through ribs
-      const core = addMesh(root, new THREE.CylinderGeometry(1.02, 1.02, 4.15, 10), pal.glow, 0, 3.25, 0);
-      animParts.beacons.push(core);
+      addMesh(root, new THREE.CylinderGeometry(1.02, 1.02, 4.15, 10), pal.glow, 0, 3.25, 0);
 
       // 6 angled armored obsidian containment buttress claws
       for (let i = 0; i < 6; i++) {
@@ -1129,8 +1283,7 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
         root.add(g);
         addMesh(g, new THREE.BoxGeometry(0.62, 4.35, 1.15), pal.armor, 0, 2.75, R * 0.62, -0.22, 0, 0);
         addMesh(g, new THREE.BoxGeometry(0.34, 3.55, 0.45), pal.trim, 0, 2.82, R * 0.82, -0.22, 0, 0);
-        const blade = addMesh(g, new THREE.BoxGeometry(0.16, 3.45, 0.18), pal.glow, 0, 2.88, R * 0.92, -0.22, 0, 0);
-        animParts.beacons.push(blade);
+        addMesh(g, new THREE.BoxGeometry(0.16, 3.45, 0.18), pal.glow, 0, 2.88, R * 0.92, -0.22, 0, 0);
       }
 
       // 4 angled cooling exhaust stacks along the rear flanks
@@ -1145,13 +1298,13 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
       halo.position.set(0, 5.15, 0);
       root.add(halo);
       addMesh(halo, new THREE.TorusGeometry(1.72, 0.14, 8, 18), pal.trim, 0, 0, 0, Math.PI / 2, 0, 0);
-      addMesh(halo, new THREE.BoxGeometry(3.45, 0.16, 0.22), pal.glow, 0, 0, 0);
+      addMesh(halo, new THREE.BoxGeometry(3.45, 0.16, 0.22), pal.trim, 0, 0, 0);
       animParts.rotators.push({ obj: halo, speed: 1.45, axis: 'y' });
 
       const spireDish = new THREE.Group();
       spireDish.position.set(0, 5.55, 0);
       root.add(spireDish);
-      addMesh(spireDish, new THREE.CylinderGeometry(0.16, 0.26, 1.15, 6), pal.darkMetal, 0, 0.45, 0);
+      addMesh(spireDish, new THREE.CylinderGeometry(0.16, 0.26, 1.15, 6), pal.armor, 0, 0.45, 0);
       addMesh(spireDish, new THREE.BoxGeometry(0.24, 1.15, 1.65), pal.armor, 0, 1.15, 0.2, 0.35, 0, 0);
       const apex = addMesh(spireDish, new THREE.OctahedronGeometry(0.32, 0), pal.glow, 0, 1.75, 0.35);
       animParts.radars.push({ obj: spireDish, speed: -2.1 });
@@ -1169,36 +1322,36 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
     animParts.turret = turret;
 
     if (isGdi) {
-      // GDI Twin Flak Autocannon Battery with articulated recoiling barrels
+      // GDI Twin Flak Autocannon Battery with articulated recoiling barrels (batched into 1 recoil assembly)
       addMesh(turret, new THREE.BoxGeometry(1.72, 1.05, 1.92), pal.armor, 0, 0.55, -0.1);
       addMesh(turret, new THREE.BoxGeometry(1.3, 0.22, 0.25), pal.glow, 0, 1.12, 0.45);
+      const bGroup = new THREE.Group();
+      bGroup.position.set(0, 0.92, 0.45);
+      bGroup.rotation.x = -0.45; // Elevated flak pitch
+      turret.add(bGroup);
       for (const sx of [-0.46, 0.46]) {
-        const bGroup = new THREE.Group();
-        bGroup.position.set(sx, 0.92, 0.45);
-        bGroup.rotation.x = -0.45; // Elevated flak pitch
-        turret.add(bGroup);
-        addMesh(bGroup, new THREE.CylinderGeometry(0.13, 0.18, 2.4, 8), pal.darkMetal, 0, 0, 1.15, Math.PI / 2, 0, 0);
-        addMesh(bGroup, new THREE.CylinderGeometry(0.21, 0.21, 0.34, 8), pal.hazard, 0, 0, 2.2, Math.PI / 2, 0, 0);
-        animParts.recoilBarrels.push({ obj: bGroup, baseZ: 0.45 });
+        addMesh(bGroup, new THREE.CylinderGeometry(0.13, 0.18, 2.4, 8), pal.darkMetal, sx, 0, 1.15, Math.PI / 2, 0, 0);
+        addMesh(bGroup, new THREE.CylinderGeometry(0.21, 0.21, 0.34, 8), pal.hazard, sx, 0, 2.2, Math.PI / 2, 0, 0);
       }
+      animParts.recoilBarrels.push({ obj: bGroup, baseZ: 0.45 });
       // Side target acquisition radar
       const dish = addMesh(turret, new THREE.BoxGeometry(0.18, 0.85, 0.9), pal.trim, 1.02, 0.95, -0.2);
       animParts.radars.push({ obj: dish, speed: 3.5 });
     } else {
-      // Nod SAM Turret — stealth quad missile pod
+      // Nod SAM Turret — stealth quad missile pod (batched into 1 recoil assembly)
       addMesh(turret, new THREE.BoxGeometry(1.85, 0.95, 1.95), pal.armor, 0, 0.52, -0.05);
+      const podGroup = new THREE.Group();
+      podGroup.position.set(0, 0.95, 0.15);
+      podGroup.rotation.x = -0.52;
+      turret.add(podGroup);
       for (const sx of [-0.62, 0.62]) {
-        const pod = new THREE.Group();
-        pod.position.set(sx, 0.95, 0.15);
-        pod.rotation.x = -0.52;
-        turret.add(pod);
-        addMesh(pod, new THREE.BoxGeometry(0.68, 0.72, 1.95), pal.darkMetal, 0, 0, 0);
-        addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, -0.16, 0.16, 0.98, Math.PI / 2, 0, 0);
-        addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, 0.16, 0.16, 0.98, Math.PI / 2, 0, 0);
-        addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, -0.16, -0.16, 0.98, Math.PI / 2, 0, 0);
-        addMesh(pod, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, 0.16, -0.16, 0.98, Math.PI / 2, 0, 0);
-        animParts.recoilBarrels.push({ obj: pod, baseZ: 0.15 });
+        addMesh(podGroup, new THREE.BoxGeometry(0.68, 0.72, 1.95), pal.darkMetal, sx, 0, 0);
+        addMesh(podGroup, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, sx - 0.16, 0.16, 0.98, Math.PI / 2, 0, 0);
+        addMesh(podGroup, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, sx + 0.16, 0.16, 0.98, Math.PI / 2, 0, 0);
+        addMesh(podGroup, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, sx - 0.16, -0.16, 0.98, Math.PI / 2, 0, 0);
+        addMesh(podGroup, new THREE.CylinderGeometry(0.14, 0.14, 0.22, 8), pal.glow, sx + 0.16, -0.16, 0.98, Math.PI / 2, 0, 0);
       }
+      animParts.recoilBarrels.push({ obj: podGroup, baseZ: 0.15 });
       addMesh(turret, new THREE.BoxGeometry(0.42, 0.26, 0.75), pal.glow, 0, 1.15, 0.25);
     }
   } else {
@@ -1208,6 +1361,38 @@ function buildProceduralStructure(modelKey, faction, radius, palettes, sharedGeo
     addMesh(root, new THREE.CylinderGeometry(R * 0.68, R * 0.8, 1.85, 8), pal.armor, 0, 1.35, 0, 0, Math.PI / 8, 0);
     addMesh(root, new THREE.BoxGeometry(R * 0.95, 0.9, R * 0.9), pal.trim, 0, 2.65, 0);
     addMesh(root, new THREE.BoxGeometry(R * 1.2, 0.18, 0.2), pal.glow, 0, 2.1, R * 0.64);
+  }
+
+  // Collapse all static same-material sub-meshes into 1 draw call per material
+  // while keeping animated sub-parts (rotators, radars, turret, recoilBarrels, beacons, padRings) separate
+  const excludeSet = new Set();
+  const animatedGroups = [];
+  for (const r of animParts.rotators) {
+    excludeSet.add(r.obj);
+    if (!r.obj.isMesh) animatedGroups.push(r.obj);
+  }
+  for (const r of animParts.radars) {
+    excludeSet.add(r.obj);
+    if (!r.obj.isMesh) animatedGroups.push(r.obj);
+  }
+  if (animParts.turret) {
+    excludeSet.add(animParts.turret);
+    if (!animParts.turret.isMesh) animatedGroups.push(animParts.turret);
+  }
+  for (const rb of animParts.recoilBarrels) {
+    excludeSet.add(rb.obj);
+    if (!rb.obj.isMesh) animatedGroups.push(rb.obj);
+  }
+  for (const bc of animParts.beacons) {
+    excludeSet.add(bc);
+  }
+  for (const pr of animParts.padRings) {
+    excludeSet.add(pr.group);
+  }
+
+  mergeGroupByMaterial(root, excludeSet);
+  for (let i = 0; i < animatedGroups.length; i++) {
+    mergeGroupByMaterial(animatedGroups[i], excludeSet);
   }
 
   root.userData.animParts = animParts;
@@ -1355,6 +1540,7 @@ export class ModelManager {
     this.renderer = sceneRenderer.renderer;
     this.camera = sceneRenderer.camera;
     this.bus = bus;
+    this.isMobile = !!(sceneRenderer && sceneRenderer.isMobile);
 
     this.manifest = null;
     this._manifestPromise = null;
@@ -1376,10 +1562,11 @@ export class ModelManager {
     this.scene.add(this.rootGroup);
 
     // Shared photorealistic PBR WebP textures (riveted steel & poured concrete)
-    const maxAniso =
-      this.renderer && this.renderer.capabilities && typeof this.renderer.capabilities.getMaxAnisotropy === 'function'
-        ? Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
-        : 4;
+    const maxAniso = this.isMobile
+      ? 2
+      : this.renderer && this.renderer.capabilities && typeof this.renderer.capabilities.getMaxAnisotropy === 'function'
+      ? Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
+      : 4;
     this._pbrTex = loadProceduralPBRTextures(maxAniso, (texSet, allDone) => {
       applyPBRTexturesToPalettes(this.palettes, texSet);
       // Refresh any already-cached V2 procedural structure portraits once WebP maps decode
@@ -1404,6 +1591,7 @@ export class ModelManager {
       hpFill: new THREE.PlaneGeometry(1, 0.11),
       pip: new THREE.PlaneGeometry(0.2, 0.2),
       selRing: new THREE.PlaneGeometry(1, 1),
+      selRingFlat: new THREE.PlaneGeometry(1, 1),
       obeliskOrb: new THREE.SphereGeometry(0.45, 12, 10),
       smokePuff: new THREE.PlaneGeometry(1, 1),
       padRing: new THREE.RingGeometry(1.24, 1.58, 24),
@@ -1411,6 +1599,9 @@ export class ModelManager {
       vtolCone: new THREE.ConeGeometry(0.32, 1.45, 10, 1, true),
       vtolCore: new THREE.ConeGeometry(0.16, 0.92, 8, 1, true),
     };
+    // Pre-orient instanced ground planes flat on XZ (+Y normal) for zero-allocation matrix writes
+    this._sharedGeo.shadowPlane.rotateX(-Math.PI / 2);
+    this._sharedGeo.selRingFlat.rotateX(-Math.PI / 2);
     // Shift thruster cone pivots to their nozzle base so scaling Y elongates smoothly downward
     this._sharedGeo.vtolCone.rotateX(Math.PI);
     this._sharedGeo.vtolCone.translate(0, -0.725, 0);
@@ -1518,7 +1709,52 @@ export class ModelManager {
       }),
     };
 
-    // Portrait studio state (lazy 128x128 WebGL offscreen rendering)
+    // Shared InstancedMesh batches: 1 draw call for all contact shadows + 1-2 for all unit selection rings!
+    this._shadowCap = 256;
+    this._shadowInstMesh = new THREE.InstancedMesh(
+      this._sharedGeo.shadowPlane,
+      this._sharedMat.contactShadow,
+      this._shadowCap
+    );
+    this._shadowInstMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this._shadowInstMesh.castShadow = false;
+    this._shadowInstMesh.receiveShadow = false;
+    this._shadowInstMesh.frustumCulled = false;
+    this._shadowInstMesh.renderOrder = 1;
+    this._shadowInstMesh.count = 0;
+    this._shadowInstMesh.visible = false;
+    this.rootGroup.add(this._shadowInstMesh);
+
+    this._selCap = 160;
+    this._selGdiInst = new THREE.InstancedMesh(
+      this._sharedGeo.selRingFlat,
+      this._sharedMat.selGdi,
+      this._selCap
+    );
+    this._selGdiInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this._selGdiInst.castShadow = false;
+    this._selGdiInst.receiveShadow = false;
+    this._selGdiInst.frustumCulled = false;
+    this._selGdiInst.renderOrder = 2;
+    this._selGdiInst.count = 0;
+    this._selGdiInst.visible = false;
+    this.rootGroup.add(this._selGdiInst);
+
+    this._selNodInst = new THREE.InstancedMesh(
+      this._sharedGeo.selRingFlat,
+      this._sharedMat.selNod,
+      this._selCap
+    );
+    this._selNodInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this._selNodInst.castShadow = false;
+    this._selNodInst.receiveShadow = false;
+    this._selNodInst.frustumCulled = false;
+    this._selNodInst.renderOrder = 2;
+    this._selNodInst.count = 0;
+    this._selNodInst.visible = false;
+    this.rootGroup.add(this._selNodInst);
+
+    // Portrait studio state (lazy 96x96 mobile / 128x128 desktop WebGL offscreen rendering)
     this.portraits = new Map();
     this._portraitQueue = [];
     this._portraitQueuedSet = new Set();
@@ -1835,8 +2071,10 @@ export class ModelManager {
   // --------------------------------------------------------------------------
   _createTacticalOverlay(isBuilding, radius, faction, spec = null) {
     const isGdi = faction !== 'nod';
+    const selScale = isBuilding ? radius * 2.25 : Math.max(2.0, radius * 2.35);
     const overlay = {
       selMesh: null,
+      selScale,
       hpGroup: new THREE.Group(),
       hpFill: null,
       hpFillMat: new THREE.MeshBasicMaterial({ color: 0x38e868, depthTest: false }),
@@ -1846,20 +2084,19 @@ export class ModelManager {
       rageRing: null,
     };
 
-    // Ground selection highlight (corner bracket frame for buildings, tactical ring for units)
-    const selMat = isBuilding
-      ? (isGdi ? this._sharedMat.frameGdi : this._sharedMat.frameNod)
-      : (isGdi ? this._sharedMat.selGdi : this._sharedMat.selNod);
-    const selMesh = new THREE.Mesh(this._sharedGeo.selRing, selMat);
-    selMesh.rotation.x = -Math.PI / 2;
-    selMesh.position.y = 0.08;
-    const selScale = isBuilding ? radius * 2.25 : Math.max(2.0, radius * 2.35);
-    selMesh.scale.set(selScale, selScale, 1);
-    selMesh.castShadow = false;
-    selMesh.receiveShadow = false;
-    selMesh.visible = false;
-    selMesh.renderOrder = 2;
-    overlay.selMesh = selMesh;
+    // Ground selection highlight: corner bracket frame for buildings (units use shared _selGdiInst/_selNodInst!)
+    if (isBuilding) {
+      const selMat = isGdi ? this._sharedMat.frameGdi : this._sharedMat.frameNod;
+      const selMesh = new THREE.Mesh(this._sharedGeo.selRing, selMat);
+      selMesh.rotation.x = -Math.PI / 2;
+      selMesh.position.y = 0.08;
+      selMesh.scale.set(selScale, selScale, 1);
+      selMesh.castShadow = false;
+      selMesh.receiveShadow = false;
+      selMesh.visible = false;
+      selMesh.renderOrder = 2;
+      overlay.selMesh = selMesh;
+    }
 
     // World-space billboarded HP bar
     const barW = isBuilding ? clamp(radius * 1.15, 2.6, 5.2) : clamp(radius * 1.4, 1.5, 3.6);
@@ -1930,7 +2167,7 @@ export class ModelManager {
 
   _updateOverlay(overlay, hpFrac, selected, heightOffset, camQuat, entity, faction) {
     const showHp = selected || hpFrac < 0.995 || (entity.vet || 0) > 0 || (entity.passengers && entity.passengers.length > 0);
-    overlay.selMesh.visible = selected;
+    if (overlay.selMesh) overlay.selMesh.visible = selected;
     overlay.hpGroup.visible = showHp;
     if (!showHp) return;
 
@@ -1983,15 +2220,8 @@ export class ModelManager {
     const bodyHolder = new THREE.Group();
     root.add(bodyHolder);
 
-    // Grounded contact shadow
-    const shadow = new THREE.Mesh(this._sharedGeo.shadowPlane, this._sharedMat.contactShadow);
-    shadow.rotation.x = -Math.PI / 2;
-    shadow.position.y = 0.04;
-    const sScale = b.radius * 2.4;
-    shadow.scale.set(sScale, sScale, 1);
-    shadow.castShadow = false;
-    shadow.receiveShadow = false;
-    root.add(shadow);
+    // Grounded contact shadow scale (rendered via shared _shadowInstMesh — 1 draw call for all entities!)
+    const shadowScale = b.radius * 2.4;
 
     // Construction scaffolding cage (visible while constructProg < 1)
     const scafMat = b.faction === 'nod' ? this._sharedMat.scaffoldNod : this._sharedMat.scaffoldGdi;
@@ -2025,7 +2255,7 @@ export class ModelManager {
 
     // Tactical selection frame & HP bar
     const overlay = this._createTacticalOverlay(true, b.radius, b.faction);
-    root.add(overlay.selMesh);
+    if (overlay.selMesh) root.add(overlay.selMesh);
     root.add(overlay.hpGroup);
 
     // Offline / low-power bolt indicator sprite
@@ -2044,7 +2274,7 @@ export class ModelManager {
       modelKey: (b.spec && b.spec.modelKey) || `${b.faction}:${b.type}`,
       root,
       bodyHolder,
-      shadow,
+      shadowScale,
       scaffold,
       chargeOrb,
       powerOffSpr,
@@ -2205,8 +2435,10 @@ export class ModelManager {
   _createUnitNode(u) {
     const root = new THREE.Group();
     const spec = u.spec || UNITS[u.type] || {};
-    const squadSize = u.members ? u.members.length : (spec.squadSize || 1);
-    const isSquad = squadSize > 1;
+    const logicalSquadSize = u.members ? u.members.length : (spec.squadSize || 1);
+    const isSquad = logicalSquadSize > 1;
+    // Cap visually rendered soldier sub-meshes per squad to 4 on iPad/mobile (2.25x fewer infantry draw calls!)
+    const squadSize = isSquad && this.isMobile ? Math.min(logicalSquadSize, 4) : logicalSquadSize;
     const isInfantry =
       isSquad ||
       spec.armor === 'inf' ||
@@ -2218,15 +2450,8 @@ export class ModelManager {
       u.type === 'nod_eng' ||
       u.type === 'gdi_sniper';
 
-    // Grounded contact shadow
-    const shadow = new THREE.Mesh(this._sharedGeo.shadowPlane, this._sharedMat.contactShadow);
-    shadow.rotation.x = -Math.PI / 2;
-    shadow.position.y = 0.04;
-    const sScale = isSquad ? Math.max(2.2, u.radius * 2.5) : Math.max(1.8, u.radius * 2.25);
-    shadow.scale.set(sScale, sScale, 1);
-    shadow.castShadow = false;
-    shadow.receiveShadow = false;
-    root.add(shadow);
+    // Grounded contact shadow scale (rendered via shared _shadowInstMesh — 1 draw call!)
+    const shadowScale = isSquad ? Math.max(2.2, u.radius * 2.5) : Math.max(1.8, u.radius * 2.25);
 
     const tiltGroup = new THREE.Group();
     root.add(tiltGroup);
@@ -2241,7 +2466,11 @@ export class ModelManager {
       mh.rotation.order = 'YXZ';
       tiltGroup.add(mh);
       memberHolders.push(mh);
-      const m = u.members && u.members[i];
+      const srcIdx =
+        squadSize < logicalSquadSize
+          ? Math.min(logicalSquadSize - 1, Math.floor((i * logicalSquadSize) / squadSize))
+          : i;
+      const m = u.members && u.members[srcIdx];
       const baseOx = isSquad && m ? (m.ox || 0) : 0;
       const baseOz = isSquad && m ? (m.oz || 0) : 0;
       memberState.push({
@@ -2326,9 +2555,9 @@ export class ModelManager {
       tiltGroup.add(dozerMesh);
     }
 
-    // Tactical selection ring, HP bar, vet stars, ammo/passenger pips
+    // Tactical HP bar, vet stars, ammo/passenger pips (selection ring is GPU-instanced via _selGdiInst/_selNodInst)
     const overlay = this._createTacticalOverlay(false, u.radius, u.faction, spec);
-    root.add(overlay.selMesh);
+    if (overlay.selMesh) root.add(overlay.selMesh);
     root.add(overlay.hpGroup);
 
     const initHeight = spec.air ? 2.1 : isInfantry ? 1.85 : Math.max(2.0, u.radius * 1.45);
@@ -2342,7 +2571,7 @@ export class ModelManager {
       isInfantry,
       root,
       tiltGroup,
-      shadow,
+      shadowScale,
       memberHolders,
       memberState,
       vtolThrusters,
@@ -2450,13 +2679,8 @@ export class ModelManager {
     wreckHolder.position.y = -0.25;
     root.add(wreckHolder);
 
-    const shadow = new THREE.Mesh(this._sharedGeo.shadowPlane, this._sharedMat.contactShadow);
-    shadow.rotation.x = -Math.PI / 2;
-    shadow.position.y = 0.04;
-    shadow.scale.set(h.radius * 2.5, h.radius * 2.5, 1);
-    shadow.castShadow = false;
-    shadow.receiveShadow = false;
-    root.add(shadow);
+    // Grounded contact shadow scale (rendered via shared _shadowInstMesh)
+    const shadowScale = h.radius * 2.5;
 
     // Capturable Wrench Beacon floating above husk
     const beaconSpr = new THREE.Sprite(this._sharedMat.wrench);
@@ -2482,6 +2706,7 @@ export class ModelManager {
       modelKey: spec.modelKey || h.unitType,
       root,
       wreckHolder,
+      shadowScale,
       beaconSpr,
       ring,
       usingPlaceholder: false,
@@ -2526,6 +2751,16 @@ export class ModelManager {
     }
   }
 
+  // Zero-allocation column-major 4x4 matrix writer for pre-rotated flat XZ instanced quads
+  _writeFlatInstanceMatrix(instMesh, idx, x, y, z, scale) {
+    const arr = instMesh.instanceMatrix.array;
+    const o = idx * 16;
+    arr[o] = scale; arr[o + 1] = 0; arr[o + 2] = 0;     arr[o + 3] = 0;
+    arr[o + 4] = 0; arr[o + 5] = 1; arr[o + 6] = 0;     arr[o + 7] = 0;
+    arr[o + 8] = 0; arr[o + 9] = 0; arr[o + 10] = scale; arr[o + 11] = 0;
+    arr[o + 12] = x; arr[o + 13] = y; arr[o + 14] = z;  arr[o + 15] = 1;
+  }
+
   // --------------------------------------------------------------------------
   // Living Entity Sync (`update(dt, state, interpAlpha)`)
   // --------------------------------------------------------------------------
@@ -2537,8 +2772,9 @@ export class ModelManager {
     const t = this._elapsed;
     const alpha = clamp(interpAlpha, 0, 1);
 
-    // Lazily process at most 1 queued 3D studio portrait every 2 frames (zero game-start micro-stutter!)
-    if (this._portraitQueue.length > 0 && (this._frameCounter & 1) === 0) {
+    // Lazily process at most 1 queued 3D studio portrait every 4 frames on iPad/mobile (every 2 frames on desktop)
+    const portraitStride = this.isMobile ? 4 : 2;
+    if (this._portraitQueue.length > 0 && (this._frameCounter % portraitStride) === 0) {
       this._processPortraitQueue(1);
     }
 
@@ -2579,6 +2815,11 @@ export class ModelManager {
     this._sharedMat.stealthGdi.opacity = 0.34 + 0.08 * Math.sin(t * 7.2);
     this._sharedMat.stealthNod.opacity = 0.30 + 0.08 * Math.sin(t * 7.2 + 1.1);
 
+    // Per-frame instanced batch counters (contact shadows + unit selection rings)
+    let shadowCount = 0;
+    let selGdiCount = 0;
+    let selNodCount = 0;
+
     // ================= 1. SYNC BUILDINGS =================
     const activeBldgIds = this._activeBldgIds;
     activeBldgIds.clear();
@@ -2600,6 +2841,10 @@ export class ModelManager {
         _cullSphere.center.set(b.x, (b.y || 0) + node.visualHeight * 0.5, b.z);
         _cullSphere.radius = Math.max(b.radius || 3.5, node.visualHeight) + 6.0;
         if (!_frustum.intersectsSphere(_cullSphere)) continue;
+      }
+
+      if (shadowCount < this._shadowCap) {
+        this._writeFlatInstanceMatrix(this._shadowInstMesh, shadowCount++, b.x, (b.y || 0) + 0.04, b.z, node.shadowScale);
       }
 
       // Construction unfold animation (0 -> 1)
@@ -2876,8 +3121,7 @@ export class ModelManager {
         }
 
         // Ground shadow scales & fades with altitude
-        const shScale = lerp(u.radius * 2.3, u.radius * 1.4, clamp(node.altitude / 9, 0, 1));
-        node.shadow.scale.set(shScale, shScale, 1);
+        node.shadowScale = lerp(u.radius * 2.3, u.radius * 1.4, clamp(node.altitude / 9, 0, 1));
       } else if (node.isInfantry) {
         // Disciplined, grounded C&C 3 human infantry (BOTH multi-model squads AND single-model heroes/engineers/snipers!)
         const jumpDur = Math.max(0.1, u.jumpDuration || 1.2);
@@ -2904,15 +3148,33 @@ export class ModelManager {
         const sinF = Math.sin(node.formHeading);
 
         const hasMembers = !!(node.isSquad && u.members);
-        const count = hasMembers
-          ? Math.min(node.memberHolders.length, u.members.length)
-          : node.memberHolders.length;
+        const visCap = node.memberHolders.length;
+        const isCappedSquad = hasMembers && visCap < u.members.length;
+        const count = hasMembers ? Math.min(visCap, u.members.length) : visCap;
+
+        // When squad visuals are capped on mobile (<= 4 soldiers), map alive logical ratio proportionally!
+        let targetAliveVis = count;
+        if (isCappedSquad) {
+          let aliveLogical = 0;
+          for (let k = 0; k < u.members.length; k++) {
+            if (u.members[k] && u.members[k].alive) aliveLogical++;
+          }
+          targetAliveVis =
+            aliveLogical > 0 ? clamp(Math.ceil((aliveLogical / u.members.length) * count), 1, count) : 0;
+        }
 
         for (let i = 0; i < count; i++) {
-          const m = hasMembers ? u.members[i] : null;
+          const srcIdx = isCappedSquad
+            ? Math.min(u.members.length - 1, Math.floor((i * u.members.length) / count))
+            : i;
+          const m = hasMembers ? u.members[srcIdx] : null;
           const mh = node.memberHolders[i];
           const ms = node.memberState[i];
-          if (m) {
+          if (isCappedSquad) {
+            const aliveSlot = i < targetAliveVis;
+            mh.visible = aliveSlot;
+            if (!aliveSlot) continue;
+          } else if (m) {
             mh.visible = !!m.alive;
             if (!m.alive) continue;
           } else {
@@ -3085,12 +3347,27 @@ export class ModelManager {
         }
       }
 
-      // Tactical overlays (selection ring, HP bar, vet stars, ammo/APC pips)
+      // GPU-instanced unit contact shadow + selection ring (1-3 draw calls total instead of 100+!)
+      if (shadowCount < this._shadowCap) {
+        this._writeFlatInstanceMatrix(this._shadowInstMesh, shadowCount++, ix, baseTerrainY + 0.04, iz, node.shadowScale);
+      }
+      const isSelected = selSet.has(u.id);
+      if (isSelected) {
+        if (u.faction === 'nod') {
+          if (selNodCount < this._selCap) {
+            this._writeFlatInstanceMatrix(this._selNodInst, selNodCount++, ix, baseTerrainY + 0.08, iz, node.overlay.selScale);
+          }
+        } else if (selGdiCount < this._selCap) {
+          this._writeFlatInstanceMatrix(this._selGdiInst, selGdiCount++, ix, baseTerrainY + 0.08, iz, node.overlay.selScale);
+        }
+      }
+
+      // Tactical overlays (HP bar, vet stars, ammo/APC pips)
       const overlayY = (node.spec.air ? node.altitude : 0) + node.visualHeight + 0.85;
       this._updateOverlay(
         node.overlay,
         hpFrac,
-        selSet.has(u.id),
+        isSelected,
         overlayY,
         camQuat,
         u,
@@ -3127,6 +3404,10 @@ export class ModelManager {
         if (!_frustum.intersectsSphere(_cullSphere)) continue;
       }
 
+      if (shadowCount < this._shadowCap) {
+        this._writeFlatInstanceMatrix(this._shadowInstMesh, shadowCount++, h.x, (h.y || 0) + 0.04, h.z, node.shadowScale);
+      }
+
       // Pulsing wrench capture beacon & ground ring
       const pulse = 1 + 0.14 * Math.sin(t * 4.5 + h.id);
       node.beaconSpr.position.y = 4.1 + Math.sin(t * 3.0 + h.id) * 0.35;
@@ -3153,15 +3434,28 @@ export class ModelManager {
         this.huskNodes.delete(id);
       }
     }
+
+    // Flush shared InstancedMesh batches (contact shadows + unit selection rings)
+    this._shadowInstMesh.count = shadowCount;
+    this._shadowInstMesh.visible = shadowCount > 0;
+    if (shadowCount > 0) this._shadowInstMesh.instanceMatrix.needsUpdate = true;
+
+    this._selGdiInst.count = selGdiCount;
+    this._selGdiInst.visible = selGdiCount > 0;
+    if (selGdiCount > 0) this._selGdiInst.instanceMatrix.needsUpdate = true;
+
+    this._selNodInst.count = selNodCount;
+    this._selNodInst.visible = selNodCount > 0;
+    if (selNodCount > 0) this._selNodInst.instanceMatrix.needsUpdate = true;
   }
 
   // --------------------------------------------------------------------------
-  // Lazy 128x128 3D WebGL Studio Portrait Generator (`getPortrait(key, faction)`)
+  // Lazy 3D WebGL Studio Portrait Generator (`getPortrait(key, faction)`)
   // --------------------------------------------------------------------------
   _ensureStudio() {
     if (this._studio || !this.renderer) return this._studio;
-    const W = 128;
-    const H = 128;
+    const W = this.isMobile ? 96 : 128;
+    const H = this.isMobile ? 96 : 128;
     const rt = new THREE.WebGLRenderTarget(W, H, {
       type: THREE.UnsignedByteType,
       format: THREE.RGBAFormat,
@@ -3470,12 +3764,27 @@ export class ModelManager {
     this.unitNodes.clear();
     for (const node of this.huskNodes.values()) this._disposeNode(node.root);
     this.huskNodes.clear();
+    if (this._shadowInstMesh) {
+      this._shadowInstMesh.count = 0;
+      this._shadowInstMesh.visible = false;
+    }
+    if (this._selGdiInst) {
+      this._selGdiInst.count = 0;
+      this._selGdiInst.visible = false;
+    }
+    if (this._selNodInst) {
+      this._selNodInst.count = 0;
+      this._selNodInst.visible = false;
+    }
   }
 
   dispose() {
     for (const unsub of this._unsubs) unsub();
     this._unsubs = [];
     this.clearEntities();
+    if (this._shadowInstMesh && typeof this._shadowInstMesh.dispose === 'function') this._shadowInstMesh.dispose();
+    if (this._selGdiInst && typeof this._selGdiInst.dispose === 'function') this._selGdiInst.dispose();
+    if (this._selNodInst && typeof this._selNodInst.dispose === 'function') this._selNodInst.dispose();
     this.scene.remove(this.rootGroup);
 
     const disposeTemplates = (map) => {

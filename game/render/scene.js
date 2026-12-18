@@ -10,16 +10,21 @@ const MIN_CAM_DIST = 22;
 const MAX_CAM_DIST = 115;
 const POINT_LIGHT_POOL_SIZE = 3;
 const QUALITY_STORAGE_KEY = 'tw2_quality_v1';
+const IS_TOUCH_DEVICE =
+  typeof window !== 'undefined' &&
+  ((typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1) ||
+    (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+    /iPad|iPhone|iPod|Android/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || ''));
 const QUALITY_PRESETS = {
-  low: { pixelRatioCap: 1.0, shadowMapSize: 1024, shadowExtent: 56 },
-  medium: { pixelRatioCap: 1.35, shadowMapSize: 1024, shadowExtent: 64 },
-  high: { pixelRatioCap: 1.75, shadowMapSize: 2048, shadowExtent: 72 },
+  low: { pixelRatioCap: 1.0, shadowMapSize: 512, shadowExtent: 54, shadowInterval: 2, maxPointLights: 0 },
+  medium: { pixelRatioCap: 1.25, shadowMapSize: 1024, shadowExtent: 64, shadowInterval: 1, maxPointLights: 3 },
+  high: { pixelRatioCap: 1.6, shadowMapSize: 2048, shadowExtent: 72, shadowInterval: 1, maxPointLights: 3 },
 };
-const ADAPTIVE_MIN_PIXEL_RATIO = 0.85;
-const ADAPTIVE_DT_THRESHOLD = 0.026; // 26ms average frame time
-const ADAPTIVE_TRIGGER_SECONDS = 2.5;
+const ADAPTIVE_MIN_PIXEL_RATIO = 0.75;
+const ADAPTIVE_DT_THRESHOLD = 0.023; // 23ms EMA frame time
+const ADAPTIVE_TRIGGER_SECONDS = 1.8;
 
-function readSavedQuality() {
+function readSavedQuality(isMobile = IS_TOUCH_DEVICE) {
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem(QUALITY_STORAGE_KEY);
@@ -30,7 +35,7 @@ function readSavedQuality() {
   } catch {
     // Ignore restricted storage environments
   }
-  return 'medium';
+  return isMobile ? 'low' : 'medium';
 }
 
 // Dramatic War-Sky Dome GLSL Shaders (Drifting Storm Clouds + Solar Scattering)
@@ -140,31 +145,50 @@ export class SceneRenderer {
     this.canvas = canvas;
     this.bus = bus;
     this.clockTime = 0;
+    this.isMobile = IS_TOUCH_DEVICE;
 
     // Graphics quality preset & auto-adaptive resolution scaler state
-    this._quality = readSavedQuality();
+    this._quality = readSavedQuality(this.isMobile);
     const initPreset = QUALITY_PRESETS[this._quality] || QUALITY_PRESETS.medium;
     this._pixelRatioCap = initPreset.pixelRatioCap;
     this._shadowMapSize = initPreset.shadowMapSize;
     this._shadowExtent = initPreset.shadowExtent;
-    this._adaptivePixelRatio = Math.min(window.devicePixelRatio || 1, this._pixelRatioCap);
+    this._shadowInterval = initPreset.shadowInterval || 1;
+    this._maxPointLights = this.isMobile ? 0 : (initPreset.maxPointLights ?? POINT_LIGHT_POOL_SIZE);
+    this._frameIdx = 0;
+    this._forceShadowUpdate = true;
+    this._adaptivePixelRatio = Math.min(
+      (typeof window !== 'undefined' && window.devicePixelRatio) || 1,
+      this._pixelRatioCap
+    );
     this._avgDt = 1 / 60;
     this._slowTimeAccum = 0;
 
-    // 1. WebGLRenderer (Next-Gen ACES Filmic + PCFSoft Shadows, antialias kept crisp)
-    this.renderer = new THREE.WebGLRenderer({
-      canvas,
-      antialias: true,
-      powerPreference: 'high-performance',
-      alpha: false,
-    });
+    // 1. WebGLRenderer (disable 4x MSAA + stencil on iPad/mobile tile GPUs for massive fill-rate boost)
+    this.renderer = new THREE.WebGLRenderer(
+      this.isMobile
+        ? {
+            canvas,
+            antialias: false,
+            powerPreference: 'high-performance',
+            stencil: false,
+            alpha: false,
+          }
+        : {
+            canvas,
+            antialias: true,
+            powerPreference: 'high-performance',
+            alpha: false,
+          }
+    );
     this.renderer.setPixelRatio(this._adaptivePixelRatio);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.18;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.shadowMap.autoUpdate = true;
+    this.renderer.shadowMap.type = this.isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this._baseExposure = 1.18;
     this._exposureKick = 0;
 
@@ -258,9 +282,10 @@ export class SceneRenderer {
     this.skyDome.frustumCulled = false;
     this.scene.add(this.skyDome);
 
-    // 7. Dynamic Point Light Pool (3 pooled lights — cuts PBR shader PointLight cost >3x)
+    // 7. Dynamic Point Light Pool (0 on iPad/mobile -> zero PBR point-light shader loop overhead; 3 on desktop)
     this._lightPool = [];
-    for (let i = 0; i < POINT_LIGHT_POOL_SIZE; i++) {
+    const poolCount = IS_TOUCH_DEVICE ? 0 : POINT_LIGHT_POOL_SIZE;
+    for (let i = 0; i < poolCount; i++) {
       const light = new THREE.PointLight(0xffffff, 0, 24, 1.6);
       light.visible = false;
       this.scene.add(light);
@@ -368,6 +393,7 @@ export class SceneRenderer {
     // Rebuild procedural PMREM sky reflection environment map
     this._buildProceduralEnv(spec);
     this._updateShadowCamera();
+    this._forceShadowUpdate = true;
   }
 
   _buildProceduralEnv(spec) {
@@ -435,10 +461,13 @@ export class SceneRenderer {
    * Spawn a transient pooled point light flash for weapons, railguns, explosions & superweapons.
    */
   flashLight(x, y, z, colorHex = 0xffaa44, intensity = 7.0, duration = 0.38, distance = 24) {
+    const poolLimit = Math.min(this._lightPool.length, this._maxPointLights ?? this._lightPool.length);
+    if (poolLimit <= 0) return;
+
     let slot = null;
     let lowestScore = Infinity;
 
-    for (let i = 0; i < this._lightPool.length; i++) {
+    for (let i = 0; i < poolLimit; i++) {
       const item = this._lightPool[i];
       if (!item.active) {
         slot = item;
@@ -627,6 +656,16 @@ export class SceneRenderer {
     this._quality = next;
     this._pixelRatioCap = preset.pixelRatioCap;
     this._shadowExtent = preset.shadowExtent;
+    this._shadowInterval = preset.shadowInterval || 1;
+    this._maxPointLights = this.isMobile ? 0 : (preset.maxPointLights ?? POINT_LIGHT_POOL_SIZE);
+
+    // Disable any pooled lights above the new preset cap
+    for (let i = this._maxPointLights; i < this._lightPool.length; i++) {
+      const slot = this._lightPool[i];
+      slot.active = false;
+      slot.light.intensity = 0;
+      slot.light.visible = false;
+    }
 
     try {
       if (typeof localStorage !== 'undefined') {
@@ -637,7 +676,10 @@ export class SceneRenderer {
     }
 
     // Reset auto-adaptive scaler to new preset's target pixel ratio
-    this._adaptivePixelRatio = Math.min(window.devicePixelRatio || 1, this._pixelRatioCap);
+    this._adaptivePixelRatio = Math.min(
+      (typeof window !== 'undefined' && window.devicePixelRatio) || 1,
+      this._pixelRatioCap
+    );
     this._avgDt = 1 / 60;
     this._slowTimeAccum = 0;
 
@@ -662,12 +704,14 @@ export class SceneRenderer {
 
     this._applyPixelRatio(this._adaptivePixelRatio);
     this._updateShadowCamera();
+    this._forceShadowUpdate = true;
+    this.renderer.shadowMap.needsUpdate = true;
     return this._quality;
   }
 
   _applyPixelRatio(pixelRatio) {
-    const w = this.canvas.clientWidth || window.innerWidth || this.viewportWidth || 1280;
-    const h = this.canvas.clientHeight || window.innerHeight || this.viewportHeight || 720;
+    const w = this.canvas.clientWidth || (typeof window !== 'undefined' && window.innerWidth) || this.viewportWidth || 1280;
+    const h = this.canvas.clientHeight || (typeof window !== 'undefined' && window.innerHeight) || this.viewportHeight || 720;
     this.viewportWidth = w;
     this.viewportHeight = h;
     this.renderer.setPixelRatio(pixelRatio);
@@ -675,11 +719,11 @@ export class SceneRenderer {
   }
 
   resize() {
-    const w = this.canvas.clientWidth || window.innerWidth || 1280;
-    const h = this.canvas.clientHeight || window.innerHeight || 720;
+    const w = this.canvas.clientWidth || (typeof window !== 'undefined' && window.innerWidth) || 1280;
+    const h = this.canvas.clientHeight || (typeof window !== 'undefined' && window.innerHeight) || 720;
     this.viewportWidth = w;
     this.viewportHeight = h;
-    const maxAllowed = Math.min(window.devicePixelRatio || 1, this._pixelRatioCap);
+    const maxAllowed = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, this._pixelRatioCap);
     this._adaptivePixelRatio = Math.min(this._adaptivePixelRatio, maxAllowed);
     this.renderer.setPixelRatio(this._adaptivePixelRatio);
     this.renderer.setSize(w, h, false);
@@ -740,13 +784,14 @@ export class SceneRenderer {
     const step = Math.min(dt, 0.1);
     this.clockTime += step;
 
-    // Gentle Auto-Adaptive Resolution Scaler: protects integrated GPUs from lag
+    // Auto-Adaptive Resolution & Shadow Interval Scaler: keeps heavy combat smooth on iPad/mobile & iGPUs
     if (dt > 0.0005 && dt < 0.15) {
       this._avgDt = lerp(this._avgDt, dt, 0.08);
       if (this._avgDt > ADAPTIVE_DT_THRESHOLD) {
         this._slowTimeAccum += step;
         if (this._slowTimeAccum >= ADAPTIVE_TRIGGER_SECONDS) {
           this._slowTimeAccum = 0;
+          let scaled = false;
           if (this._adaptivePixelRatio > ADAPTIVE_MIN_PIXEL_RATIO + 0.005) {
             const nextPR = Math.max(
               ADAPTIVE_MIN_PIXEL_RATIO,
@@ -754,6 +799,13 @@ export class SceneRenderer {
             );
             this._adaptivePixelRatio = nextPR;
             this._applyPixelRatio(nextPR);
+            scaled = true;
+          }
+          if (this._shadowInterval < 3) {
+            this._shadowInterval = 3;
+            scaled = true;
+          }
+          if (scaled) {
             this._avgDt = 0.018;
           }
         }
@@ -801,6 +853,14 @@ export class SceneRenderer {
   }
 
   render() {
+    const interval = Math.max(1, this._shadowInterval | 0);
+    if (this._forceShadowUpdate || (this._frameIdx % interval === 0)) {
+      this.renderer.shadowMap.needsUpdate = true;
+      this._forceShadowUpdate = false;
+    } else {
+      this.renderer.shadowMap.needsUpdate = false;
+    }
+    this._frameIdx++;
     this.renderer.render(this.scene, this.camera);
   }
 

@@ -18,6 +18,12 @@ const DEFAULT_SETTINGS = { edgeScroll: true, panSpeed: 1.0 };
 
 const COMMANDEER_TYPES = new Set(['nod_flame', 'nod_stealth', 'nod_bike']);
 
+const IS_TOUCH_DEVICE =
+  typeof window !== 'undefined' &&
+  ((navigator.maxTouchPoints > 1) ||
+    (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+    /iPad|iPhone|iPod|Android/i.test(navigator.userAgent || ''));
+
 function loadStoredSettings() {
   const out = { ...DEFAULT_SETTINGS };
   if (typeof localStorage === 'undefined') return out;
@@ -72,10 +78,13 @@ export class InputController {
     this._lastClick = { time: 0, entityId: null, entityType: null };
     this._lastGroupTap = { key: null, time: 0 };
 
-    // Touch states
+    // Touch states (including iPadOS synthetic mouse event suppression)
     this._touches = new Map();
     this._touchTap = null;
+    this._touchPlace = null;
     this._touchBox = null;
+    this._touchPickActive = false;
+    this._lastTouchTime = 0;
     this._pinchDist = 0;
     this._pinchMid = null;
 
@@ -125,6 +134,8 @@ export class InputController {
     const safeDt = Math.min(dt || 0.016, 0.1);
     const hasSelUnits = this._selectedPlayerUnitIds().length > 0;
     const panMult = clamp(Number(this.settings?.panSpeed ?? 1.0), 0.4, 2.2);
+    const isTouchOrMobile = IS_TOUCH_DEVICE || !!this.sceneRenderer?.isMobile;
+    const recentTouch = this._lastTouchTime > 0 && performance.now() - this._lastTouchTime < 900;
 
     // 1. Keyboard panning (Arrows always pan; WASD pans freely, with A/S guarded when units selected)
     let panX = 0;
@@ -134,9 +145,11 @@ export class InputController {
     if (this.keys.has('ArrowUp') || this.keys.has('KeyW')) panY -= 1;
     if (this.keys.has('ArrowDown') || (!hasSelUnits && this.keys.has('KeyS'))) panY += 1;
 
-    // 2. Gentle edge-scrolling when pointer is near viewport edges (configurable via settings.edgeScroll)
+    // 2. Gentle edge-scrolling when pointer is near viewport edges (disabled on touch/mobile devices)
     let isEdgePan = false;
     if (
+      !isTouchOrMobile &&
+      !recentTouch &&
       this.settings.edgeScroll &&
       panX === 0 &&
       panY === 0 &&
@@ -164,8 +177,8 @@ export class InputController {
     if (this.keys.has('KeyQ')) this.sceneRenderer?.orbit?.(-KEY_ORBIT_SPEED * safeDt);
     if (this.keys.has('KeyE')) this.sceneRenderer?.orbit?.(KEY_ORBIT_SPEED * safeDt);
 
-    // 4. Refresh hover world & contextual cursor continuously (handles moving camera/units)
-    if (this.mouseScreen.inside && this.mouseScreen.x >= 0) {
+    // 4. Refresh hover world & contextual cursor continuously (skip stale mouse hover after touch)
+    if (!recentTouch && !isTouchOrMobile && this.mouseScreen.inside && this.mouseScreen.x >= 0) {
       this._updateHover(this.mouseScreen.x, this.mouseScreen.y);
     }
   }
@@ -199,6 +212,7 @@ export class InputController {
       this.hud?.setCursor?.('');
     });
     this._on(c, 'mouseenter', () => {
+      if (this._lastTouchTime > 0 && performance.now() - this._lastTouchTime < 900) return;
       this.mouseScreen.inside = true;
     });
 
@@ -208,7 +222,7 @@ export class InputController {
     this._on(c, 'touchstart', (e) => this._onTouchStart(e), { passive: false });
     this._on(c, 'touchmove', (e) => this._onTouchMove(e), { passive: false });
     this._on(c, 'touchend', (e) => this._onTouchEnd(e), { passive: false });
-    this._on(c, 'touchcancel', (e) => this._onTouchEnd(e), { passive: false });
+    this._on(c, 'touchcancel', (e) => this._onTouchCancel(e), { passive: false });
 
     // Keyboard hotkeys
     this._on(window, 'keydown', (e) => this._onKeyDown(e));
@@ -222,6 +236,10 @@ export class InputController {
       this._leftDrag = null;
       this._rightDrag = null;
       this._formationDrag = null;
+      this._touches.clear();
+      this._touchTap = null;
+      this._touchPlace = null;
+      this._touchBox = null;
       this._hideMarquee();
     });
   }
@@ -244,6 +262,7 @@ export class InputController {
   }
 
   _onMouseDown(e) {
+    if (this._lastTouchTime > 0 && performance.now() - this._lastTouchTime < 900) return;
     if (this.state.phase !== 'play') return;
     this.ctrlHeld = e.ctrlKey || e.metaKey;
     this.shiftHeld = e.shiftKey;
@@ -327,6 +346,7 @@ export class InputController {
   }
 
   _onMouseMove(e) {
+    if (this._lastTouchTime > 0 && performance.now() - this._lastTouchTime < 900) return;
     if (this.state.phase !== 'play') return;
     this.ctrlHeld = e.ctrlKey || e.metaKey;
     this.shiftHeld = e.shiftKey;
@@ -410,6 +430,7 @@ export class InputController {
   }
 
   _onMouseUp(e) {
+    if (this._lastTouchTime > 0 && performance.now() - this._lastTouchTime < 900) return;
     if (this.state.phase !== 'play') return;
     const { sx, sy } = this._canvasCoords(e.clientX, e.clientY);
 
@@ -477,11 +498,30 @@ export class InputController {
   }
 
   // --------------------------------------------------------------------------
-  // TOUCH SUPPORT (Tap Select/Command, Touch Box-Select, 1-Finger Pan, Pinch)
+  // TOUCH SUPPORT (Tap Select/Command, Drag-Place Building, Box-Select, Pan, Pinch)
   // --------------------------------------------------------------------------
+  _updatePlacementHover(sx, sy) {
+    const world = this._screenToWorld(sx, sy);
+    this._hoverWorld = world;
+    if (this.state.placingBuilding && world && this.state.map?.canPlaceBuilding) {
+      const res = this.state.map.canPlaceBuilding(
+        this.state,
+        this.state.playerTeam,
+        this.state.placingBuilding.type,
+        world.x,
+        world.z
+      );
+      this._hoverValid = !!res.valid;
+    } else {
+      this._hoverValid = !!world;
+    }
+    return world;
+  }
+
   _onTouchStart(e) {
+    this._lastTouchTime = performance.now();
     if (this.state.phase !== 'play') return;
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
 
     for (const t of e.changedTouches) {
       this._touches.set(t.identifier, { x: t.clientX, y: t.clientY });
@@ -489,8 +529,22 @@ export class InputController {
 
     if (this._touches.size === 1) {
       const t = e.touches[0];
+      const { sx, sy } = this._canvasCoords(t.clientX, t.clientY);
+
+      // 1-finger touch while placing a building: drag ghost smoothly across the ground!
+      if (this.state.placingBuilding) {
+        this._touchPlace = {
+          id: t.identifier,
+          startX: t.clientX,
+          startY: t.clientY,
+        };
+        this._touchTap = null;
+        this._touchBox = null;
+        this._updatePlacementHover(sx, sy);
+        return;
+      }
+
       if (this.state.commandMode === 'boxSelect') {
-        const { sx, sy } = this._canvasCoords(t.clientX, t.clientY);
         this._touchBox = {
           id: t.identifier,
           startClientX: t.clientX,
@@ -502,8 +556,10 @@ export class InputController {
           active: false,
         };
         this._touchTap = null;
+        this._touchPlace = null;
         return;
       }
+
       this._touchTap = {
         id: t.identifier,
         startX: t.clientX,
@@ -512,8 +568,10 @@ export class InputController {
         lastY: t.clientY,
         moved: false,
       };
+      this._touchPlace = null;
     } else if (this._touches.size === 2) {
       this._touchTap = null;
+      this._touchPlace = null;
       if (this._touchBox) {
         this._touchBox = null;
         this._hideMarquee();
@@ -525,13 +583,23 @@ export class InputController {
   }
 
   _onTouchMove(e) {
+    this._lastTouchTime = performance.now();
     if (this.state.phase !== 'play') return;
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
 
     for (const t of e.changedTouches) {
       if (this._touches.has(t.identifier)) {
         this._touches.set(t.identifier, { x: t.clientX, y: t.clientY });
       }
+    }
+
+    // Live 1-finger building placement drag preview
+    if (this._touches.size === 1 && this._touchPlace && this.state.placingBuilding) {
+      const pt = this._touches.get(this._touchPlace.id);
+      if (!pt) return;
+      const { sx, sy } = this._canvasCoords(pt.x, pt.y);
+      this._updatePlacementHover(sx, sy);
+      return;
     }
 
     if (this._touches.size === 1 && this._touchBox) {
@@ -580,9 +648,30 @@ export class InputController {
   }
 
   _onTouchEnd(e) {
+    this._lastTouchTime = performance.now();
     if (this.state.phase !== 'play') return;
+    if (e.cancelable) e.preventDefault();
+
     for (const t of e.changedTouches) {
       this._touches.delete(t.identifier);
+
+      // Finalize 1-finger drag-or-tap building placement if green/valid
+      if (this._touchPlace && this._touchPlace.id === t.identifier) {
+        this._touchPlace = null;
+        if (this.state.placingBuilding) {
+          const { sx, sy } = this._canvasCoords(t.clientX, t.clientY);
+          const world = this._updatePlacementHover(sx, sy);
+          if (world && this._hoverValid) {
+            this._tryPlaceBuilding(world);
+            if (!this.state.placingBuilding) {
+              this._hoverWorld = null;
+              this.hud?._syncModeButtons?.();
+            }
+          }
+        }
+        continue;
+      }
+
       if (this._touchBox && this._touchBox.id === t.identifier) {
         const tb = this._touchBox;
         this._touchBox = null;
@@ -592,27 +681,58 @@ export class InputController {
           this._selectUnitsInBox(tb.startX, tb.startY, sx, sy, false);
         }
         this.state.commandMode = null;
+        this.hud?._syncModeButtons?.();
         continue;
       }
+
       if (this._touchTap && this._touchTap.id === t.identifier && !this._touchTap.moved) {
         const { sx, sy } = this._canvasCoords(t.clientX, t.clientY);
         const world = this._screenToWorld(sx, sy);
-        if (this.state.placingBuilding) {
-          this._tryPlaceBuilding(world);
-        } else if (this.state.commandMode && this.state.commandMode !== 'boxSelect') {
-          this._executeCommandMode(sx, sy, world);
-        } else {
-          // Tap behaves like smart Classic click on touchscreens!
-          this._handleClassicClick(sx, sy, world, false);
+        this._touchPickActive = true;
+        try {
+          if (this.state.placingBuilding) {
+            this._updatePlacementHover(sx, sy);
+            if (world && this._hoverValid) {
+              this._tryPlaceBuilding(world);
+              if (!this.state.placingBuilding) {
+                this._hoverWorld = null;
+              }
+            }
+          } else if (this.state.commandMode && this.state.commandMode !== 'boxSelect') {
+            this._executeCommandMode(sx, sy, world, true);
+          } else {
+            // Tap behaves like smart Classic click on touchscreens with 1.45x pick radius!
+            this._handleClassicClick(sx, sy, world, false);
+          }
+        } finally {
+          this._touchPickActive = false;
         }
+        this.hud?._syncModeButtons?.();
       }
     }
+
     if (this._touches.size === 0) {
       this._touchTap = null;
+      this._touchPlace = null;
       this._touchBox = null;
       this._pinchDist = 0;
       this._pinchMid = null;
     }
+  }
+
+  _onTouchCancel(e) {
+    this._lastTouchTime = performance.now();
+    for (const t of e.changedTouches) {
+      this._touches.delete(t.identifier);
+    }
+    this._touchTap = null;
+    this._touchPlace = null;
+    if (this._touchBox) {
+      this._touchBox = null;
+      this._hideMarquee();
+    }
+    this._pinchDist = 0;
+    this._pinchMid = null;
   }
 
   // --------------------------------------------------------------------------
@@ -934,24 +1054,29 @@ export class InputController {
     }
   }
 
-  _executeCommandMode(sx, sy, world) {
+  _executeCommandMode(sx, sy, world, isTouch = false) {
     const mode = this.state.commandMode;
     const teamId = this.state.playerTeam;
     const unitIds = this._selectedPlayerUnitIds();
-    const pick = this.pickEntityAt(sx, sy, world);
+    const pick = this.pickEntityAt(sx, sy, world, isTouch);
 
     if (mode === 'repair' || mode === 'sell' || mode === 'powerDown') {
       if (pick && pick.kind === 'building' && pick.entity.team === teamId) {
         if (mode === 'repair') this.sim?.toggleRepair?.(pick.entity.id);
         else if (mode === 'sell') this.sim?.sellBuilding?.(pick.entity.id);
         else if (mode === 'powerDown') this.sim?.togglePowerDown?.(pick.entity.id);
+      } else if (isTouch) {
+        // On touch devices there is no right-click to exit mode: tapping empty/invalid ground cancels cleanly
+        this.state.commandMode = null;
       }
-      return; // Keep repair/sell/power mode active like classic C&C 3 until right-click/Esc!
+      return; // Keep repair/sell/power mode active on desktop like classic C&C 3 until right-click/Esc!
     }
 
     if (mode === 'superweapon') {
       if (world) {
         this.sim?.fireSuperweapon?.(teamId, world.x, world.z);
+        this.state.commandMode = null;
+      } else if (isTouch) {
         this.state.commandMode = null;
       }
       return;
@@ -961,6 +1086,8 @@ export class InputController {
       const pid = mode.slice(6);
       if (world) {
         this.sim?.activateSupportPower?.(teamId, pid, world.x, world.z);
+        this.state.commandMode = null;
+      } else if (isTouch) {
         this.state.commandMode = null;
       }
       return;
@@ -1003,11 +1130,15 @@ export class InputController {
           });
           this._emitBark(unitIds, 'ability');
           this.state.commandMode = null;
+        } else if (isTouch) {
+          this.state.commandMode = null;
         }
       } else if (world) {
         this.sim?.triggerUnitAbility?.(unitIds, ab, { x: world.x, z: world.z });
         this._emitBark(unitIds, 'ability');
         this.bus?.emit?.('ui:commandMarker', { x: world.x, z: world.z, kind: 'move' });
+        this.state.commandMode = null;
+      } else if (isTouch) {
         this.state.commandMode = null;
       }
     }
@@ -1275,8 +1406,9 @@ export class InputController {
   // --------------------------------------------------------------------------
   // ENTITY PICKING (Air Screen-Space Priority -> Ground -> Husks -> Buildings -> Bridges -> Tiberium)
   // --------------------------------------------------------------------------
-  pickEntityAt(sx, sy, worldPos) {
+  pickEntityAt(sx, sy, worldPos, isTouch = this._touchPickActive) {
     const teamId = this.state.playerTeam;
+    const mul = isTouch ? 1.45 : 1.0;
     const isVisible = (ent) => {
       if (ent.team === teamId) return true;
       if (this.sim?.isEntityVisibleToPlayer) return this.sim.isEntityVisibleToPlayer(ent);
@@ -1285,7 +1417,7 @@ export class InputController {
 
     // 1. Air units first (screen-space priority since they fly above terrain!)
     let bestAir = null;
-    let bestAirDist = 28;
+    let bestAirDist = 28 * mul;
     for (const u of this.state.units || []) {
       if (u.dead || !u.spec?.air || !isVisible(u)) continue;
       const sp = this.sceneRenderer?.worldToScreen?.(u.x, u.y || 8, u.z);
@@ -1298,7 +1430,8 @@ export class InputController {
     }
     if (bestAir) return { kind: 'unit', entity: bestAir };
 
-    // 2. Ground units (screen-space <= 24px OR world radius)
+    // 2. Ground units (screen-space <= 24px*mul OR world radius*mul)
+    const groundScreenR = 24 * mul;
     let bestUnit = null;
     let bestUnitScore = Infinity;
     for (const u of this.state.units || []) {
@@ -1308,16 +1441,16 @@ export class InputController {
       let score = Infinity;
       if (sp && sp.visible) {
         const sd = Math.hypot(sp.x - sx, sp.y - sy);
-        if (sd <= 24) {
+        if (sd <= groundScreenR) {
           hit = true;
           score = sd;
         }
       }
       if (!hit && worldPos) {
         const wd = dist(u.x, u.z, worldPos.x, worldPos.z);
-        if (wd <= (u.radius || 1.2) + 0.85) {
+        if (wd <= ((u.radius || 1.2) + 0.85) * mul) {
           hit = true;
-          score = 25 + wd;
+          score = groundScreenR + 1 + wd;
         }
       }
       if (hit && score < bestUnitScore) {
@@ -1332,7 +1465,7 @@ export class InputController {
     // 3. Walker Husks
     for (const h of this.state.husks || []) {
       if (h.dead) continue;
-      if (dist(h.x, h.z, worldPos.x, worldPos.z) <= (h.radius || 2.0) + 1.1) {
+      if (dist(h.x, h.z, worldPos.x, worldPos.z) <= ((h.radius || 2.0) + 1.1) * mul) {
         return { kind: 'husk', entity: h };
       }
     }
@@ -1343,7 +1476,7 @@ export class InputController {
     for (const b of this.state.buildings || []) {
       if (b.dead) continue;
       const d = dist(b.x, b.z, worldPos.x, worldPos.z);
-      if (d <= (b.radius || 3.2) + 0.85 && d < bestBldgDist) {
+      if (d <= ((b.radius || 3.2) + 0.85) * mul && d < bestBldgDist) {
         bestBldgDist = d;
         bestBldg = b;
       }
@@ -1353,24 +1486,24 @@ export class InputController {
     // 5. Urban Garrisons
     for (const g of this.state.garrisons || []) {
       if (g.dead) continue;
-      if (dist(g.x, g.z, worldPos.x, worldPos.z) <= (g.radius || 3.0) + 0.85) {
+      if (dist(g.x, g.z, worldPos.x, worldPos.z) <= ((g.radius || 3.0) + 0.85) * mul) {
         return { kind: 'garrison', entity: g };
       }
     }
 
     // 6. Tiberium Spikes
     for (const sp of this.state.spikes || []) {
-      if (dist(sp.x, sp.z, worldPos.x, worldPos.z) <= (sp.radius || 2.3) + 0.9) {
+      if (dist(sp.x, sp.z, worldPos.x, worldPos.z) <= ((sp.radius || 2.3) + 0.9) * mul) {
         return { kind: 'spike', entity: sp };
       }
     }
 
     // 7. Destructible Bridges & Bridge Repair Huts
     for (const br of this.state.bridges || []) {
-      if (br.hutA && dist(br.hutA.x, br.hutA.z, worldPos.x, worldPos.z) <= 2.6) {
+      if (br.hutA && dist(br.hutA.x, br.hutA.z, worldPos.x, worldPos.z) <= 2.6 * mul) {
         return { kind: 'bridge', entity: br };
       }
-      if (br.hutB && dist(br.hutB.x, br.hutB.z, worldPos.x, worldPos.z) <= 2.6) {
+      if (br.hutB && dist(br.hutB.x, br.hutB.z, worldPos.x, worldPos.z) <= 2.6 * mul) {
         return { kind: 'bridge', entity: br };
       }
       const dx = worldPos.x - br.x;
@@ -1379,17 +1512,17 @@ export class InputController {
       const sin = Math.sin(-(br.yaw || 0));
       const lx = dx * cos - dz * sin;
       const lz = dx * sin + dz * cos;
-      if (Math.abs(lx) <= (br.width || 6) * 0.55 + 0.8 && Math.abs(lz) <= (br.length || 16) * 0.55 + 0.8) {
+      if (Math.abs(lx) <= ((br.width || 6) * 0.55 + 0.8) * mul && Math.abs(lz) <= ((br.length || 16) * 0.55 + 0.8) * mul) {
         return { kind: 'bridge', entity: br };
       }
     }
 
     // 8. Tiberium Fields
     for (const field of this.state.tiberiumFields || []) {
-      if (dist(field.x, field.z, worldPos.x, worldPos.z) > 22) continue;
+      if (dist(field.x, field.z, worldPos.x, worldPos.z) > 22 * mul) continue;
       for (const c of field.crystals || []) {
         if (c.amount <= 0) continue;
-        if (dist(c.x, c.z, worldPos.x, worldPos.z) <= 3.6) {
+        if (dist(c.x, c.z, worldPos.x, worldPos.z) <= 3.6 * mul) {
           return { kind: 'tiberium', entity: field };
         }
       }

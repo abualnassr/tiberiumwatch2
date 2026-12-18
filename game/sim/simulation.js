@@ -41,6 +41,7 @@ export class Simulation {
     this._evaCooldowns = new Map();
     this._fogTick = 0;
     this._lastGlobalFlankPopup = -99;
+    this._astarBudget = 4;
   }
 
   allocId() {
@@ -94,6 +95,7 @@ export class Simulation {
     this._evaCooldowns.clear();
     this._fogTick = 0;
     this._lastGlobalFlankPopup = -99;
+    this._astarBudget = 4;
 
     // Generate full 180x180 theater map
     const map = generateMap(mapId, seed);
@@ -379,6 +381,7 @@ export class Simulation {
 
     s.tick++;
     s.time += dt;
+    this._astarBudget = 4;
 
     // Smooth rolling cash display
     for (let i = 0; i < s.teams.length; i++) {
@@ -1029,6 +1032,21 @@ export class Simulation {
       if (u.jumpCooldown > 0) u.jumpCooldown = Math.max(0, u.jumpCooldown - dt);
       if (u.abilityCooldown > 0) u.abilityCooldown = Math.max(0, u.abilityCooldown - dt);
       if (u._flash > 0) u._flash = Math.max(0, u._flash - dt * 3);
+      if (u._repathCd > 0) u._repathCd = Math.max(0, u._repathCd - dt);
+
+      // Resolve deferred A* path request when tick budget & cooldown allow
+      if (
+        u._needsPath &&
+        !spec.air &&
+        u.jumpTimer <= 0 &&
+        this._astarBudget > 0 &&
+        (u._repathCd || 0) <= 0
+      ) {
+        this._computeUnitPath(u, u._pendingPathX, u._pendingPathZ, {
+          maxNodes: u._pendingMaxNodes || 1800,
+          keepExistingPath: !!u._pendingKeepPath,
+        });
+      }
 
       // Elite / Heroic passive regeneration
       const vetRegen = VET_BONUSES[u.vet]?.regen || 0;
@@ -1255,7 +1273,11 @@ export class Simulation {
     };
 
     // Allow manual move override if player explicitly ordered move
-    if (u.order === 'move' && u.path.length > 0) {
+    if (u.order === 'move' && (u.path.length > 0 || u._needsPath)) {
+      if (u.path.length === 0) {
+        this._dampUnitVelocity(u, dt);
+        return;
+      }
       const done = this._moveGroundUnitAlongPath(u, dt);
       if (done) {
         resetStuck();
@@ -1265,10 +1287,11 @@ export class Simulation {
         nudgeAroundBlocker();
         if (u._stuckCount >= 2) {
           u.path = [];
+          u._needsPath = false;
           u.order = 'harvest';
           u.harvState = u.cargo >= u.spec.cap * 0.8 ? 'return' : 'seek';
         } else {
-          u.path = s.map.findPath(u.x, u.z, u.moveX, u.moveZ, 1800);
+          this._computeUnitPath(u, u.moveX, u.moveZ, { maxNodes: 1800, keepExistingPath: false });
         }
       }
       return;
@@ -1280,6 +1303,7 @@ export class Simulation {
       const { field, crystal } = findBestCrystal(true);
       if (!crystal) {
         resetStuck();
+        this._dampUnitVelocity(u, dt);
         if (u.cargo > 0) u.harvState = 'return';
         return;
       }
@@ -1287,31 +1311,43 @@ export class Simulation {
       if (dist(u.x, u.z, crystal.x, crystal.z) <= 3.5) {
         u.harvState = 'harvest';
         u.path = [];
+        u._needsPath = false;
+        this._dampUnitVelocity(u, dt);
         resetStuck();
       } else {
-        if (u.path.length === 0 || dist(u.moveX, u.moveZ, crystal.x, crystal.z) > 4.5) {
+        if (
+          (u.path.length === 0 || dist(u.moveX, u.moveZ, crystal.x, crystal.z) > 4.5) &&
+          !u._needsPath &&
+          (u._repathCd || 0) <= 0
+        ) {
           this._issueUnitMove(u, crystal.x, crystal.z, { keepOrder: true });
           u.order = 'harvest';
         }
-        this._moveGroundUnitAlongPath(u, dt);
+        if (u.path.length > 0) {
+          this._moveGroundUnitAlongPath(u, dt);
+        } else {
+          this._dampUnitVelocity(u, dt);
+        }
         if (tickStuck()) {
           nudgeAroundBlocker();
           // Skip blocked crystal and fall back to next nearest crystal with a clean re-path!
           u._avoidCrystal = { x: crystal.x, z: crystal.z, until: s.time + 8.0 };
           const alt = findBestCrystal(true);
           const targetCrystal = alt.crystal || crystal;
-          u.path = s.map.findPath(u.x, u.z, targetCrystal.x, targetCrystal.z, 1800);
           u.moveX = targetCrystal.x;
           u.moveZ = targetCrystal.z;
+          this._computeUnitPath(u, targetCrystal.x, targetCrystal.z, { maxNodes: 1800, keepExistingPath: false });
           u.order = 'harvest';
         }
       }
     } else if (u.harvState === 'harvest') {
       resetStuck();
+      this._dampUnitVelocity(u, dt);
       const { field, crystal } = findBestCrystal(false);
       if (!crystal || dist(u.x, u.z, crystal.x, crystal.z) > 5.2) {
         u.harvState = u.cargo >= u.spec.cap * 0.9 ? 'return' : 'seek';
         u.path = [];
+        u._needsPath = false;
         return;
       }
       const rate = 220 * dt;
@@ -1327,13 +1363,17 @@ export class Simulation {
       if (u.cargo >= u.spec.cap - 1) {
         u.harvState = 'return';
         u.path = [];
+        u._needsPath = false;
       }
     } else if (u.harvState === 'return') {
       let ref = this._findBuilding(u.harvRefId);
       if (!ref || ref.dead || ref.type !== 'refinery' || ref.constructProg < 0.99) {
         ref = findRefinery();
       }
-      if (!ref || ref.dead) return;
+      if (!ref || ref.dead) {
+        this._dampUnitVelocity(u, dt);
+        return;
+      }
       u.harvRefId = ref.id;
 
       const dock = this._getHarvesterDockPos(u, ref);
@@ -1342,15 +1382,25 @@ export class Simulation {
       if (distToDock <= 2.3 || distToRef <= ref.radius + 3.0) {
         u.harvState = 'unload';
         u.path = [];
+        u._needsPath = false;
+        this._dampUnitVelocity(u, dt);
         u._capWaitT = 0;
         u._unloadedCash = 0;
         resetStuck();
       } else {
-        if (u.path.length === 0 || dist(u.moveX, u.moveZ, dock.x, dock.z) > 3.5) {
+        if (
+          (u.path.length === 0 || dist(u.moveX, u.moveZ, dock.x, dock.z) > 3.5) &&
+          !u._needsPath &&
+          (u._repathCd || 0) <= 0
+        ) {
           this._issueUnitMove(u, dock.x, dock.z, { keepOrder: true });
           u.order = 'harvest';
         }
-        this._moveGroundUnitAlongPath(u, dt);
+        if (u.path.length > 0) {
+          this._moveGroundUnitAlongPath(u, dt);
+        } else {
+          this._dampUnitVelocity(u, dt);
+        }
         if (tickStuck()) {
           nudgeAroundBlocker();
           // Rotate to another radial docking slot or fall back to next nearest refinery!
@@ -1363,18 +1413,20 @@ export class Simulation {
             }
           }
           const newDock = this._getHarvesterDockPos(u, ref);
-          u.path = s.map.findPath(u.x, u.z, newDock.x, newDock.z, 1800);
           u.moveX = newDock.x;
           u.moveZ = newDock.z;
+          this._computeUnitPath(u, newDock.x, newDock.z, { maxNodes: 1800, keepExistingPath: false });
           u.order = 'harvest';
         }
       }
     } else if (u.harvState === 'unload') {
       resetStuck();
+      this._dampUnitVelocity(u, dt);
       const ref = this._findBuilding(u.harvRefId) || findRefinery();
       if (!ref || ref.dead) {
         u.harvState = 'return';
         u.path = [];
+        u._needsPath = false;
         return;
       }
       // Nod Harvester visibly decloaks while docking/unloading
@@ -1757,8 +1809,11 @@ export class Simulation {
         u.order = 'idle';
         return true;
       }
-      if (u.path.length === 0) this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
-      this._moveGroundUnitAlongPath(u, dt);
+      if (u.path.length === 0 && !u._needsPath && (u._repathCd || 0) <= 0) {
+        this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
+      }
+      if (u.path.length > 0) this._moveGroundUnitAlongPath(u, dt);
+      else this._dampUnitVelocity(u, dt);
       return true;
     }
 
@@ -1791,8 +1846,11 @@ export class Simulation {
           this._consumeUnit(u);
           return true;
         }
-        if (u.path.length === 0) this._issueUnitMove(u, hut.x, hut.z, { keepOrder: true });
-        this._moveGroundUnitAlongPath(u, dt);
+        if (u.path.length === 0 && !u._needsPath && (u._repathCd || 0) <= 0) {
+          this._issueUnitMove(u, hut.x, hut.z, { keepOrder: true });
+        }
+        if (u.path.length > 0) this._moveGroundUnitAlongPath(u, dt);
+        else this._dampUnitVelocity(u, dt);
         return true;
       }
       if (target.kind === 'building' && target.team === u.team) {
@@ -1809,8 +1867,11 @@ export class Simulation {
           this._consumeUnit(u);
           return true;
         }
-        if (u.path.length === 0) this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
-        this._moveGroundUnitAlongPath(u, dt);
+        if (u.path.length === 0 && !u._needsPath && (u._repathCd || 0) <= 0) {
+          this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
+        }
+        if (u.path.length > 0) this._moveGroundUnitAlongPath(u, dt);
+        else this._dampUnitVelocity(u, dt);
         return true;
       }
       u.order = 'idle';
@@ -1847,8 +1908,11 @@ export class Simulation {
           this._consumeUnit(u);
           return true;
         }
-        if (u.path.length === 0) this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
-        this._moveGroundUnitAlongPath(u, dt);
+        if (u.path.length === 0 && !u._needsPath && (u._repathCd || 0) <= 0) {
+          this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
+        }
+        if (u.path.length > 0) this._moveGroundUnitAlongPath(u, dt);
+        else this._dampUnitVelocity(u, dt);
         return true;
       }
       if (target.kind === 'unit' && target.team === u.team && target.spec.transportCap) {
@@ -1875,10 +1939,11 @@ export class Simulation {
           this._consumeUnit(u);
           return true;
         }
-        if (u.path.length === 0 || dist(u.moveX, u.moveZ, target.x, target.z) > 3.0) {
+        if ((u.path.length === 0 || dist(u.moveX, u.moveZ, target.x, target.z) > 6.0) && (u._repathCd || 0) <= 0) {
           this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
         }
-        this._moveGroundUnitAlongPath(u, dt);
+        if (u.path.length > 0) this._moveGroundUnitAlongPath(u, dt);
+        else this._dampUnitVelocity(u, dt);
         return true;
       }
       u.order = 'idle';
@@ -1919,10 +1984,11 @@ export class Simulation {
         u.targetId = null;
         return true;
       }
-      if (u.path.length === 0 || dist(u.moveX, u.moveZ, donor.x, donor.z) > 3.0) {
+      if ((u.path.length === 0 || dist(u.moveX, u.moveZ, donor.x, donor.z) > 6.0) && (u._repathCd || 0) <= 0) {
         this._issueUnitMove(u, donor.x, donor.z, { keepOrder: true });
       }
-      this._moveGroundUnitAlongPath(u, dt);
+      if (u.path.length > 0) this._moveGroundUnitAlongPath(u, dt);
+      else this._dampUnitVelocity(u, dt);
       return true;
     }
 
@@ -1957,6 +2023,14 @@ export class Simulation {
   // --------------------------------------------------------------------------
   // GROUND UNIT MOVEMENT, RVO SEPARATION, CRUSHING & COMBAT
   // --------------------------------------------------------------------------
+  _dampUnitVelocity(u, dt) {
+    const decel = Math.exp(-12 * dt);
+    u.vx = (u.vx || 0) * decel;
+    u.vz = (u.vz || 0) * decel;
+    if (Math.abs(u.vx) < 0.04) u.vx = 0;
+    if (Math.abs(u.vz) < 0.04) u.vz = 0;
+  }
+
   _updateGroundCombatAndMove(u, team, dt) {
     const s = this.state;
     const spec = u.spec;
@@ -1965,10 +2039,15 @@ export class Simulation {
     if (u.forceFirePos && spec.wpn) {
       const df = dist(u.x, u.z, u.forceFirePos.x, u.forceFirePos.z);
       if (df > spec.range) {
-        if (u.path.length === 0) this._issueUnitMove(u, u.forceFirePos.x, u.forceFirePos.z, { keepOrder: true });
-        this._moveGroundUnitAlongPath(u, dt);
+        if (u.path.length === 0 && !u._needsPath && (u._repathCd || 0) <= 0) {
+          this._issueUnitMove(u, u.forceFirePos.x, u.forceFirePos.z, { keepOrder: true });
+        }
+        if (u.path.length > 0) this._moveGroundUnitAlongPath(u, dt);
+        else this._dampUnitVelocity(u, dt);
       } else {
         u.path = [];
+        u._needsPath = false;
+        this._dampUnitVelocity(u, dt);
         const aimYaw = Math.atan2(u.forceFirePos.x - u.x, u.forceFirePos.z - u.z);
         if (spec.turret) u.turretYaw = angDamp(u.turretYaw, aimYaw, 8, dt);
         else u.yaw = angDamp(u.yaw, aimYaw, 8, dt);
@@ -2064,10 +2143,11 @@ export class Simulation {
         u.cd = 1.6;
         return;
       }
-      if (u.path.length === 0 || dist(u.moveX, u.moveZ, target.x, target.z) > 4.0) {
+      if ((u.path.length === 0 || dist(u.moveX, u.moveZ, target.x, target.z) > 6.0) && (u._repathCd || 0) <= 0) {
         this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
       }
-      this._moveGroundUnitAlongPath(u, dt);
+      if (u.path.length > 0) this._moveGroundUnitAlongPath(u, dt);
+      else this._dampUnitVelocity(u, dt);
       return;
     }
 
@@ -2082,8 +2162,12 @@ export class Simulation {
         // Stop moving if attack order or attackMove; otherwise shoot-on-the-move for turreted vehicles!
         if (u.order === 'attack' || u.order === 'attackMove' || !spec.turret) {
           u.path = [];
+          u._needsPath = false;
+          this._dampUnitVelocity(u, dt);
         } else if (u.path.length > 0) {
           this._moveGroundUnitAlongPath(u, dt);
+        } else {
+          this._dampUnitVelocity(u, dt);
         }
 
         const aimYaw = Math.atan2(target.x - u.x, target.z - u.z);
@@ -2114,10 +2198,15 @@ export class Simulation {
         (u.stance === STANCE.GUARD && dist(u.x, u.z, u.guardX, u.guardZ) < 16);
 
       if (shouldChase && d > effRange) {
-        if (u.path.length === 0 || dist(u.moveX, u.moveZ, target.x, target.z) > 4.5) {
+        const targetMovedFar = dist(u.moveX, u.moveZ, target.x, target.z) > 6.0;
+        if ((u.path.length === 0 || targetMovedFar) && (u._repathCd || 0) <= 0) {
           this._issueUnitMove(u, target.x, target.z, { keepOrder: true });
         }
-        this._moveGroundUnitAlongPath(u, dt);
+        if (u.path.length > 0) {
+          this._moveGroundUnitAlongPath(u, dt);
+        } else {
+          this._dampUnitVelocity(u, dt);
+        }
         return;
       }
     }
@@ -2128,6 +2217,7 @@ export class Simulation {
     if (u.path.length > 0) {
       const done = this._moveGroundUnitAlongPath(u, dt);
       if (done) {
+        u._needsPath = false;
         if (u.desiredYaw != null) {
           u.yaw = angDamp(u.yaw, u.desiredYaw, 8, dt);
           if (Math.abs(angDiff(u.desiredYaw, u.yaw)) < 0.08) u.desiredYaw = null;
@@ -2139,11 +2229,19 @@ export class Simulation {
           u.order = 'idle';
         }
       }
+    } else if (u._needsPath) {
+      // Waiting 1 tick for per-tick A* budget: hold smoothly without resetting order
+      this._dampUnitVelocity(u, dt);
+      this._applyCrowdSeparation(u, dt * 0.45);
     } else if (u.order === 'idle' && u.stance === STANCE.GUARD && dist(u.x, u.z, u.guardX, u.guardZ) > 5.0) {
       // Return to guard post after chasing
-      this._issueUnitMove(u, u.guardX, u.guardZ, { keepOrder: true });
+      if ((u._repathCd || 0) <= 0) {
+        this._issueUnitMove(u, u.guardX, u.guardZ, { keepOrder: true });
+      }
+      this._dampUnitVelocity(u, dt);
     } else {
-      // Gentle idle separation so stacked units fan out
+      // Gentle idle separation so stacked units fan out while staying rock-steady
+      this._dampUnitVelocity(u, dt);
       this._applyCrowdSeparation(u, dt * 0.45);
       if (u.desiredYaw != null) {
         u.yaw = angDamp(u.yaw, u.desiredYaw, 6, dt);
@@ -2159,54 +2257,150 @@ export class Simulation {
     const wp = u.path[0];
     const dx = wp.x - u.x;
     const dz = wp.z - u.z;
-    const d = Math.hypot(dx, dz);
+    const d2 = dx * dx + dz * dz;
 
-    if (d < 1.1) {
+    if (d2 < 1.21) {
       u.path.shift();
       if (u.path.length === 0) {
         u.vx = 0;
         u.vz = 0;
+        u._stuckNearGoalT = 0;
+        u._needsPath = false;
         return true;
       }
       return false;
     }
 
-    const spd = u.spec.spd * (u.reverse ? 0.65 : 1.0);
-    const step = Math.min(d, spd * dt);
+    const d = Math.sqrt(d2);
+    const maxSpd = u.spec.spd * (u.reverse ? 0.65 : 1.0);
+    const isFinalWp = u.path.length === 1;
+    const approachScale = isFinalWp && d < 2.4 ? clamp(d / 2.4, 0.35, 1.0) : 1.0;
+    const targetSpd = maxSpd * approachScale;
+
     const nx = dx / d;
     const nz = dz / d;
+
+    // Smoothly damp velocity acceleration/deceleration so tanks & infantry never snap-jerk
+    const accelRate = u.spec.squadSize ? 14.0 : 9.0;
+    const velBlend = 1 - Math.exp(-accelRate * dt);
+    const nextVx = lerp(u.vx || 0, nx * targetSpd, velBlend);
+    const nextVz = lerp(u.vz || 0, nz * targetSpd, velBlend);
+    const curSpd = Math.sqrt(nextVx * nextVx + nextVz * nextVz);
+    const step = Math.min(d, curSpd * dt);
 
     const candX = clamp(u.x + nx * step, -MAP_HALF + 2.5, MAP_HALF - 2.5);
     const candZ = clamp(u.z + nz * step, -MAP_HALF + 2.5, MAP_HALF - 2.5);
 
-    const { gx, gz } = s.map.worldToCell(candX, candZ);
-    if (s.map.isWalkable(gx, gz)) {
+    const prevMoveX = u.x;
+    const prevMoveZ = u.z;
+    let moved = false;
+
+    if (s.map.isWalkableWorld(candX, candZ)) {
       u.x = candX;
       u.z = candZ;
-      u.vx = nx * spd;
-      u.vz = nz * spd;
+      u.vx = nextVx;
+      u.vz = nextVz;
+      moved = true;
     } else {
-      // Re-path around newly placed building or destroyed bridge
-      const dest = u.path[u.path.length - 1];
-      u.path = s.map.findPath(u.x, u.z, dest.x, dest.z, 1200);
-      if (u.path.length <= 1) u.path = [];
-      return false;
+      // Smooth Wall-Sliding: test sliding along (candX, u.z) or (u.x, candZ) before repathing!
+      const slideXOk = Math.abs(nx) > 0.15 && Math.abs(candX - u.x) > 1e-4 && s.map.isWalkableWorld(candX, u.z);
+      const slideZOk = Math.abs(nz) > 0.15 && Math.abs(candZ - u.z) > 1e-4 && s.map.isWalkableWorld(u.x, candZ);
+
+      if (slideXOk && (!slideZOk || Math.abs(nx) >= Math.abs(nz))) {
+        u.x = candX;
+        u.vx = nextVx;
+        u.vz = lerp(u.vz || 0, 0, velBlend);
+        moved = true;
+      } else if (slideZOk) {
+        u.z = candZ;
+        u.vx = lerp(u.vx || 0, 0, velBlend);
+        u.vz = nextVz;
+        moved = true;
+      } else {
+        // Both axes blocked: smoothly decelerate & only trigger A* repath if cooldown allows!
+        this._dampUnitVelocity(u, dt);
+        if ((u._repathCd || 0) <= 0) {
+          const dest = u.path[u.path.length - 1];
+          const ran = this._computeUnitPath(u, dest.x, dest.z, {
+            maxNodes: 1200,
+            keepExistingPath: true,
+          });
+          if (ran && u.path.length <= 1) {
+            if (u.path.length === 0) {
+              u.vx = 0;
+              u.vz = 0;
+              return true;
+            }
+            const rem = u.path[0];
+            if (dist2(u.x, u.z, rem.x, rem.z) < 4.84 || !s.map.hasLineOfSight(u.x, u.z, rem.x, rem.z)) {
+              u.path = [];
+              u.vx = 0;
+              u.vz = 0;
+              return true;
+            }
+          }
+        }
+        return false;
+      }
     }
 
-    const moveYaw = Math.atan2(nx, nz);
-    const targetYaw = u.reverse ? moveYaw + Math.PI : moveYaw;
-    u.yaw = angDamp(u.yaw, targetYaw, u.spec.squadSize ? 14 : 7.5, dt);
-    if (!u.spec.turret) u.turretYaw = u.yaw;
+    // Rotate yaw toward actual travel direction ONLY when moved distance is meaningful (> 0.04)
+    const movedX = u.x - prevMoveX;
+    const movedZ = u.z - prevMoveZ;
+    const actualStep2 = movedX * movedX + movedZ * movedZ;
+    const actualStep = actualStep2 > 0 ? Math.sqrt(actualStep2) : 0;
+    if (moved && actualStep > 0.04) {
+      const moveYaw = Math.atan2(movedX, movedZ);
+      const targetYaw = u.reverse ? moveYaw + Math.PI : moveYaw;
+      u.yaw = angDamp(u.yaw, targetYaw, u.spec.squadSize ? 12 : 6.5, dt);
+      if (!u.spec.turret) u.turretYaw = u.yaw;
+    }
 
-    // RVO-style crowd separation + Crushing check!
+    // RVO-style crowd separation (never touches yaw) + Crushing check!
     this._applyCrowdSeparation(u, dt);
     this._checkCrushing(u);
+
+    // Group arrival settling: if within 4.2 units of final waypoint and moves < 0.25u over 0.65s, arrive cleanly!
+    const dest = u.path[u.path.length - 1];
+    const gdx = dest.x - u.x;
+    const gdz = dest.z - u.z;
+    const allowNearGoalSettle = u.order === 'move' || u.order === 'attackMove' || u.order === 'idle';
+    if (allowNearGoalSettle && gdx * gdx + gdz * gdz <= 17.64) {
+      if (u._nearGoalRefX === undefined || u._nearGoalRefZ === undefined) {
+        u._nearGoalRefX = u.x;
+        u._nearGoalRefZ = u.z;
+        u._stuckNearGoalT = 0;
+      } else {
+        const rdx = u.x - u._nearGoalRefX;
+        const rdz = u.z - u._nearGoalRefZ;
+        if (rdx * rdx + rdz * rdz >= 0.0625) {
+          u._nearGoalRefX = u.x;
+          u._nearGoalRefZ = u.z;
+          u._stuckNearGoalT = 0;
+        } else {
+          u._stuckNearGoalT = (u._stuckNearGoalT || 0) + dt;
+          if (u._stuckNearGoalT >= 0.65) {
+            u.path = [];
+            u.vx = 0;
+            u.vz = 0;
+            u._stuckNearGoalT = 0;
+            u._needsPath = false;
+            u.y = s.map.heightAt(u.x, u.z);
+            return true;
+          }
+        }
+      }
+    } else {
+      u._stuckNearGoalT = 0;
+      u._nearGoalRefX = u.x;
+      u._nearGoalRefZ = u.z;
+    }
 
     u.y = s.map.heightAt(u.x, u.z);
 
     // Track tread scar decals for heavy armored vehicles
-    if (!u.spec.squadSize && u.spec.armor === ARMOR.HEAVY) {
-      u._treadDist += step;
+    if (!u.spec.squadSize && u.spec.armor === ARMOR.HEAVY && actualStep > 0.01) {
+      u._treadDist += actualStep;
       if (u._treadDist >= 4.2) {
         u._treadDist = 0;
         this.bus.emit('scar:decal', {
@@ -2224,35 +2418,74 @@ export class Simulation {
   _applyCrowdSeparation(u, dt) {
     const s = this.state;
     const uCrush = this._getEffectiveCrushLevel(u);
+    const vx = u.vx || 0;
+    const vz = u.vz || 0;
+    const isStationary = (!u.path || u.path.length === 0) && vx * vx + vz * vz < 0.0625;
+    const ux = u.x;
+    const uz = u.z;
+    const uRad = u.radius;
+    const uTeam = u.team;
+    const units = s.units;
     let pushX = 0;
     let pushZ = 0;
 
-    for (let i = 0; i < s.units.length; i++) {
-      const o = s.units[i];
+    for (let i = 0; i < units.length; i++) {
+      const o = units[i];
       if (o === u || o.dead || o.spec.air || o.jumpTimer > 0) continue;
       // Do NOT separate away from crushable enemies! Drive right over them!
-      if (o.team !== u.team && uCrush > 0 && uCrush >= (o.spec.crushedBy ?? CRUSH.UNCRUSHABLE)) {
+      if (o.team !== uTeam && uCrush > 0 && uCrush >= (o.spec.crushedBy ?? CRUSH.UNCRUSHABLE)) {
         continue;
       }
-      const minD = u.radius + o.radius + 0.25;
-      const dx = u.x - o.x;
-      const dz = u.z - o.z;
+      const minD = uRad + o.radius + 0.25;
+      const dx = ux - o.x;
+      if (dx > minD || dx < -minD) continue;
+      const dz = uz - o.z;
+      if (dz > minD || dz < -minD) continue;
       const d2 = dx * dx + dz * dz;
-      if (d2 > 1e-5 && d2 < minD * minD) {
+      if (d2 < minD * minD) {
         const d = Math.sqrt(d2);
-        const overlap = (minD - d) / minD;
-        pushX += (dx / d) * overlap * 5.2;
-        pushZ += (dz / d) * overlap * 5.2;
+        // Skip separation for stationary units that are not actually overlapping so parked armies stay rock-steady!
+        if (isStationary && d > minD * 0.92) continue;
+        if (d > 1e-4) {
+          const overlap = (minD - d) / minD;
+          const k = (overlap * 2.8) / d;
+          pushX += dx * k;
+          pushZ += dz * k;
+        } else {
+          // Deterministic tie-breaker if two units share exact coordinates
+          const ang = (u.id * 2.399963) % (Math.PI * 2);
+          pushX += Math.cos(ang) * 1.4;
+          pushZ += Math.sin(ang) * 1.4;
+        }
       }
     }
 
     if (pushX !== 0 || pushZ !== 0) {
-      const nx = clamp(u.x + pushX * dt, -MAP_HALF + 2.5, MAP_HALF - 2.5);
-      const nz = clamp(u.z + pushZ * dt, -MAP_HALF + 2.5, MAP_HALF - 2.5);
-      const { gx, gz } = s.map.worldToCell(nx, nz);
-      if (s.map.isWalkable(gx, gz)) {
+      let dispX = pushX * dt;
+      let dispZ = pushZ * dt;
+      const dispLen2 = dispX * dispX + dispZ * dispZ;
+      const maxDisp = 0.14;
+      if (dispLen2 > maxDisp * maxDisp) {
+        const scale = maxDisp / Math.sqrt(dispLen2);
+        dispX *= scale;
+        dispZ *= scale;
+      }
+      const nx = clamp(ux + dispX, -MAP_HALF + 2.5, MAP_HALF - 2.5);
+      const nz = clamp(uz + dispZ, -MAP_HALF + 2.5, MAP_HALF - 2.5);
+      let movedSep = false;
+      if (s.map.isWalkableWorld(nx, nz)) {
         u.x = nx;
         u.z = nz;
+        movedSep = true;
+      } else if (s.map.isWalkableWorld(nx, uz)) {
+        u.x = nx;
+        movedSep = true;
+      } else if (s.map.isWalkableWorld(ux, nz)) {
+        u.z = nz;
+        movedSep = true;
+      }
+      if (movedSep && isStationary) {
+        u.y = s.map.heightAt(u.x, u.z);
       }
     }
   }
@@ -3153,23 +3386,23 @@ export class Simulation {
         if (fog[i] === 2) fog[i] = 1;
       }
 
+      const cellSize = s.map.cellSize || 1;
       const stampVision = (wx, wz, radius) => {
-        const c = s.map.worldToCell(wx, wz);
+        const cgx = clamp(Math.floor((wx + MAP_HALF) / cellSize), 0, GRID_RES - 1);
+        const cgz = clamp(Math.floor((wz + MAP_HALF) / cellSize), 0, GRID_RES - 1);
         const r = Math.ceil(radius);
         const r2 = radius * radius;
-        const minZ = Math.max(0, c.gz - r);
-        const maxZ = Math.min(GRID_RES - 1, c.gz + r);
-        const minX = Math.max(0, c.gx - r);
-        const maxX = Math.min(GRID_RES - 1, c.gx + r);
+        const minZ = Math.max(0, cgz - r);
+        const maxZ = Math.min(GRID_RES - 1, cgz + r);
         for (let gz = minZ; gz <= maxZ; gz++) {
-          const dz = gz - c.gz;
+          const dz = gz - cgz;
+          const rem = r2 - dz * dz;
+          if (rem < 0) continue;
+          const halfX = Math.floor(Math.sqrt(rem));
+          const x0 = Math.max(0, cgx - halfX);
+          const x1 = Math.min(GRID_RES - 1, cgx + halfX);
           const row = gz * GRID_RES;
-          for (let gx = minX; gx <= maxX; gx++) {
-            const dx = gx - c.gx;
-            if (dx * dx + dz * dz <= r2) {
-              fog[row + gx] = 2;
-            }
-          }
+          fog.fill(2, row + x0, row + x1 + 1);
         }
       };
 
@@ -3348,15 +3581,22 @@ export class Simulation {
     let bestScore = Infinity;
 
     // 1) Units (highest priority)
-    for (let i = 0; i < s.units.length; i++) {
-      const u = s.units[i];
+    const units = s.units;
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
       if (u.dead) continue;
       if (!raged && u.team === teamId) continue;
       if (u.cloaked && u.team !== teamId) continue;
       if (airOnly && !u.spec.air) continue;
       if (!vsAir && u.spec.air) continue;
-      const d = dist(x, z, u.x, u.z);
-      if (d <= range + u.radius * 0.5) {
+      const maxR = range + u.radius * 0.5;
+      const dx = u.x - x;
+      if (dx > maxR || dx < -maxR) continue;
+      const dz = u.z - z;
+      if (dz > maxR || dz < -maxR) continue;
+      const d2 = dx * dx + dz * dz;
+      if (d2 <= maxR * maxR) {
+        const d = Math.sqrt(d2);
         const prio = u.spec.harvester ? 1.15 : 1.0;
         const score = d * prio;
         if (score < bestScore) {
@@ -3368,32 +3608,52 @@ export class Simulation {
     if (best || airOnly) return best;
 
     // 2) Enemy-occupied Garrisons & Foxholes
-    for (let i = 0; i < s.garrisons.length; i++) {
-      const g = s.garrisons[i];
+    const garrisons = s.garrisons;
+    for (let i = 0; i < garrisons.length; i++) {
+      const g = garrisons[i];
       if (g.dead || g.owner < 0 || g.owner === teamId || g.squads.length === 0) continue;
-      const d = dist(x, z, g.x, g.z);
-      if (d <= range + g.radius * 0.5 && d + 2 < bestScore) {
-        bestScore = d + 2;
-        best = g;
+      const maxR = range + g.radius * 0.5;
+      const dx = g.x - x;
+      const dz = g.z - z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 <= maxR * maxR) {
+        const score = Math.sqrt(d2) + 2;
+        if (score < bestScore) {
+          bestScore = score;
+          best = g;
+        }
       }
     }
-    for (let i = 0; i < s.foxholes.length; i++) {
-      const fh = s.foxholes[i];
+    const foxholes = s.foxholes;
+    for (let i = 0; i < foxholes.length; i++) {
+      const fh = foxholes[i];
       if (fh.dead || fh.team === teamId) continue;
-      const d = dist(x, z, fh.x, fh.z);
-      if (d <= range + fh.radius && d + 2 < bestScore) {
-        bestScore = d + 2;
-        best = fh;
+      const maxR = range + fh.radius;
+      const dx = fh.x - x;
+      const dz = fh.z - z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 <= maxR * maxR) {
+        const score = Math.sqrt(d2) + 2;
+        if (score < bestScore) {
+          bestScore = score;
+          best = fh;
+        }
       }
     }
 
     // 3) Enemy Buildings
-    for (let i = 0; i < s.buildings.length; i++) {
-      const b = s.buildings[i];
+    const buildings = s.buildings;
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i];
       if (b.dead || b.team === teamId) continue;
-      const d = dist(x, z, b.x, b.z);
-      if (d <= range + b.radius * 0.65) {
-        const score = d + (b.spec.wpn ? 1.5 : 5.5);
+      const maxR = range + b.radius * 0.65;
+      const dx = b.x - x;
+      if (dx > maxR || dx < -maxR) continue;
+      const dz = b.z - z;
+      if (dz > maxR || dz < -maxR) continue;
+      const d2 = dx * dx + dz * dz;
+      if (d2 <= maxR * maxR) {
+        const score = Math.sqrt(d2) + (b.spec.wpn ? 1.5 : 5.5);
         if (score < bestScore) {
           bestScore = score;
           best = b;
@@ -3424,25 +3684,66 @@ export class Simulation {
     return null;
   }
 
-  _issueUnitMove(u, x, z, opts = {}) {
+  _computeUnitPath(u, x, z, opts = {}) {
     const s = this.state;
+    const cx = clamp(x, -MAP_HALF + 3, MAP_HALF - 3);
+    const cz = clamp(z, -MAP_HALF + 3, MAP_HALF - 3);
+    const maxNodes = opts.maxNodes ?? 1800;
+
+    // Fast O(distance) straight-line check: zero A* heap & zero tick-budget cost!
+    if (s.map.hasLineOfSight(u.x, u.z, cx, cz)) {
+      u.path = [{ x: cx, z: cz }];
+      u._needsPath = false;
+      return true;
+    }
+
+    // Full A* needed: enforce per-tick A* budget & per-unit 0.55s repath cooldown
+    if (this._astarBudget <= 0 || (!opts.ignoreCooldown && (u._repathCd || 0) > 0)) {
+      u._needsPath = true;
+      u._pendingPathX = cx;
+      u._pendingPathZ = cz;
+      u._pendingMaxNodes = maxNodes;
+      u._pendingKeepPath = !!opts.keepExistingPath;
+      if (!opts.keepExistingPath) {
+        u.path = [];
+      }
+      return false;
+    }
+
+    this._astarBudget--;
+    u._repathCd = 0.55;
+    u._needsPath = false;
+    u.path = s.map.findPath(u.x, u.z, cx, cz, maxNodes);
+    return true;
+  }
+
+  _issueUnitMove(u, x, z, opts = {}) {
     const cx = clamp(x, -MAP_HALF + 3, MAP_HALF - 3);
     const cz = clamp(z, -MAP_HALF + 3, MAP_HALF - 3);
     u.moveX = cx;
     u.moveZ = cz;
     u.forceFirePos = null;
+    u._stuckNearGoalT = 0;
+    u._nearGoalRefX = u.x;
+    u._nearGoalRefZ = u.z;
     if (!opts.keepOrder) {
       u.order = opts.attackMove ? 'attackMove' : 'move';
       u.targetId = null;
       u.targetKind = null;
       u.reverse = !!opts.reverse;
       u.desiredYaw = opts.desiredYaw ?? null;
+      u._repathCd = 0;
     }
     if (u.spec.air) {
       u.landed = false;
+      u._needsPath = false;
       u.path = [{ x: cx, z: cz }];
     } else {
-      u.path = s.map.findPath(u.x, u.z, cx, cz, 1800);
+      this._computeUnitPath(u, cx, cz, {
+        maxNodes: 1800,
+        keepExistingPath: !!opts.keepOrder && u.path && u.path.length > 0,
+        ignoreCooldown: !opts.keepOrder,
+      });
     }
   }
 
@@ -3837,34 +4138,115 @@ export class Simulation {
   }
 
   commandMove(unitIds, x, z, opts = {}) {
+    const s = this.state;
     const units = unitIds.map((id) => this._findUnit(id)).filter((u) => u && !u.dead);
     if (units.length === 0) return false;
 
-    const cols = Math.ceil(Math.sqrt(units.length));
-    const facing = opts.desiredYaw ?? Math.atan2(x - units[0].x, z - units[0].z);
-    const rx = Math.cos(facing);
-    const rz = -Math.sin(facing);
-    const fx = Math.sin(facing);
-    const fz = Math.cos(facing);
+    const clampedX = clamp(x, -MAP_HALF + 3, MAP_HALF - 3);
+    const clampedZ = clamp(z, -MAP_HALF + 3, MAP_HALF - 3);
 
-    for (let i = 0; i < units.length; i++) {
-      const u = units[i];
-      const col = (i % cols) - (cols - 1) * 0.5;
-      const row = Math.floor(i / cols);
-      const spacing = Math.max(2.6, u.radius * 2.2);
-      const tx = x + rx * col * spacing - fx * row * spacing;
-      const tz = z + rz * col * spacing - fz * row * spacing;
+    if (units.length === 1) {
+      const u = units[0];
+      let tx = clampedX;
+      let tz = clampedZ;
+      if (!u.spec.air) {
+        const { gx, gz } = s.map.worldToCell(tx, tz);
+        if (!s.map.isWalkable(gx, gz)) {
+          const spot = s.map.findFreeSpot(tx, tz, Math.max(1.0, u.radius + 0.25));
+          tx = spot.x;
+          tz = spot.z;
+        }
+      }
       this._issueUnitMove(u, tx, tz, {
         attackMove: !!opts.attackMove,
         reverse: !!opts.reverse && !u.spec.squadSize && !u.spec.air,
         desiredYaw: opts.desiredYaw ?? null,
       });
+    } else {
+      let avgX = 0;
+      let avgZ = 0;
+      let maxRadius = 1.0;
+      for (let i = 0; i < units.length; i++) {
+        avgX += units[i].x;
+        avgZ += units[i].z;
+        if (units[i].radius > maxRadius) maxRadius = units[i].radius;
+      }
+      avgX /= units.length;
+      avgZ /= units.length;
+
+      const dxToDest = clampedX - avgX;
+      const dzToDest = clampedZ - avgZ;
+      const facing =
+        opts.desiredYaw ??
+        (Math.hypot(dxToDest, dzToDest) > 0.5 ? Math.atan2(dxToDest, dzToDest) : units[0].yaw);
+      const rx = Math.cos(facing);
+      const rz = -Math.sin(facing);
+      const fx = Math.sin(facing);
+      const fz = Math.cos(facing);
+
+      // Put heavy armor in front ranks, infantry/support behind, and keep lateral order to minimize crossings
+      const rankWeight = (u) => {
+        if (u.spec.air) return 3;
+        if (u.spec.armor === ARMOR.HEAVY && !u.spec.minRange) return 0;
+        if (!u.spec.squadSize && !u.spec.minRange) return 1;
+        return 2;
+      };
+      const ordered = units.slice().sort((a, b) => {
+        const ra = rankWeight(a);
+        const rb = rankWeight(b);
+        if (ra !== rb) return ra - rb;
+        const la = (a.x - avgX) * rx + (a.z - avgZ) * rz;
+        const lb = (b.x - avgX) * rx + (b.z - avgZ) * rz;
+        return la - lb;
+      });
+
+      const spacing = Math.max(2.8, maxRadius * 2.6);
+      const cols = Math.ceil(Math.sqrt(ordered.length * 1.35));
+      const rows = Math.ceil(ordered.length / cols);
+      const claimedSpots = [];
+
+      for (let i = 0; i < ordered.length; i++) {
+        const u = ordered[i];
+        const row = Math.floor(i / cols);
+        const colInRow = i % cols;
+        const rowCols = Math.min(cols, ordered.length - row * cols);
+        const colOffset = colInRow - (rowCols - 1) * 0.5;
+        const rowOffset = row - (rows - 1) * 0.5;
+        // Subtle tactical arc on wider battle lines while keeping >= spacing between slots
+        const arcPull = rowCols >= 4 ? Math.abs(colOffset) * 0.14 * spacing : 0;
+
+        const rawTx = clamp(
+          clampedX + rx * colOffset * spacing - fx * (rowOffset * spacing + arcPull),
+          -MAP_HALF + 3,
+          MAP_HALF - 3
+        );
+        const rawTz = clamp(
+          clampedZ + rz * colOffset * spacing - fz * (rowOffset * spacing + arcPull),
+          -MAP_HALF + 3,
+          MAP_HALF - 3
+        );
+
+        let tx = rawTx;
+        let tz = rawTz;
+        if (!u.spec.air) {
+          const spot = s.map.findFreeSpot(rawTx, rawTz, Math.max(1.1, u.radius + 0.3), claimedSpots);
+          tx = spot.x;
+          tz = spot.z;
+          claimedSpots.push({ x: tx, z: tz, radius: u.radius });
+        }
+
+        this._issueUnitMove(u, tx, tz, {
+          attackMove: !!opts.attackMove,
+          reverse: !!opts.reverse && !u.spec.squadSize && !u.spec.air,
+          desiredYaw: opts.desiredYaw ?? null,
+        });
+      }
     }
 
     if (units[0].team === this.state.playerTeam) {
       this.bus.emit('ui:commandMarker', {
-        x,
-        z,
+        x: clampedX,
+        z: clampedZ,
         kind: opts.attackMove ? 'attack' : opts.reverse ? 'reverse' : 'move',
       });
     }
@@ -3885,6 +4267,8 @@ export class Simulation {
       const u = units[i];
       u.forceFirePos = null;
       u.reverse = false;
+      u._repathCd = 0;
+      u._stuckNearGoalT = 0;
 
       // Smart context-sensitive Engineer orders
       if (u.spec.engineer) {
@@ -3961,6 +4345,7 @@ export class Simulation {
       u.targetKind = target.kind || 'unit';
       if (u.spec.air) u.landed = false;
       u.path = [];
+      u._needsPath = false;
     }
 
     if (units[0].team === this.state.playerTeam) {
@@ -3978,6 +4363,9 @@ export class Simulation {
       u.targetKind = 'ground';
       u.forceFirePos = { x, z };
       u.path = [];
+      u._needsPath = false;
+      u._repathCd = 0;
+      u._stuckNearGoalT = 0;
       if (u.spec.air) u.landed = false;
     }
     if (units[0].team === this.state.playerTeam) {
@@ -3995,6 +4383,10 @@ export class Simulation {
       u.targetKind = null;
       u.forceFirePos = null;
       u.path = [];
+      u._needsPath = false;
+      u._stuckNearGoalT = 0;
+      u.vx = 0;
+      u.vz = 0;
       u.reverse = false;
       u.guardX = u.x;
       u.guardZ = u.z;

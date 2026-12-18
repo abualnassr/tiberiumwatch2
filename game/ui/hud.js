@@ -27,6 +27,12 @@ import { clamp } from '../core/math.js';
 const RADAR_SIZE = 220;
 const POWER_CELLS = 20;
 
+const IS_TOUCH_DEVICE =
+  typeof window !== 'undefined' &&
+  ((navigator.maxTouchPoints > 1) ||
+    (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+    /iPad|iPhone|iPod|Android/i.test(navigator.userAgent || ''));
+
 const TABS = [
   { id: QUEUE_TAB.STRUCTURES, labelKey: 'tabStructures', isStructure: true },
   { id: QUEUE_TAB.DEFENSES, labelKey: 'tabDefenses', isStructure: true },
@@ -198,6 +204,9 @@ export class HUDController {
   // --------------------------------------------------------------------------
   _buildDOM() {
     this.rootEl.classList.add('tw-root');
+    if (IS_TOUCH_DEVICE) {
+      this.rootEl.classList.add('is-touch');
+    }
     this.rootEl.innerHTML = `
       <div id="marquee-box"></div>
 
@@ -249,12 +258,13 @@ export class HUDController {
           <div data-el="superSlot"></div>
         </aside>
 
-        <!-- Compact Floating Touch-Command Bar (auto-shown on coarse-pointer touch devices) -->
+        <!-- Compact Floating Touch-Command Bar (auto-shown on coarse-pointer & .is-touch devices) -->
         <nav class="tw-touch-bar tw-panel" data-el="touchBar" aria-label="Touch Commands">
           <button class="tw-touch-btn" data-touch-cmd="boxSelect" data-el="touchBox">BOX</button>
           <button class="tw-touch-btn" data-touch-cmd="attackMove" data-el="touchAtk">ATK</button>
           <button class="tw-touch-btn" data-touch-cmd="reverse" data-el="touchRev">REV</button>
           <button class="tw-touch-btn" data-touch-cmd="stop" data-el="touchStop">STOP</button>
+          <button class="tw-touch-btn tw-touch-btn-desel" data-touch-cmd="desel" data-el="touchDesel">DESEL</button>
         </nav>
 
         <!-- Right C&C 3 Command Sidebar + Inner Vertical Power Meter -->
@@ -403,19 +413,33 @@ export class HUDController {
       }
     });
 
-    // Sidebar collapse/expand toggle (mobile / narrow viewports <= 1024px)
+    // Hybrid touch detection fallback (e.g. iPadOS with trackpad/Pencil initially reporting pointer:fine)
+    if (!IS_TOUCH_DEVICE && typeof window !== 'undefined') {
+      window.addEventListener('touchstart', () => {
+        this.rootEl.classList.add('is-touch');
+      }, { passive: true, once: true });
+    }
+
+    // Sidebar collapse/expand toggle (touch devices & narrow viewports <= 1024px)
     this.els.sidebarToggle.addEventListener('click', () => {
       this.sidebarCollapsed = !this.sidebarCollapsed;
       this.els.inGameHud.classList.toggle('sidebar-collapsed', this.sidebarCollapsed);
       this._syncSidebarToggleGlyph();
     });
 
-    // Compact floating touch-command bar (BOX / ATK / REV / STOP)
+    // Compact floating touch-command bar (BOX / ATK / REV / STOP / DESEL)
     this.els.touchBar.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-touch-cmd]');
       if (!btn) return;
       const cmd = btn.dataset.touchCmd;
-      if (cmd === 'stop') {
+      if (cmd === 'desel') {
+        this.state.placingBuilding = null;
+        this.state.commandMode = null;
+        this.state.selection = [];
+        this.bus?.emit?.('ui:selectionChanged', { ids: [] });
+        this._syncCommandDeck();
+        this._syncClockAndModeBanner();
+      } else if (cmd === 'stop') {
         const unitIds = this._selectedPlayerUnitIds();
         if (unitIds.length > 0) this.sim?.commandStop?.(unitIds);
         this.state.commandMode = null;
@@ -625,8 +649,9 @@ export class HUDController {
       }
     });
 
-    // Floating Tooltip hover delegation
+    // Floating Tooltip hover delegation (skip touch pointers so taps never leave stuck tooltips on iPad)
     const handleHover = (e) => {
+      if (e.pointerType === 'touch') return;
       const target = e.target.closest('[data-tt-kind]');
       if (!target) {
         if (this._tooltipTarget) {
@@ -839,6 +864,7 @@ export class HUDController {
     if (this.els.touchAtk) this.els.touchAtk.textContent = t('touchAtk');
     if (this.els.touchRev) this.els.touchRev.textContent = t('touchRev');
     if (this.els.touchStop) this.els.touchStop.textContent = t('touchStop');
+    if (this.els.touchDesel) this.els.touchDesel.textContent = t('touchDesel', getLang() === 'ar' ? 'إلغاء' : 'DESEL');
     if (this.els.sidebarToggle) this.els.sidebarToggle.title = t('toggleSidebar');
     this._syncSidebarToggleGlyph();
 
@@ -1588,9 +1614,12 @@ export class HUDController {
     this.els.clock.textContent = formatTime(this.state.time);
 
     let banner = '';
+    const isTouchUi = this.rootEl?.classList?.contains('is-touch');
     if (this.state.placingBuilding) {
       const spec = getBuildingSpec(this.state.placingBuilding.type, this._playerTeam()?.faction);
-      banner = `PLACE ${spec?.name || 'STRUCTURE'} — L-CLICK PLACE · R-CLICK CANCEL`;
+      banner = isTouchUi
+        ? `PLACE ${spec?.name || 'STRUCTURE'} — DRAG TO POSITION · LIFT TO PLACE · DESEL TO CANCEL`
+        : `PLACE ${spec?.name || 'STRUCTURE'} — L-CLICK PLACE · R-CLICK CANCEL`;
     } else if (this.state.commandMode) {
       const m = this.state.commandMode;
       if (m === 'repair') banner = 'REPAIR MODE — CLICK DAMAGED STRUCTURE';
@@ -1629,6 +1658,10 @@ export class HUDController {
     if (this.els.touchBox) this.els.touchBox.classList.toggle('active', mode === 'boxSelect');
     if (this.els.touchAtk) this.els.touchAtk.classList.toggle('active', mode === 'attackMove');
     if (this.els.touchRev) this.els.touchRev.classList.toggle('active', mode === 'reverse');
+    if (this.els.touchDesel) {
+      const hasCancel = !!(this.state.placingBuilding || mode || (this.state.selection && this.state.selection.length > 0));
+      this.els.touchDesel.classList.toggle('has-cancel', hasCancel);
+    }
   }
 
   // --------------------------------------------------------------------------

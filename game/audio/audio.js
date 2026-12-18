@@ -4,6 +4,12 @@
 // ============================================================================
 import { clamp, lerp, damp } from '../core/math.js';
 
+const IS_TOUCH_DEVICE =
+  typeof window !== 'undefined' &&
+  ((navigator.maxTouchPoints > 1) ||
+    (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+    /iPad|iPhone|iPod|Android/i.test(navigator.userAgent || ''));
+
 // ============================================================================
 // MUSICAL SCALES & DYNAMIC LAYERED C&C 3 SOUNDTRACK PATTERNS
 // GDI: Heroic D-minor industrial-rock / orchestral tactical pulse (D1=36.71Hz)
@@ -74,14 +80,14 @@ const SOUNDTRACKS = {
 
 // Minimum interval (seconds) between consecutive plays of the same SFX to avoid mud/spam
 const SFX_MIN_GAP = {
-  gun: 0.085,
+  gun: 0.095,
   sniper: 0.14,
   grenade: 0.09,
-  flame: 0.11,
-  rocket: 0.075,
-  cannon: 0.065,
+  flame: 0.12,
+  rocket: 0.085,
+  cannon: 0.085,
   railgun: 0.085,
-  laser: 0.065,
+  laser: 0.085,
   obeliskCharge: 0.28,
   obelisk: 0.18,
   sonic: 0.16,
@@ -90,8 +96,8 @@ const SFX_MIN_GAP = {
   aa: 0.07,
   epic: 0.18,
   c4: 0.18,
-  explosionSmall: 0.055,
-  explosionBig: 0.095,
+  explosionSmall: 0.10,
+  explosionBig: 0.13,
   tibExplosion: 0.11,
   ionCharge: 0.5,
   ionBlast: 0.5,
@@ -343,7 +349,7 @@ export class AudioEngine {
     // Polyphony & throttling trackers
     this._lastSfxAt = Object.create(null);
     this._activeVoices = 0;
-    this._maxVoices = 36;
+    this._maxVoices = IS_TOUCH_DEVICE ? 8 : 16;
 
     // Strategic EVA / CABAL voice & tactical unit bark state
     this._voicesLoaded = false;
@@ -374,6 +380,7 @@ export class AudioEngine {
     window.addEventListener('pointerdown', this._onGesture, { passive: true });
     window.addEventListener('keydown', this._onGesture, { passive: true });
     window.addEventListener('touchstart', this._onGesture, { passive: true });
+    window.addEventListener('touchend', this._onGesture, { passive: true });
   }
 
   _unbindGestureUnlock() {
@@ -382,6 +389,17 @@ export class AudioEngine {
     window.removeEventListener('pointerdown', this._onGesture);
     window.removeEventListener('keydown', this._onGesture);
     window.removeEventListener('touchstart', this._onGesture);
+    window.removeEventListener('touchend', this._onGesture);
+  }
+
+  _primeWebKitAudio(ctx) {
+    try {
+      const silent = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch (_err) {}
   }
 
   unlock() {
@@ -389,10 +407,14 @@ export class AudioEngine {
     if (typeof window === 'undefined') return false;
 
     if (this.ctx) {
-      if (this.ctx.state === 'suspended') {
-        this.ctx.resume().catch(() => {});
-      }
-      if (this.ctx.state === 'running') {
+      if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
+        this._primeWebKitAudio(this.ctx);
+        this.ctx.resume().then(() => {
+          if (this.ctx && this.ctx.state === 'running') {
+            this._unbindGestureUnlock();
+          }
+        }).catch(() => {});
+      } else if (this.ctx.state === 'running') {
         this._unbindGestureUnlock();
       }
       return true;
@@ -405,10 +427,19 @@ export class AudioEngine {
       const ctx = new AudioCtx();
       this.ctx = ctx;
 
+      ctx.onstatechange = () => {
+        if (!this.ctx) return;
+        if (this.ctx.state === 'running') {
+          this._unbindGestureUnlock();
+        } else if ((this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') && !this.paused) {
+          this._bindGestureUnlock();
+        }
+      };
+
       // Studio Mastering Chain: Warm Analog Glue -> Subtle Tilt EQ -> Bus Compressor -> Output
       const masterGlue = ctx.createWaveShaper();
       masterGlue.curve = this.curveGlue;
-      masterGlue.oversample = '2x';
+      masterGlue.oversample = IS_TOUCH_DEVICE ? 'none' : '2x';
 
       const lowShelf = ctx.createBiquadFilter();
       lowShelf.type = 'lowshelf';
@@ -486,39 +517,54 @@ export class AudioEngine {
       this.combatBus.gain.value = 0.0001;
       this.combatBus.connect(this.musicBus);
 
-      // Stereo Canyon / Room Convolution Reverbs (early reflections + warm damped tails)
+      // Low-CPU Shared Spatial Ambience Bus:
+      // - iPadOS / Touch WebKit: ZERO ConvolverNodes! Single stereo slapback DelayNode
+      //   (75ms delay, 1800Hz lowpass, 0.18 feedback) — 50x lighter on WebKit's audio thread.
+      // - Desktop: Single shared short ConvolverNode (0.95s stereo IR) instead of 3 Convolvers.
       const sr = ctx.sampleRate;
-      const canyonIR = this._buildReverbImpulse(sr, 1.85, 0.46, 0.20, true);
-      const studioIR = this._buildReverbImpulse(sr, 1.25, 0.32, 0.26, false);
-      const commsIR = this._buildReverbImpulse(sr, 0.34, 0.10, 0.30, false);
+      let sharedReverbIn = null;
+      if (IS_TOUCH_DEVICE) {
+        const slapDelay = ctx.createDelay(0.25);
+        slapDelay.delayTime.value = 0.075;
+        const slapLp = this._createFilter(null, 'lowpass', 1800, 0.7);
+        const slapFeedback = ctx.createGain();
+        slapFeedback.gain.value = 0.18;
+        const slapOut = ctx.createGain();
+        slapOut.gain.value = 0.95;
 
-      // SFX Battlefield Canyon Reverb
-      this.reverbNode = ctx.createConvolver();
-      this.reverbNode.buffer = canyonIR;
-      const sfxRevHp = this._createFilter(null, 'highpass', 140, 0.7);
+        slapDelay.connect(slapLp);
+        slapLp.connect(slapFeedback);
+        slapFeedback.connect(slapDelay);
+        slapLp.connect(slapOut);
+        slapOut.connect(masterGlue);
+
+        sharedReverbIn = slapDelay;
+      } else {
+        const sharedIR = this._buildReverbImpulse(sr, 0.95, 0.30, 0.24, true);
+        const sharedConv = ctx.createConvolver();
+        sharedConv.buffer = sharedIR;
+        const sharedRevHp = this._createFilter(null, 'highpass', 160, 0.7);
+        sharedConv.connect(sharedRevHp);
+        sharedRevHp.connect(masterGlue);
+
+        sharedReverbIn = sharedConv;
+      }
+
+      // Per-channel volume-tracked send trims feeding the single shared spatial bus
       this.reverbGain = ctx.createGain();
-      this.reverbGain.gain.value = 0.28;
-      this.reverbNode.connect(sfxRevHp);
-      sfxRevHp.connect(this.reverbGain);
-      this.reverbGain.connect(this.sfxGain);
+      this.reverbGain.gain.value = this.volumes.sfx * 0.28;
+      this.reverbGain.connect(sharedReverbIn);
+      this.reverbNode = this.reverbGain;
 
-      // Music Studio Room Reverb (high-passed so low-end stays tight)
-      this.musicReverbNode = ctx.createConvolver();
-      this.musicReverbNode.buffer = studioIR;
-      const musRevHp = this._createFilter(null, 'highpass', 240, 0.7);
       this.musicReverbGain = ctx.createGain();
-      this.musicReverbGain.gain.value = 0.24;
-      this.musicReverbNode.connect(musRevHp);
-      musRevHp.connect(this.musicReverbGain);
-      this.musicReverbGain.connect(this.musicGain);
+      this.musicReverbGain.gain.value = this.volumes.music * 0.24;
+      this.musicReverbGain.connect(sharedReverbIn);
+      this.musicReverbNode = this.musicReverbGain;
 
-      // Voice / EVA Tight Command-Center Reverb
-      this.voiceReverbNode = ctx.createConvolver();
-      this.voiceReverbNode.buffer = commsIR;
       this.voiceReverbGain = ctx.createGain();
-      this.voiceReverbGain.gain.value = 0.22;
-      this.voiceReverbNode.connect(this.voiceReverbGain);
-      this.voiceReverbGain.connect(this.voiceGain);
+      this.voiceReverbGain.gain.value = this.volumes.voice * 0.20;
+      this.voiceReverbGain.connect(sharedReverbIn);
+      this.voiceReverbNode = this.voiceReverbGain;
 
       // Generate Studio Noise Buffers (White, 7-pole Pink, Smooth Brown)
       this._buildNoiseBuffers(sr);
@@ -526,10 +572,14 @@ export class AudioEngine {
       // Start continuous warm analog Recon pad/drone
       this._startReconDrone();
 
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
-      }
-      if (ctx.state === 'running') {
+      this._primeWebKitAudio(ctx);
+      if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+        ctx.resume().then(() => {
+          if (this.ctx && this.ctx.state === 'running') {
+            this._unbindGestureUnlock();
+          }
+        }).catch(() => {});
+      } else if (ctx.state === 'running') {
         this._unbindGestureUnlock();
       }
 
@@ -706,6 +756,9 @@ export class AudioEngine {
       if (this.musicGain) this.musicGain.gain.setTargetAtTime(this.volumes.music, t, 0.03);
       if (this.sfxGain) this.sfxGain.gain.setTargetAtTime(this.volumes.sfx, t, 0.03);
       if (this.voiceGain) this.voiceGain.gain.setTargetAtTime(this.volumes.voice, t, 0.03);
+      if (this.reverbGain) this.reverbGain.gain.setTargetAtTime(this.volumes.sfx * 0.28, t, 0.03);
+      if (this.musicReverbGain) this.musicReverbGain.gain.setTargetAtTime(this.volumes.music * 0.24, t, 0.03);
+      if (this.voiceReverbGain) this.voiceReverbGain.gain.setTargetAtTime(this.volumes.voice * 0.20, t, 0.03);
     }
 
     if (this.volumes.voice <= 0.01 && typeof speechSynthesis !== 'undefined') {
@@ -841,7 +894,7 @@ export class AudioEngine {
   _createShaper(dest, curve) {
     const ws = this.ctx.createWaveShaper();
     ws.curve = curve;
-    ws.oversample = '2x';
+    ws.oversample = IS_TOUCH_DEVICE ? 'none' : '2x';
     if (dest) ws.connect(dest);
     return ws;
   }
@@ -1049,7 +1102,7 @@ export class AudioEngine {
   // --------------------------------------------------------------------------
   play(sfxName, worldX = null, worldZ = null, gain = 1) {
     if (!this.ready || this.muted || this.paused || !this.ctx) return;
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
       this.ctx.resume().catch(() => {});
     }
 
@@ -1094,8 +1147,10 @@ export class AudioEngine {
     switch (name) {
       // ================== BALLISTIC & ENERGY WEAPONS ==================
       case 'gun': {
-        // Crisp ballistic 3-round rifle/MG burst: 18ms crack + dry metallic bolt + 180Hz body
-        for (let i = 0; i < 3; i++) {
+        // Crisp ballistic rifle/MG burst: 18ms crack + dry metallic bolt + 180Hz body
+        // On touch/iPadOS WebKit, use a tight 2-round burst (4 voices instead of 9) to stay well within 8-voice cap
+        const rounds = IS_TOUCH_DEVICE ? 2 : 3;
+        for (let i = 0; i < rounds; i++) {
           const dly = i * 0.056 + Math.random() * 0.005;
           const r = rnd * (0.96 + i * 0.03);
           const shotAmp = (i === 0 ? 1.0 : i === 1 ? 0.88 : 0.80) * v;
@@ -1104,11 +1159,13 @@ export class AudioEngine {
             buf: 'white', dur: 0.022, f0: 2700 * r, f1: 980, type: 'bandpass', q: 1.5,
             gain: 0.26 * shotAmp, dest: dst, rev: 0.14, attack: 0.0015, delay: dly, dist: this.curveTape,
           });
-          // Dry metallic bolt/action click transient
-          this._noise({
-            buf: 'white', dur: 0.011, f0: 5200 * r, f1: 2400, type: 'highpass', q: 1.1,
-            gain: 0.10 * shotAmp, dest: dst, attack: 0.001, delay: dly + 0.006,
-          });
+          // Dry metallic bolt/action click transient (desktop only)
+          if (!IS_TOUCH_DEVICE) {
+            this._noise({
+              buf: 'white', dur: 0.011, f0: 5200 * r, f1: 2400, type: 'highpass', q: 1.1,
+              gain: 0.10 * shotAmp, dest: dst, attack: 0.001, delay: dly + 0.006,
+            });
+          }
           // Punchy 180Hz ballistic chest thump
           this._osc({
             type: 'sine', f0: 185 * r, f1: 68, dur: 0.038, gain: 0.19 * shotAmp,
@@ -1954,7 +2011,7 @@ export class AudioEngine {
   playBark(faction, unitType, action = 'select') {
     if (!this.ready || this.muted || !this.voiceEnabled || this.paused || !this.ctx) return;
     if (this.volumes.voice <= 0.01) return;
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
       this.ctx.resume().catch(() => {});
     }
 

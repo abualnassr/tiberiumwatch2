@@ -19,7 +19,10 @@ const _col = new THREE.Color();
 const _size2 = new THREE.Vector2();
 const _projOut = { x: 0, y: 0, visible: false };
 
-const MAX_ACTIVE_PARTICLES = 260;
+const MAX_ACTIVE_PARTICLES_DESKTOP = 240;
+const MAX_ACTIVE_PARTICLES_MOBILE = 135;
+const DEBRIS_CAP_DESKTOP = 88;
+const DEBRIS_CAP_MOBILE = 36;
 
 // ----------------------------------------------------------------------------
 // GPU-Instanced Procedural Billboard / Ground-Ring Sprite Batch
@@ -396,18 +399,19 @@ export class VFXSystem {
     this.scene = sceneRenderer.scene;
     this.camera = sceneRenderer.camera;
     this.bus = bus;
+    this.isMobile = !!sceneRenderer?.isMobile;
 
     this.rootGroup = new THREE.Group();
     this.rootGroup.name = 'VFXRoot';
     this.scene.add(this.rootGroup);
 
-    // Tight particle budget (<= 260 active smoke/spark/flash particles) for locked 60+ FPS
-    this.maxParticles = MAX_ACTIVE_PARTICLES;
+    // Tight particle budget (135 mobile / 240 desktop) for locked 60 FPS even during huge battles
+    this.maxParticles = this.isMobile ? MAX_ACTIVE_PARTICLES_MOBILE : MAX_ACTIVE_PARTICLES_DESKTOP;
 
     // GPU-instanced render layers (compact dynamic GPU buffers, zero shadow-pass cost)
-    this.addBatch = createSpriteBatch(640, true);
-    this.alphaBatch = createSpriteBatch(420, false);
-    this.beamBatch = createBeamBatch(320);
+    this.addBatch = createSpriteBatch(this.isMobile ? 380 : 640, true);
+    this.alphaBatch = createSpriteBatch(this.isMobile ? 260 : 420, false);
+    this.beamBatch = createBeamBatch(this.isMobile ? 220 : 320);
     this.addBatch.mesh.castShadow = false;
     this.addBatch.mesh.receiveShadow = false;
     this.alphaBatch.mesh.castShadow = false;
@@ -418,8 +422,8 @@ export class VFXSystem {
     this.rootGroup.add(this.alphaBatch.mesh);
     this.rootGroup.add(this.beamBatch.mesh);
 
-    // Instanced 3D flying hot debris shards
-    this.debrisCap = 96;
+    // Instanced 3D flying hot debris shards (36 mobile / 88 desktop)
+    this.debrisCap = this.isMobile ? DEBRIS_CAP_MOBILE : DEBRIS_CAP_DESKTOP;
     this.debrisGeo = new THREE.DodecahedronGeometry(0.24, 0);
     this.debrisMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -1048,7 +1052,10 @@ export class VFXSystem {
       }
     } else if (wpn === 'flame') {
       // Roaring fiery particle cone from Flame Tank / Black Hand
-      const flameCnt = this.particles.length > 200 ? 6 : 9;
+      const flameCnt =
+        this.particles.length > this.maxParticles * 0.65
+          ? (this.isMobile ? 4 : 6)
+          : (this.isMobile ? 6 : 9);
       for (let i = 0; i < flameCnt; i++) {
         const spd = (10 + Math.random() * 10) * clamp(dist3 / 12, 0.7, 1.5);
         const spread = 0.14 + (i / flameCnt) * 0.16;
@@ -1130,10 +1137,12 @@ export class VFXSystem {
   }
 
   _spawnBarrelSmoke(x, y, z, nx, ny, nz, scale = 1.0, tint = null) {
-    if (this.particles.length >= this.maxParticles - 30) return;
+    const cap = this.maxParticles;
+    if (this.particles.length >= cap * 0.85) return;
     const r = tint ? tint[0] : 0.62;
     const g = tint ? tint[1] : 0.60;
     const b = tint ? tint[2] : 0.56;
+    const reserve = Math.round(cap * 0.10);
     // Fast-expanding hot propellant gas puff ejected forward along the barrel
     this._pushParticle({
       additive: false,
@@ -1147,7 +1156,7 @@ export class VFXSystem {
       r, g, b, a: 0.52,
       kind: 1, p1: 0, p2: 0, flat: 0,
       t: 0, dur: 0.56 + scale * 0.14, drag: 2.6, grav: -0.35,
-    }, 0, 24);
+    }, 0, reserve);
     // Curling dark hot barrel wisp lingering near the muzzle
     this._pushParticle({
       additive: false,
@@ -1161,8 +1170,9 @@ export class VFXSystem {
       r: r * 0.42, g: g * 0.42, b: b * 0.44, a: 0.46,
       kind: 1, p1: 0, p2: 0, flat: 0,
       t: 0, dur: 0.76 + scale * 0.18, drag: 1.5, grav: -0.25,
-    }, 0, 28);
-    // Brief forward hot muzzle embers
+    }, 0, reserve);
+    // Skip secondary micro-sparks/embers when particle pool > 65% full
+    if (this.particles.length > cap * 0.65) return;
     const emberCount = scale >= 1.2 ? 3 : 2;
     for (let i = 0; i < emberCount; i++) {
       const spd = 6.5 + Math.random() * 7.5;
@@ -1177,13 +1187,15 @@ export class VFXSystem {
         r: tint ? tint[0] : 1.0, g: tint ? tint[1] : 0.78, b: tint ? tint[2] : 0.32, a: 0.95,
         kind: 3, p1: 0, p2: 0, flat: 0,
         t: 0, dur: 0.22 + Math.random() * 0.16, drag: 2.2, grav: 11,
-      }, 0, 20);
+      }, 0, reserve);
     }
   }
 
   _spawnSparks(x, y, z, count, colorHex) {
+    // Skip secondary micro-sparks when particle pool > 65% full
+    if (this.particles.length > this.maxParticles * 0.65) return;
     _col.setHex(colorHex);
-    const budgetScale = this.particles.length > 180 ? 0.5 : 1.0;
+    const budgetScale = this.particles.length > this.maxParticles * 0.45 ? 0.5 : (this.isMobile ? 0.7 : 1.0);
     const n = Math.max(1, Math.round(count * budgetScale));
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
@@ -1199,15 +1211,15 @@ export class VFXSystem {
         r: _col.r, g: _col.g, b: _col.b, a: 1.0,
         kind: 3, p1: 0, p2: 0, flat: 0,
         t: 0, dur: 0.32 + Math.random() * 0.34, drag: 1.5, grav: 15,
-      }, 0, 12)) break;
+      }, 0, 10)) break;
     }
   }
 
   // Rising luminous rearm / repair sparks (used by Airfield reloading pads!)
   _spawnRisingSparks(x, y, z, count, colorHex) {
-    if (this.particles.length >= this.maxParticles - 30) return;
+    if (this.particles.length > this.maxParticles * 0.65) return;
     _col.setHex(colorHex);
-    const n = Math.min(count, 4);
+    const n = Math.min(count, this.isMobile ? 2 : 4);
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = 0.6 + Math.random() * 1.4;
@@ -1224,7 +1236,7 @@ export class VFXSystem {
         r: _col.r, g: _col.g, b: _col.b, a: 0.98,
         kind: 3, p1: 0, p2: 0, flat: 0,
         t: 0, dur: 0.50 + Math.random() * 0.34, drag: 0.8, grav: -0.6,
-      }, 0, 24)) break;
+      }, 0, 14)) break;
     }
   }
 
@@ -1242,8 +1254,10 @@ export class VFXSystem {
       kind: 5, p1: 0, p2: 0, flat: 0,
       t: 0, dur: 0.14, drag: 0, grav: 0,
     }, 1);
-    const budgetScale = this.particles.length > 185 ? 0.45 : 0.75;
-    const n = clamp(Math.round(count * budgetScale), 2, 12);
+    // Skip secondary micro-sparks when particle pool > 65% full so huge battles stay silky 60 FPS!
+    if (this.particles.length > this.maxParticles * 0.65) return;
+    const budgetScale = this.particles.length > this.maxParticles * 0.45 ? 0.45 : (this.isMobile ? 0.55 : 0.75);
+    const n = clamp(Math.round(count * budgetScale), 2, this.isMobile ? 6 : 12);
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = (6.5 + Math.random() * 13.5) * intensity;
@@ -1263,7 +1277,7 @@ export class VFXSystem {
         a: 1.0,
         kind: 3, p1: 0, p2: 0, flat: 0,
         t: 0, dur: 0.30 + Math.random() * 0.36, drag: 1.35, grav: 19,
-      }, 0, 14)) break;
+      }, 0, 10)) break;
     }
   }
 
@@ -1312,8 +1326,10 @@ export class VFXSystem {
 
   // Persistent billowing dark charcoal damage smoke plumes (+ flame tongues when critically damaged)
   _spawnDamageSmoke(x, y, z, scale = 1.0, fire = false) {
-    if (this.particles.length >= this.maxParticles - 45) return;
+    const cap = this.maxParticles;
+    if (this.particles.length >= cap * 0.80) return;
     const s = clamp(scale, 0.45, 3.2);
+    const smokeReserve = Math.round(cap * 0.16);
     // Rich billowing dark soot plume (1 puff per tick to avoid overdraw)
     const ox = (Math.random() - 0.5) * s * 0.5;
     const oz = (Math.random() - 0.5) * s * 0.5;
@@ -1330,7 +1346,7 @@ export class VFXSystem {
       r: 0.10, g: 0.10, b: 0.12, a: 0.72,
       kind: 1, p1: 0, p2: 0, flat: 0,
       t: 0, dur: 2.1 + Math.random() * 0.9, drag: 0.35, grav: -0.18,
-    }, 0, 45);
+    }, 0, smokeReserve);
     if (fire) {
       // Flickering fiery flame core at damage breach
       this._pushParticle({
@@ -1347,7 +1363,7 @@ export class VFXSystem {
         r: 1.0, g: 0.52, b: 0.12, a: 0.92,
         kind: 1, p1: 1, p2: 0, flat: 0,
         t: 0, dur: 0.50 + Math.random() * 0.18, drag: 0.35, grav: -0.4,
-      }, 0, 35);
+      }, 0, Math.round(cap * 0.12));
       // Occasional rising burning embers
       if (Math.random() < 0.45) {
         this._spawnRisingSparks(x, y + 0.2, z, 1, 0xff9228);
@@ -1509,7 +1525,8 @@ export class VFXSystem {
     const sparkCount = clamp(Math.round(5 + scale * 2.8), 5, 14);
     this._spawnSparks(x, y + 0.5, z, sparkCount, lightHex);
 
-    const shardCount = clamp(Math.round((isDestruction ? 4 : 2) + scale * 2.0), 2, 11);
+    const rawShardCount = clamp(Math.round((isDestruction ? 4 : 2) + scale * 2.0), 2, 11);
+    const shardCount = this.isMobile ? Math.min(rawShardCount, 5) : rawShardCount;
     for (let i = 0; i < shardCount; i++) {
       if (this.debris.length >= this.debrisCap) break;
       const a = Math.random() * Math.PI * 2;
