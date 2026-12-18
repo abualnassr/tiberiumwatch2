@@ -158,28 +158,29 @@ const WATER_FRAG = /* glsl */ `
     vec3 L = normalize(uSunDir);
     vec3 H = normalize(L + V);
 
-    // Caustic shimmer bands
-    float caustic = pow(clamp(1.0 - abs(w1 - w2) * 3.1, 0.0, 1.0), 3.0);
-    float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.4);
-    float spec = pow(max(0.0, dot(N, H)), 96.0) * 1.85 + pow(max(0.0, dot(N, H)), 18.0) * 0.24;
+    // Caustic shimmer bands & sunlit specular sparkle
+    float caustic = pow(clamp(1.0 - abs(w1 - w2) * 2.8, 0.0, 1.0), 2.4);
+    float sparkle = pow(clamp(w3 * 0.6 + w1 * 0.4, 0.0, 1.0), 5.0);
+    float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.8);
+    float spec = pow(max(0.0, dot(N, H)), 72.0) * 2.45 + pow(max(0.0, dot(N, H)), 14.0) * 0.36 + sparkle * 0.32;
 
-    vec3 shallowCol = uWaterColor * vec3(1.55, 1.85, 1.65);
-    vec3 deepCol = uWaterColor * 0.52;
-    float depthT = clamp(depth / 2.6, 0.0, 1.0);
+    vec3 shallowCol = uWaterColor * vec3(1.85, 2.25, 2.05);
+    vec3 deepCol = uWaterColor * vec3(0.68, 0.78, 0.86);
+    float depthT = clamp(depth / 2.4, 0.0, 1.0);
     vec3 col = mix(shallowCol, deepCol, depthT);
 
-    // Add caustics & sky reflection & sun glint
-    col += shallowCol * caustic * (0.42 * (1.0 - depthT * 0.55));
-    col = mix(col, uSkyHorizon * 0.95, clamp(fresnel * 0.72, 0.0, 0.78));
+    // Add luminous caustics, sky reflection & crisp solar glint
+    col += (shallowCol * 0.85 + vec3(0.18, 0.34, 0.38)) * caustic * (0.62 * (1.0 - depthT * 0.45));
+    col = mix(col, mix(uSkyHorizon, uSunColor, 0.28) * 1.08, clamp(fresnel * 0.78, 0.0, 0.82));
     col += uSunColor * spec;
 
     // Animated frothy riverbank shoreline foam
-    float shoreBand = 1.0 - smoothstep(0.04, 0.58, depth);
-    float foamWave = sin(depth * 18.0 - uTime * 3.4 + w1 * 6.0) * 0.5 + 0.5;
-    float foam = shoreBand * (0.48 + 0.52 * foamWave) * inMap;
-    col = mix(col, vec3(0.84, 0.90, 0.92), clamp(foam * 0.65, 0.0, 0.72));
+    float shoreBand = 1.0 - smoothstep(0.04, 0.72, depth);
+    float foamWave = sin(depth * 17.0 - uTime * 3.6 + w1 * 6.5) * 0.5 + 0.5;
+    float foam = shoreBand * (0.56 + 0.44 * foamWave) * inMap;
+    col = mix(col, vec3(0.92, 0.96, 0.98), clamp(foam * 0.78, 0.0, 0.84));
 
-    float alpha = clamp(0.45 + smoothstep(0.0, 0.45, depth) * 0.46 + foam * 0.25, 0.0, 0.94);
+    float alpha = clamp(0.52 + smoothstep(0.0, 0.42, depth) * 0.42 + foam * 0.26, 0.0, 0.95);
 
     // FogExp2 match
     float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
@@ -1028,8 +1029,9 @@ export class TerrainRenderer {
     this._tibHeightTex.wrapT = THREE.ClampToEdgeWrapping;
     this._tibHeightTex.needsUpdate = true;
 
-    // 3. 120x120 Segment Playable Terrain Mesh (28,800 tris — 2.25x fewer vertices, exact height sampling)
-    const geo = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, TERRAIN_SEGS, TERRAIN_SEGS);
+    // 3. Playable Terrain Mesh (96x96 on iPad/mobile = 18,432 tris; 120x120 on desktop = 28,800 tris)
+    const segs = this.sceneRenderer && this.sceneRenderer.isMobile ? 96 : TERRAIN_SEGS;
+    const geo = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, segs, segs);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position;
     const sampleTerrainHeight =
@@ -1353,7 +1355,7 @@ export class TerrainRenderer {
   _buildHorizonSkirt(map, mapSpec, basePBR, rockPBR) {
     // 10 concentric rings wrapping seamlessly from MAP_HALF (90) out to 240 (480x480)
     const RINGS = 10;
-    const SIDE_SEGS = TERRAIN_SEGS; // Exact 1:1 match with 120x120 playable terrain border vertices!
+    const SIDE_SEGS = this.sceneRenderer && this.sceneRenderer.isMobile ? 96 : TERRAIN_SEGS; // Exact 1:1 border match!
     const PERIM = SIDE_SEGS * 4;
     const OUTER_HALF = 240;
     const V = GRID_RES + 1;

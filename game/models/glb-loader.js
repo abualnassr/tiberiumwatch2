@@ -10,7 +10,7 @@ import { BUILDINGS, UNITS, getBuildingSpec } from '../core/factions.js';
 const CACHE_NAME = 'tw-v2-models-v1';
 const MODEL_SCALE_BOOST = 1.48; // V2 180x180 world scale vs V1 manifest scale
 
-const WAVE1_UNIT_RE = /(harv|rifle|militant|predator|scorpion|eng|pitbull|bike|missile|rocket)$/;
+const WAVE1_UNIT_RE = /(harv|rifle|militant|predator|scorpion|mammoth|avatar|eng|pitbull|bike|missile|rocket)$/;
 const WAVE1_BLDG_RE = /:(cyard|power|refinery|barracks|factory|outpost)$/;
 
 // Shared reusable math objects (zero per-frame GC)
@@ -618,13 +618,13 @@ function createPalette(faction, pbrTex = null) {
       envMapIntensity: 1.48,
     }),
     darkMetal: new THREE.MeshStandardMaterial({
-      color: isGdi ? (steelMap ? 0x8090a2 : 0x3b444f) : (steelMap ? 0x525d70 : 0x242a34),
-      map: steelMap,
+      color: isGdi ? 0x647282 : (steelMap ? 0x5c687c : 0x2a313d),
+      map: isGdi ? null : steelMap,
       normalMap: steelNormal,
-      normalScale: new THREE.Vector2(1.0, 1.0),
-      roughness: 0.46,
-      metalness: 0.65,
-      envMapIntensity: 1.42,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      roughness: isGdi ? 0.44 : 0.46,
+      metalness: isGdi ? 0.48 : 0.62,
+      envMapIntensity: 1.55,
     }),
     trim: new THREE.MeshStandardMaterial({
       color: isGdi ? 0xa6b2be : 0xc63242,
@@ -1501,31 +1501,51 @@ function attachUnitVariantDetails(unitType, container, palettes) {
 // ----------------------------------------------------------------------------
 // Stylized Instant SVG Fallback Portrait (shown on Frame 1 before GLB snap)
 // ----------------------------------------------------------------------------
-function buildFallbackPortraitSVG(label, faction, isBuilding) {
+function buildFallbackPortraitSVG(label, faction, isBuilding, keyHint = '') {
   const isGdi = faction !== 'nod';
-  const bg0 = isGdi ? '#2a3748' : '#35141c';
-  const bg1 = isGdi ? '#0d141d' : '#0f0a0e';
-  const accent = isGdi ? '#f2b830' : '#ff3242';
-  const hi = isGdi ? '#4cc3ff' : '#ff707c';
-  const shortText = String(label || '')
-    .replace(/^(GDI|Nod)\s+/i, '')
-    .slice(0, 11)
-    .toUpperCase();
-  const shape = isBuilding
-    ? `<polygon points="32,82 32,46 48,34 80,34 96,46 96,82" fill="${accent}" fill-opacity="0.24" stroke="${accent}" stroke-width="2.5"/>
-       <rect x="46" y="48" width="36" height="22" fill="${hi}" fill-opacity="0.22" stroke="${hi}" stroke-width="1.8"/>`
-    : `<polygon points="28,72 42,46 86,46 100,72" fill="${accent}" fill-opacity="0.24" stroke="${accent}" stroke-width="2.5"/>
-       <circle cx="64" cy="48" r="14" fill="${hi}" fill-opacity="0.25" stroke="${hi}" stroke-width="2"/>`;
+  const bg0 = isGdi ? '#2b3b52' : '#3d1520';
+  const bg1 = isGdi ? '#0c131d' : '#0f080c';
+  const accent = isGdi ? '#f4be3a' : '#ff3848';
+  const hi = isGdi ? '#58ccff' : '#ff7b86';
+  const raw = String(label || '').replace(/^(GDI|Nod)\s+/i, '');
+  const shortText = raw.slice(0, 12).toUpperCase();
+  const h = `${keyHint} ${raw}`.toLowerCase();
+
+  let icon = '';
+  if (/power|plant/.test(h)) {
+    icon = `<polygon points="70,22 44,62 62,62 56,92 84,50 66,50" fill="${accent}" fill-opacity="0.88" stroke="#fff6d6" stroke-width="1.5"/>`;
+  } else if (/refin|silo|harv/.test(h)) {
+    icon = `<polygon points="64,22 86,44 78,84 50,84 42,44" fill="#2ee87c" fill-opacity="0.30" stroke="#42ff92" stroke-width="2.5"/>
+            <polygon points="64,34 75,50 70,74 58,74 53,50" fill="#42ff92" fill-opacity="0.55"/>`;
+  } else if (/air|orca|hawk|venom|vertigo/.test(h)) {
+    icon = `<path d="M64,22 L73,48 L104,58 L73,65 L70,84 L82,90 L64,86 L46,90 L58,84 L55,65 L24,58 L55,48 Z" fill="${accent}" fill-opacity="0.34" stroke="${hi}" stroke-width="2.2"/>`;
+  } else if (/turret|tower|cannon|obelisk|sonic|aa|sam|shred/.test(h)) {
+    icon = `<circle cx="64" cy="56" r="24" fill="none" stroke="${accent}" stroke-width="2.2" stroke-dasharray="6 4"/>
+            <circle cx="64" cy="56" r="10" fill="${hi}" fill-opacity="0.35" stroke="${hi}" stroke-width="2"/>
+            <line x1="64" y1="24" x2="64" y2="88" stroke="${accent}" stroke-width="1.8"/><line x1="32" y1="56" x2="96" y2="56" stroke="${accent}" stroke-width="1.8"/>`;
+  } else if (/radar|tech|command|oper|armory|shrine|super|temple|ion/.test(h)) {
+    icon = `<circle cx="64" cy="56" r="26" fill="${hi}" fill-opacity="0.12" stroke="${hi}" stroke-width="2"/>
+            <path d="M46,70 A22,22 0 0,1 82,42" fill="none" stroke="${accent}" stroke-width="3"/>
+            <circle cx="64" cy="56" r="5" fill="${accent}"/>`;
+  } else if (isBuilding) {
+    icon = `<path d="M26,84 L26,48 L46,32 L82,32 L102,48 L102,84 Z" fill="${accent}" fill-opacity="0.22" stroke="${accent}" stroke-width="2.4"/>
+            <rect x="44" y="48" width="40" height="22" rx="2" fill="${hi}" fill-opacity="0.28" stroke="${hi}" stroke-width="1.8"/>
+            <line x1="22" y1="84" x2="106" y2="84" stroke="${hi}" stroke-width="2.4"/>`;
+  } else if (/rifle|miss|eng|gren|snip|zone|commando|milit|fanat|black|shadow/.test(h)) {
+    icon = `<path d="M64,24 L90,46 L90,64 L64,44 L38,64 L38,46 Z" fill="${accent}" fill-opacity="0.72"/>
+            <path d="M64,46 L86,66 L86,82 L64,64 L42,82 L42,66 Z" fill="${hi}" fill-opacity="0.58"/>`;
+  } else {
+    icon = `<rect x="30" y="54" width="68" height="24" rx="5" fill="${accent}" fill-opacity="0.28" stroke="${accent}" stroke-width="2.4"/>
+            <rect x="44" y="38" width="36" height="18" rx="3" fill="${hi}" fill-opacity="0.32" stroke="${hi}" stroke-width="2"/>
+            <line x1="78" y1="46" x2="106" y2="42" stroke="${accent}" stroke-width="4" stroke-linecap="round"/>`;
+  }
+
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-    <defs><radialGradient id="g" cx="50%" cy="38%" r="65%"><stop offset="0%" stop-color="${bg0}"/><stop offset="100%" stop-color="${bg1}"/></radialGradient></defs>
+    <defs><radialGradient id="g" cx="50%" cy="38%" r="68%"><stop offset="0%" stop-color="${bg0}"/><stop offset="100%" stop-color="${bg1}"/></radialGradient></defs>
     <rect width="128" height="128" fill="url(#g)"/>
-    <g stroke="rgba(255,255,255,0.06)" stroke-width="1">
-      <line x1="0" y1="24" x2="128" y2="24"/><line x1="0" y1="56" x2="128" y2="56"/><line x1="0" y1="88" x2="128" y2="88"/>
-      <line x1="32" y1="0" x2="32" y2="128"/><line x1="64" y1="0" x2="64" y2="128"/><line x1="96" y1="0" x2="96" y2="128"/>
-    </g>
-    ${shape}
-    <path d="M8,22 L8,8 L22,8 M106,8 L120,8 L120,22 M8,106 L8,120 L22,120 M106,120 L120,120 L120,106" fill="none" stroke="${accent}" stroke-width="2.5"/>
-    <text x="64" y="109" text-anchor="middle" fill="#e8eef6" font-family="monospace" font-size="11" font-weight="700" letter-spacing="1">${shortText}</text>
+    ${icon}
+    <path d="M8,22 L8,8 L22,8 M106,8 L120,8 L120,22 M8,106 L8,120 L22,120 M106,120 L120,120 L120,106" fill="none" stroke="${accent}" stroke-width="2.4" opacity="0.8"/>
+    <text x="64" y="112" text-anchor="middle" fill="#eef4fc" font-family="system-ui,sans-serif" font-size="10.5" font-weight="800" letter-spacing="0.8">${shortText}</text>
   </svg>`;
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
@@ -2611,7 +2631,11 @@ export class ModelManager {
     const tmpl = this.unitTemplates.get(node.modelKey);
     node.usingPlaceholder = !tmpl;
     node.isStealthVisual = false;
+    const isLowQuality =
+      this.isMobile ||
+      (this.sceneRenderer && typeof this.sceneRenderer.getQuality === 'function' && this.sceneRenderer.getQuality() === 'low');
     const disableShadow =
+      isLowQuality ||
       node.isInfantry ||
       (node.spec && (node.spec.armor === 'inf' || node.spec.armor === 'heavy_inf'));
 
@@ -2772,10 +2796,9 @@ export class ModelManager {
     const t = this._elapsed;
     const alpha = clamp(interpAlpha, 0, 1);
 
-    // Lazily process at most 1 queued 3D studio portrait every 4 frames on iPad/mobile (every 2 frames on desktop)
-    const portraitStride = this.isMobile ? 4 : 2;
-    if (this._portraitQueue.length > 0 && (this._frameCounter % portraitStride) === 0) {
-      this._processPortraitQueue(1);
+    // Bake up to 2 queued 3D studio portraits per frame (tiny 96x96/128x128 non-shadowed RT takes <0.5ms)
+    if (this._portraitQueue.length > 0) {
+      this._processPortraitQueue(2);
     }
 
     const selSet = this._selSet;
@@ -3537,11 +3560,21 @@ export class ModelManager {
     };
   }
 
-  _enqueuePortrait(key, faction) {
+  _enqueuePortrait(key, faction, priority = false) {
     const meta = this._resolvePortraitMeta(key, faction);
-    if (this._portraitQueuedSet.has(meta.cacheKey)) return;
+    if (this._portraitQueuedSet.has(meta.cacheKey)) {
+      if (priority) {
+        const idx = this._portraitQueue.findIndex((m) => m.cacheKey === meta.cacheKey);
+        if (idx > 0) {
+          this._portraitQueue.splice(idx, 1);
+          this._portraitQueue.unshift(meta);
+        }
+      }
+      return;
+    }
     this._portraitQueuedSet.add(meta.cacheKey);
-    this._portraitQueue.push(meta);
+    if (priority) this._portraitQueue.unshift(meta);
+    else this._portraitQueue.push(meta);
   }
 
   _processPortraitQueue(maxPerFrame = 1) {
@@ -3707,13 +3740,13 @@ export class ModelManager {
       : this.unitTemplates.has(meta.modelKey);
 
     if (isV2Proc || hasGLB) {
-      this._enqueuePortrait(meta.cacheKey, meta.faction);
+      this._enqueuePortrait(meta.cacheKey, meta.faction, true);
     }
 
-    // Immediate stylized SVG fallback so frame 1 is always razor-sharp
+    // Immediate stylized tactical icon fallback while GLB streams in
     let fb = this._portraitFallback.get(meta.cacheKey);
     if (!fb) {
-      fb = buildFallbackPortraitSVG(meta.label, meta.faction, meta.isBuilding);
+      fb = buildFallbackPortraitSVG(meta.label, meta.faction, meta.isBuilding, meta.modelKey || key);
       this._portraitFallback.set(meta.cacheKey, fb);
     }
     return fb;

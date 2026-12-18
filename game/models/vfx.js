@@ -133,26 +133,32 @@ function createSpriteBatch(cap, additive) {
           a = (core * 0.85 + halo * halo * 0.45) * vCol.a;
           col = mix(col, vec3(1.0), core * 0.55);
         } else if (k < 1.5) {
-          // 1: Turbulent FBM fireball / smoke puff
-          float n = fbm(q * 2.4 + vec2(vSeed * 3.7, -uTime * 1.4));
-          float edge = smoothstep(1.0, 0.18, r + (n - 0.5) * 0.52);
+          // 1: Volumetric soot-capped fireball / billowing battle smoke puff
+          float n = fbm(q * 2.6 + vec2(vSeed * 3.7, -uTime * 1.6));
+          float edge = smoothstep(1.0, 0.16, r + (n - 0.5) * 0.58);
           a = edge * vCol.a;
           if (vKind.y > 0.5) {
-            // Fire hot core
-            float hot = smoothstep(0.62, 0.0, r) * (0.65 + 0.35 * n);
-            col = mix(col, vec3(1.0, 0.96, 0.82), hot * 0.8);
+            // Soot-capped volumetric explosion: white-yellow heart -> fiery orange-red -> charred smoke rim
+            float heat = clamp((1.0 - r * 1.05) + (n - 0.45) * 0.55, 0.0, 1.0);
+            vec3 soot = vec3(0.09, 0.07, 0.07);
+            vec3 deepRed = col * vec3(0.85, 0.32, 0.08);
+            vec3 hotCore = vec3(1.0, 0.96, 0.78);
+            vec3 fcol = mix(soot, deepRed, smoothstep(0.12, 0.44, heat));
+            fcol = mix(fcol, col * 1.15, smoothstep(0.42, 0.72, heat));
+            fcol = mix(fcol, hotCore, smoothstep(0.72, 0.96, heat));
+            col = fcol;
           } else {
-            // Volumetric shading for smoke puffs
-            float shade = 0.72 + 0.38 * (0.5 - q.y * 0.5) + (n - 0.5) * 0.25;
+            // Volumetric top-lit battle smoke puff
+            float shade = 0.62 + 0.48 * (0.5 - q.y * 0.5) + (n - 0.5) * 0.32;
             col *= shade;
           }
         } else if (k < 2.5) {
-          // 2: Crisp expanding shockwave ring
-          float thick = max(0.04, vKind.y);
-          float ring = smoothstep(thick, 0.0, abs(r - 0.82));
-          float inner = smoothstep(0.84, 0.35, r) * 0.18 * vKind.z;
-          a = (ring + inner) * vCol.a;
-          col = mix(col, vec3(1.0), ring * 0.45);
+          // 2: Razor-thin realistic air-pressure shockwave ring (never cartoonish bullseye!)
+          float thick = clamp(vKind.y, 0.025, 0.075);
+          float ring = smoothstep(thick, 0.0, abs(r - 0.86));
+          float inner = smoothstep(0.86, 0.55, r) * 0.09 * vKind.z;
+          a = (ring * 0.78 + inner) * vCol.a;
+          col = mix(col, vec3(1.0, 0.96, 0.88), ring * 0.55);
         } else if (k < 3.5) {
           // 3: Elongated spark / tracer flare
           float d = length(vec2(q.x * 2.6, q.y));
@@ -1281,26 +1287,25 @@ export class VFXSystem {
     }
   }
 
-  // Expanding translucent shockwave ring (+ optional 3D concussion pressure dome)
+  // Subtle realistic air-pressure shockwave ring (+ translucent concussion dome on big blasts)
   _spawnShockwaveRing(x, y, z, maxRadius, colorHex, withDome = true) {
     _col.setHex(colorHex);
-    // Crisp fast ground pressure ring (high priority)
     this._pushParticle({
       additive: true,
       x, y: y + 0.12, z, vx: 0, vy: 0, vz: 0,
-      sx0: maxRadius * 0.16, sx1: maxRadius * 2.1,
-      sy0: maxRadius * 0.16, sy1: maxRadius * 2.1,
+      sx0: maxRadius * 0.25, sx1: maxRadius * 1.85,
+      sy0: maxRadius * 0.25, sy1: maxRadius * 1.85,
       rot: Math.random() * 6.28, vrot: 0, seed: Math.random() * 8,
-      r: _col.r, g: _col.g, b: _col.b, a: 0.88,
-      kind: 2, p1: 0.11, p2: 0.42, flat: 1,
-      t: 0, dur: 0.46 + maxRadius * 0.025, drag: 0, grav: 0,
+      r: _col.r, g: _col.g, b: _col.b, a: 0.42,
+      kind: 2, p1: 0.045, p2: 0.14, flat: 1,
+      t: 0, dur: 0.34 + maxRadius * 0.018, drag: 0, grav: 0,
     }, 2);
     // Translucent expanding 3D concussion dome shell for heavy blasts
-    if (withDome && maxRadius >= 3.2) {
+    if (withDome && maxRadius >= 4.2 && !this.isMobile) {
       const domeMat = new THREE.MeshBasicMaterial({
         color: colorHex,
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.26,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         side: THREE.DoubleSide,
@@ -1309,16 +1314,16 @@ export class VFXSystem {
       dome.position.set(x, Math.max(0, y - 0.25), z);
       dome.scale.setScalar(0.6);
       this.rootGroup.add(dome);
-      const targetR = maxRadius * 0.72;
+      const targetR = maxRadius * 0.68;
       this.meshEffects.push({
         mesh: dome,
         mat: domeMat,
         t: 0,
-        dur: 0.42 + maxRadius * 0.02,
+        dur: 0.36 + maxRadius * 0.016,
         onUpdate: (p, m, mt) => {
           const rad = 0.6 + Math.pow(p, 0.55) * targetR;
-          m.scale.set(rad, rad * 0.62, rad);
-          mt.opacity = Math.pow(1 - p, 1.5) * 0.42;
+          m.scale.set(rad, rad * 0.58, rad);
+          mt.opacity = Math.pow(1 - p, 1.6) * 0.26;
         },
       });
     }
@@ -1350,7 +1355,7 @@ export class VFXSystem {
     if (fire) {
       // Flickering fiery flame core at damage breach
       this._pushParticle({
-        additive: true,
+        additive: false,
         x: x + (Math.random() - 0.5) * s * 0.3,
         y: y + 0.08,
         z: z + (Math.random() - 0.5) * s * 0.3,
@@ -1375,6 +1380,10 @@ export class VFXSystem {
   // Volumetric Multi-Stage Explosions (Fire, Blue Tiberium, Sonic, Rail, Vapor)
   // --------------------------------------------------------------------------
   spawnExplosion(x, y, z, scale = 1.5, style = 'fire', opts = null) {
+    if (typeof scale === 'string') {
+      scale = scale === 'large' ? 2.4 : scale === 'small' ? 0.9 : 1.5;
+    }
+    if (!Number.isFinite(scale) || scale <= 0) scale = 1.5;
     const isDestruction = !!(opts && opts.isDestruction);
     const isBlue = style === 'blueTib';
     const isSonic = style === 'sonic' || style === 'rail';
@@ -1387,122 +1396,105 @@ export class VFXSystem {
       ? [0.22, 1.0, 0.48]
       : isSonic
       ? [0.32, 0.86, 1.0]
-      : [1.0, 0.58, 0.15];
+      : [1.0, 0.52, 0.12];
 
     const lightHex = isBlue ? 0x28e2ff : isGreen ? 0x2eff6e : isSonic ? 0x44ccff : 0xff7e28;
     const lightBoost = isDestruction ? 1.45 : 1.0;
     this._flashLight(
       x, y + scale * 0.6, z, lightHex,
       clamp(scale * 4.8 * lightBoost, 3.5, 22),
-      0.38 + scale * 0.09,
+      0.34 + scale * 0.08,
       scale * 15 + 16
     );
 
-    // 1. Blinding Core Flash (extra incandescent white-gold fireball core on vehicle & building destruction!)
+    // 1. Crisp Incandescent Detonation Flash (brief bright flash, fades fast so volumetric fireballs shine!)
     this._pushParticle({
       additive: true,
-      x, y: y + 0.35, z, vx: 0, vy: 0.55, vz: 0,
-      sx0: scale * (isDestruction ? 1.85 : 1.4),
-      sx1: scale * (isDestruction ? 5.2 : 4.2),
-      sy0: scale * (isDestruction ? 1.85 : 1.4),
-      sy1: scale * (isDestruction ? 5.2 : 4.2),
+      x, y: y + 0.45, z, vx: 0, vy: 0.5, vz: 0,
+      sx0: scale * (isDestruction ? 1.55 : 1.1),
+      sx1: scale * (isDestruction ? 4.2 : 3.1),
+      sy0: scale * (isDestruction ? 1.55 : 1.1),
+      sy1: scale * (isDestruction ? 4.2 : 3.1),
       rot: Math.random() * 6.28, vrot: 0, seed: Math.random() * 10,
       r: isDestruction && !isBlue && !isSonic ? 1.0 : mainCol[0],
-      g: isDestruction && !isBlue && !isSonic ? 0.88 : mainCol[1],
-      b: isDestruction && !isBlue && !isSonic ? 0.52 : mainCol[2],
-      a: 1.0,
+      g: isDestruction && !isBlue && !isSonic ? 0.90 : mainCol[1],
+      b: isDestruction && !isBlue && !isSonic ? 0.56 : mainCol[2],
+      a: 0.95,
       kind: 0, p1: 0, p2: 0, flat: 0,
-      t: 0, dur: 0.28 + scale * 0.06, drag: 0, grav: 0,
+      t: 0, dur: 0.16 + scale * 0.04, drag: 0, grav: 0,
     }, 2);
 
     if (isDestruction) {
-      // Secondary white-hot incandescent fireball heart + sharp starburst flash!
+      // Sharp starburst flash on vehicle/building destruction
       this._pushParticle({
         additive: true,
-        x, y: y + 0.55, z, vx: 0, vy: 0.9, vz: 0,
-        sx0: scale * 1.35, sx1: scale * 3.85,
-        sy0: scale * 1.35, sy1: scale * 3.85,
+        x, y: y + 0.65, z, vx: 0, vy: 0.8, vz: 0,
+        sx0: scale * 1.4, sx1: scale * 3.6,
+        sy0: scale * 1.4, sy1: scale * 3.6,
         rot: Math.random() * 6.28, vrot: 1.8, seed: Math.random() * 10,
-        r: 1.0, g: isBlue ? 0.95 : 0.78, b: isBlue ? 1.0 : 0.28, a: 1.0,
+        r: 1.0, g: isBlue ? 0.95 : 0.82, b: isBlue ? 1.0 : 0.34, a: 0.95,
         kind: 5, p1: 0, p2: 0, flat: 0,
-        t: 0, dur: 0.24 + scale * 0.04, drag: 0, grav: 0,
-      }, 2);
-      this._pushParticle({
-        additive: true,
-        x, y: y + 0.6, z, vx: 0, vy: 1.6, vz: 0,
-        sx0: scale * 1.45, sx1: scale * 4.4,
-        sy0: scale * 1.45, sy1: scale * 4.4,
-        rot: Math.random() * 6.28, vrot: 1.4, seed: Math.random() * 14,
-        r: 1.0, g: 0.72, b: 0.22, a: 0.98,
-        kind: 1, p1: 1, p2: 0, flat: 0,
-        t: 0, dur: 0.52 + scale * 0.1, drag: 1.6, grav: -1.8,
+        t: 0, dur: 0.18 + scale * 0.03, drag: 0, grav: 0,
       }, 2);
     }
 
-    // 2. Ground Shockwave Ring
-    this._pushParticle({
-      additive: true,
-      x, y: y + 0.22, z, vx: 0, vy: 0, vz: 0,
-      sx0: scale * 0.9, sx1: scale * (isBlue || isVapor || isDestruction ? 7.6 : 5.4),
-      sy0: scale * 0.9, sy1: scale * (isBlue || isVapor || isDestruction ? 7.6 : 5.4),
-      rot: Math.random() * 6.28, vrot: 0, seed: 1,
-      r: mainCol[0], g: mainCol[1], b: mainCol[2], a: 0.94,
-      kind: 2, p1: 0.14, p2: isBlue || isDestruction ? 0.55 : 0.25, flat: 1,
-      t: 0, dur: 0.48 + scale * 0.12, drag: 0, grav: 0,
-    }, 2);
-
-    if (isBlue || isGreen) {
-      // Secondary outer cyan-emerald crystalline ring
+    // 2. Subtle Thin Ground Dust/Pressure Shockwave (never an opaque orange bullseye!)
+    if (isBlue || isGreen || isSonic || isVapor || isDestruction) {
       this._pushParticle({
         additive: true,
-        x, y: y + 0.35, z, vx: 0, vy: 0, vz: 0,
-        sx0: scale * 0.6, sx1: scale * 9.2, sy0: scale * 0.6, sy1: scale * 9.2,
-        rot: 0, vrot: 0, seed: 2,
-        r: 0.22, g: 1.0, b: 0.65, a: 0.78,
-        kind: 2, p1: 0.09, p2: 0.35, flat: 1,
-        t: 0, dur: 0.72 + scale * 0.1, drag: 0, grav: 0,
+        x, y: y + 0.18, z, vx: 0, vy: 0, vz: 0,
+        sx0: scale * 0.8, sx1: scale * (isBlue || isVapor ? 6.8 : 4.6),
+        sy0: scale * 0.8, sy1: scale * (isBlue || isVapor ? 6.8 : 4.6),
+        rot: Math.random() * 6.28, vrot: 0, seed: 1,
+        r: isBlue || isGreen || isSonic ? mainCol[0] : 1.0,
+        g: isBlue || isGreen || isSonic ? mainCol[1] : 0.78,
+        b: isBlue || isGreen || isSonic ? mainCol[2] : 0.45,
+        a: isBlue || isGreen || isSonic ? 0.62 : 0.34,
+        kind: 2, p1: 0.042, p2: 0.10, flat: 1,
+        t: 0, dur: 0.34 + scale * 0.07, drag: 0, grav: 0,
       }, 2);
     }
 
-    // 3. Multi-Stage Turbulent Fireball Bursts
-    const puffs = clamp(Math.round((isDestruction ? 5 : 3) + scale * (isDestruction ? 2.1 : 1.7)), 3, 12);
+    // 3. True Alpha-Blended Volumetric Soot-Capped Fireball Plumes (cinematic C&C 3 fire!)
+    const useAdditiveFire = isBlue || isGreen || isSonic;
+    const puffs = clamp(Math.round((isDestruction ? 6 : 4) + scale * (isDestruction ? 2.0 : 1.5)), 3, this.isMobile ? 7 : 12);
     for (let i = 0; i < puffs; i++) {
       const a = Math.random() * Math.PI * 2;
-      const spd = (1.2 + Math.random() * 4.0) * Math.sqrt(scale);
-      const hotCore = isDestruction && i < 2;
+      const spd = (0.9 + Math.random() * 3.4) * Math.sqrt(scale);
+      const hotCore = i < 2;
       this._pushParticle({
-        additive: true,
-        x: x + Math.cos(a) * scale * 0.3,
-        y: y + Math.random() * scale * 0.5,
-        z: z + Math.sin(a) * scale * 0.3,
+        additive: useAdditiveFire,
+        x: x + Math.cos(a) * scale * 0.38,
+        y: y + 0.25 + Math.random() * scale * 0.65,
+        z: z + Math.sin(a) * scale * 0.38,
         vx: Math.cos(a) * spd,
-        vy: (1.6 + Math.random() * (isDestruction ? 4.2 : 3.2)) * Math.sqrt(scale),
+        vy: (2.2 + Math.random() * (isDestruction ? 4.8 : 3.4)) * Math.sqrt(scale),
         vz: Math.sin(a) * spd,
-        sx0: scale * (hotCore ? 1.15 : 0.9),
-        sx1: scale * (hotCore ? 3.4 : 2.6 + Math.random() * 1.4),
-        sy0: scale * (hotCore ? 1.15 : 0.9),
-        sy1: scale * (hotCore ? 3.4 : 2.6 + Math.random() * 1.4),
-        rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 2.5,
+        sx0: scale * (hotCore ? 1.25 : 0.95),
+        sx1: scale * (hotCore ? 3.8 : 2.9 + Math.random() * 1.4),
+        sy0: scale * (hotCore ? 1.25 : 0.95),
+        sy1: scale * (hotCore ? 3.8 : 2.9 + Math.random() * 1.4),
+        rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 2.2,
         seed: Math.random() * 14,
-        r: hotCore ? 1.0 : mainCol[0],
-        g: hotCore ? 0.8 : mainCol[1],
-        b: hotCore ? 0.32 : mainCol[2],
-        a: hotCore ? 0.98 : 0.92,
+        r: hotCore && !useAdditiveFire ? 1.0 : mainCol[0],
+        g: hotCore && !useAdditiveFire ? 0.68 : mainCol[1],
+        b: hotCore && !useAdditiveFire ? 0.20 : mainCol[2],
+        a: 0.96,
         kind: 1, p1: 1, p2: 0, flat: 0,
-        t: 0, dur: 0.46 + Math.random() * 0.36 + scale * 0.08, drag: 2.0, grav: -1.5,
+        t: 0, dur: 0.52 + Math.random() * 0.38 + scale * 0.08, drag: 2.1, grav: -1.6,
       }, 1);
     }
 
     // 4. Billowing Dark Battle Smoke Column
     if (!isSonic) {
-      const smokes = clamp(Math.round((isDestruction ? 4 : 2) + scale * 1.5), 2, 8);
+      const smokes = clamp(Math.round((isDestruction ? 5 : 3) + scale * 1.6), 3, this.isMobile ? 5 : 9);
       for (let i = 0; i < smokes; i++) {
         const a = Math.random() * Math.PI * 2;
-        const spd = (0.8 + Math.random() * 2.2) * Math.sqrt(scale);
+        const spd = (0.7 + Math.random() * 2.0) * Math.sqrt(scale);
         if (!this._pushParticle({
           additive: false,
-          x: x + Math.cos(a) * scale * 0.38,
-          y: y + 0.45 + Math.random() * scale * 0.55,
+          x: x + Math.cos(a) * scale * 0.42,
+          y: y + 0.55 + Math.random() * scale * 0.65,
           z: z + Math.sin(a) * scale * 0.38,
           vx: Math.cos(a) * spd,
           vy: (2.0 + Math.random() * 2.8) * Math.sqrt(scale),

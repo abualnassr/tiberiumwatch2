@@ -524,21 +524,23 @@ export class AudioEngine {
       const sr = ctx.sampleRate;
       let sharedReverbIn = null;
       if (IS_TOUCH_DEVICE) {
+        const slapHp = this._createFilter(null, 'highpass', 38, 0.7);
         const slapDelay = ctx.createDelay(0.25);
-        slapDelay.delayTime.value = 0.075;
+        slapDelay.delayTime.value = 0.072;
         const slapLp = this._createFilter(null, 'lowpass', 1800, 0.7);
         const slapFeedback = ctx.createGain();
-        slapFeedback.gain.value = 0.18;
+        slapFeedback.gain.value = 0.14;
         const slapOut = ctx.createGain();
-        slapOut.gain.value = 0.95;
+        slapOut.gain.value = 0.85;
 
+        slapHp.connect(slapDelay);
         slapDelay.connect(slapLp);
         slapLp.connect(slapFeedback);
-        slapFeedback.connect(slapDelay);
+        slapFeedback.connect(slapHp);
         slapLp.connect(slapOut);
         slapOut.connect(masterGlue);
 
-        sharedReverbIn = slapDelay;
+        sharedReverbIn = slapHp;
       } else {
         const sharedIR = this._buildReverbImpulse(sr, 0.95, 0.30, 0.24, true);
         const sharedConv = ctx.createConvolver();
@@ -550,19 +552,36 @@ export class AudioEngine {
         sharedReverbIn = sharedConv;
       }
 
+      // Pre-allocated 7-bucket StereoPanner banks (ZERO per-shot StereoPannerNode allocations or leaks!)
+      this._pannerBanks = new Map();
+      const buildBank = (bus) => {
+        if (!ctx.createStereoPanner) return null;
+        const pans = [-0.9, -0.6, -0.3, 0, 0.3, 0.6, 0.9];
+        const arr = pans.map((pv) => {
+          const p = ctx.createStereoPanner();
+          p.pan.value = pv;
+          p.connect(bus);
+          return p;
+        });
+        this._pannerBanks.set(bus, arr);
+        return arr;
+      };
+      buildBank(this.sfxBus);
+      buildBank(this.voiceBus);
+
       // Per-channel volume-tracked send trims feeding the single shared spatial bus
       this.reverbGain = ctx.createGain();
-      this.reverbGain.gain.value = this.volumes.sfx * 0.28;
+      this.reverbGain.gain.value = this.volumes.sfx * 0.26;
       this.reverbGain.connect(sharedReverbIn);
       this.reverbNode = this.reverbGain;
 
       this.musicReverbGain = ctx.createGain();
-      this.musicReverbGain.gain.value = this.volumes.music * 0.24;
+      this.musicReverbGain.gain.value = this.volumes.music * 0.22;
       this.musicReverbGain.connect(sharedReverbIn);
       this.musicReverbNode = this.musicReverbGain;
 
       this.voiceReverbGain = ctx.createGain();
-      this.voiceReverbGain.gain.value = this.volumes.voice * 0.20;
+      this.voiceReverbGain.gain.value = this.volumes.voice * 0.18;
       this.voiceReverbGain.connect(sharedReverbIn);
       this.voiceReverbNode = this.voiceReverbGain;
 
@@ -571,6 +590,20 @@ export class AudioEngine {
 
       // Start continuous warm analog Recon pad/drone
       this._startReconDrone();
+
+      // Suspend/resume cleanly when tab/iPad app is backgrounded so audio never sticks or jitters
+      if (typeof document !== 'undefined' && !this._visBound) {
+        this._visBound = true;
+        this._onVisibility = () => {
+          if (!this.ctx) return;
+          if (document.hidden) {
+            this.ctx.suspend().catch(() => {});
+          } else if (!this.muted && !this.paused) {
+            this.ctx.resume().catch(() => {});
+          }
+        };
+        document.addEventListener('visibilitychange', this._onVisibility);
+      }
 
       this._primeWebKitAudio(ctx);
       if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
@@ -836,6 +869,10 @@ export class AudioEngine {
 
   dispose() {
     this._unbindGestureUnlock();
+    if (this._onVisibility && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._onVisibility);
+      this._onVisibility = null;
+    }
     for (let i = 0; i < this._unsubs.length; i++) {
       try {
         this._unsubs[i]();
@@ -884,11 +921,11 @@ export class AudioEngine {
   }
 
   _createPanner(dest, panVal = 0) {
-    if (!this.ctx.createStereoPanner || Math.abs(panVal) < 0.01) return dest;
-    const p = this.ctx.createStereoPanner();
-    p.pan.value = clamp(panVal, -1, 1);
-    p.connect(dest);
-    return p;
+    if (Math.abs(panVal) < 0.08 || !this._pannerBanks) return dest;
+    const bank = this._pannerBanks.get(dest);
+    if (!bank) return dest;
+    const idx = clamp(Math.round(((clamp(panVal, -0.9, 0.9) + 0.9) / 1.8) * (bank.length - 1)), 0, bank.length - 1);
+    return bank[idx];
   }
 
   _createShaper(dest, curve) {
@@ -904,6 +941,10 @@ export class AudioEngine {
       return this.musicReverbNode;
     }
     if (dest === this.voiceBus || dest === this.voiceGain) {
+      return this.voiceReverbNode;
+    }
+    const voiceBank = this._pannerBanks && this._pannerBanks.get(this.voiceBus);
+    if (voiceBank && voiceBank.includes(dest)) {
       return this.voiceReverbNode;
     }
     return this.reverbNode;
@@ -951,6 +992,7 @@ export class AudioEngine {
     g.gain.linearRampToValueAtTime(peak, t + atk);
     g.gain.exponentialRampToValueAtTime(0.0001, t + d);
 
+    const tempNodes = [o, g];
     let chain = o;
     // Never allow raw unfiltered sawtooth or square waves — enforce warm studio lowpass floor
     const effectiveFilterType = filterType || (type === 'sawtooth' || type === 'square' ? 'lowpass' : null);
@@ -958,6 +1000,7 @@ export class AudioEngine {
       const ws = this._createShaper(null, dist);
       chain.connect(ws);
       chain = ws;
+      tempNodes.push(ws);
     }
     if (effectiveFilterType) {
       const flt = this._createFilter(null, effectiveFilterType, filterF0, filterQ);
@@ -967,6 +1010,7 @@ export class AudioEngine {
       }
       chain.connect(flt);
       chain = flt;
+      tempNodes.push(flt);
     }
     chain.connect(g);
     g.connect(dest);
@@ -976,12 +1020,16 @@ export class AudioEngine {
       if (revTarget) {
         const rg = this._createGain(revTarget, rev);
         g.connect(rg);
+        tempNodes.push(rg);
       }
     }
 
     this._activeVoices++;
     o.onended = () => {
       this._activeVoices = Math.max(0, this._activeVoices - 1);
+      for (let i = 0; i < tempNodes.length; i++) {
+        try { tempNodes[i].disconnect(); } catch (_e) {}
+      }
     };
     o.start(t);
     o.stop(t + d + 0.035);
@@ -1016,9 +1064,11 @@ export class AudioEngine {
       flt.frequency.exponentialRampToValueAtTime(clamp(f1, 25, 18000), t + d);
     }
 
-    let lfo = null;
+    const g = this.ctx.createGain();
+    const tempNodes = [src, flt, g];
+
     if (lfoRate > 0 && lfoDepth > 0) {
-      lfo = this.ctx.createOscillator();
+      const lfo = this.ctx.createOscillator();
       const lfoG = this.ctx.createGain();
       lfo.type = 'sine';
       lfo.frequency.setValueAtTime(lfoRate, t);
@@ -1027,9 +1077,9 @@ export class AudioEngine {
       lfoG.connect(flt.frequency);
       lfo.start(t);
       lfo.stop(t + d + 0.035);
+      tempNodes.push(lfo, lfoG);
     }
 
-    const g = this.ctx.createGain();
     const peak = Math.max(0.0002, gain);
     const atk = Math.min(Math.max(0.0015, attack), d * 0.35);
     g.gain.setValueAtTime(0.0001, t);
@@ -1041,6 +1091,7 @@ export class AudioEngine {
       const ws = this._createShaper(null, dist);
       chain.connect(ws);
       chain = ws;
+      tempNodes.push(ws);
     }
     chain.connect(flt);
     flt.connect(g);
@@ -1051,12 +1102,16 @@ export class AudioEngine {
       if (revTarget) {
         const rg = this._createGain(revTarget, rev);
         g.connect(rg);
+        tempNodes.push(rg);
       }
     }
 
     this._activeVoices++;
     src.onended = () => {
       this._activeVoices = Math.max(0, this._activeVoices - 1);
+      for (let i = 0; i < tempNodes.length; i++) {
+        try { tempNodes[i].disconnect(); } catch (_e) {}
+      }
     };
     src.start(t, Math.random() * 2.2);
     src.stop(t + d + 0.035);
@@ -1436,13 +1491,20 @@ export class AudioEngine {
         ws.connect(flt);
         flt.connect(g);
         g.connect(dst);
+        let rg = null;
         if (this.reverbNode) {
-          const rg = this._createGain(this.reverbNode, 0.48);
+          rg = this._createGain(this.reverbNode, 0.48);
           g.connect(rg);
         }
 
+        const sonicNodes = [osc1, osc2, wobble, wobbleG, ws, flt, g, ...(rg ? [rg] : [])];
         this._activeVoices++;
-        osc1.onended = () => { this._activeVoices = Math.max(0, this._activeVoices - 1); };
+        osc1.onended = () => {
+          this._activeVoices = Math.max(0, this._activeVoices - 1);
+          for (let i = 0; i < sonicNodes.length; i++) {
+            try { sonicNodes[i].disconnect(); } catch (_e) {}
+          }
+        };
         osc1.start(t0);
         osc2.start(t0);
         wobble.start(t0);
@@ -2308,7 +2370,7 @@ export class AudioEngine {
   }
 
   update(dt) {
-    if (!this.ready || this.muted || this.paused || !this.ctx) return;
+    if (!this.ready || this.muted || this.paused || this._matchEnded || !this.ctx) return;
     if (this.ctx.state !== 'running') return;
     const clampedDt = clamp(dt || 0, 0, 0.1);
 
@@ -2661,13 +2723,27 @@ export class AudioEngine {
       if (st && st.teams && st.teams[st.playerTeam]) {
         this.setFaction(st.teams[st.playerTeam].faction);
       }
+      this._matchEnded = false;
       this.combatHeat = 0;
       this.combatIntensity = 0;
       this.quietTimer = 12;
+      if (this.ctx && this.musicBus) {
+        const t = this.ctx.currentTime;
+        this.musicBus.gain.setTargetAtTime(0.36, t, 0.25);
+      }
     });
 
     on('match:end', (payload) => {
       if (!payload) return;
+      this._matchEnded = true;
+      this.combatHeat = 0;
+      this.combatIntensity = 0;
+      this.quietTimer = 20;
+      if (this.ctx) {
+        const t = this.ctx.currentTime;
+        if (this.combatBus) this.combatBus.gain.setTargetAtTime(0.0001, t, 0.15);
+        if (this.musicBus) this.musicBus.gain.setTargetAtTime(0.08, t, 0.4);
+      }
       const won = payload.winnerTeam === 0;
       this.play(won ? 'victory' : 'defeat', null, null, 1.0);
       this.speak(

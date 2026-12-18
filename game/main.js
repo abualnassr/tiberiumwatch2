@@ -221,17 +221,18 @@ function boot() {
       scene.camState.tyaw += rawDt * 0.08;
     }
 
-    // Fixed-step 20 Hz simulation
+    // Fixed-step 20 Hz simulation (cap subSteps to 2 on iPad/mobile to avoid catch-up spirals)
     if (!state.paused && (state.phase === 'play' || state.phase === 'title')) {
       const simSpeed = state.phase === 'title' ? 1 : (state.speed || 1);
+      const maxSubSteps = scene.isMobile ? 2 : 4;
       accumulator += rawDt * simSpeed;
       let subSteps = 0;
-      while (accumulator >= SIM_DT && subSteps < 4) {
+      while (accumulator >= SIM_DT && subSteps < maxSubSteps) {
         sim.step(SIM_DT);
         accumulator -= SIM_DT;
         subSteps++;
       }
-      if (subSteps >= 4) accumulator = 0;
+      if (subSteps >= maxSubSteps) accumulator = 0;
     }
 
     const interpAlpha = state.paused ? 1 : Math.min(1, Math.max(0, accumulator / SIM_DT));

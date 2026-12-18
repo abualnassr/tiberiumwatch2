@@ -287,7 +287,7 @@ export class SceneRenderer {
     const poolCount = IS_TOUCH_DEVICE ? 0 : POINT_LIGHT_POOL_SIZE;
     for (let i = 0; i < poolCount; i++) {
       const light = new THREE.PointLight(0xffffff, 0, 24, 1.6);
-      light.visible = false;
+      light.visible = true; // Keep constant NUM_POINT_LIGHTS to prevent mid-combat PBR shader recompiles
       this.scene.add(light);
       this._lightPool.push({
         light,
@@ -370,12 +370,12 @@ export class SceneRenderer {
 
     this.hemiLight.color.setHex(spec.hemiSky ?? 0x89a8c9);
     this.hemiLight.groundColor.setHex(spec.hemiGround ?? 0x6b4e35);
-    this.hemiLight.intensity = spec.zoneType === 'red' ? 0.85 : 1.0;
+    this.hemiLight.intensity = spec.zoneType === 'red' ? 0.92 : 1.08;
 
-    // Opposite-side cool fill light keeps shadowed armor faces legible
+    // Opposite-side cool fill light keeps shadowed armor faces & bridge trusses legible
     this.rimLight.color.setHex(spec.hemiSky ?? 0x89a8c9);
-    this.rimLight.position.set(-this._sunDir.x * 110, 62, -this._sunDir.z * 110);
-    this.rimLight.intensity = spec.zoneType === 'red' ? 0.55 : 0.42;
+    this.rimLight.position.set(-this._sunDir.x * 110, 60, -this._sunDir.z * 110);
+    this.rimLight.intensity = spec.zoneType === 'red' ? 0.64 : 0.54;
 
     const fogHex = spec.fogColor ?? 0x262018;
     const fogDensity = spec.zoneType === 'red' ? 0.0029 : spec.zoneType === 'blue' ? 0.0019 : 0.0022;
@@ -463,6 +463,10 @@ export class SceneRenderer {
   flashLight(x, y, z, colorHex = 0xffaa44, intensity = 7.0, duration = 0.38, distance = 24) {
     const poolLimit = Math.min(this._lightPool.length, this._maxPointLights ?? this._lightPool.length);
     if (poolLimit <= 0) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+    const safeIntensity = Number.isFinite(intensity) ? Math.max(0, intensity) : 7.0;
+    const safeDuration = Number.isFinite(duration) ? Math.max(0.05, duration) : 0.38;
+    const safeDistance = Number.isFinite(distance) ? Math.max(1, distance) : 24;
 
     let slot = null;
     let lowestScore = Infinity;
@@ -484,13 +488,12 @@ export class SceneRenderer {
     if (!slot) return;
     slot.active = true;
     slot.age = 0;
-    slot.duration = Math.max(0.05, duration);
-    slot.peakIntensity = intensity;
+    slot.duration = safeDuration;
+    slot.peakIntensity = safeIntensity;
     slot.light.color.setHex(colorHex);
     slot.light.position.set(x, y, z);
-    slot.light.distance = distance;
-    slot.light.intensity = intensity;
-    slot.light.visible = true;
+    slot.light.distance = safeDistance;
+    slot.light.intensity = safeIntensity;
   }
 
   /**
@@ -659,12 +662,11 @@ export class SceneRenderer {
     this._shadowInterval = preset.shadowInterval || 1;
     this._maxPointLights = this.isMobile ? 0 : (preset.maxPointLights ?? POINT_LIGHT_POOL_SIZE);
 
-    // Disable any pooled lights above the new preset cap
+    // Zero any pooled lights above the new preset cap (keep visible=true to avoid shader churn)
     for (let i = this._maxPointLights; i < this._lightPool.length; i++) {
       const slot = this._lightPool[i];
       slot.active = false;
       slot.light.intensity = 0;
-      slot.light.visible = false;
     }
 
     try {
@@ -844,7 +846,6 @@ export class SceneRenderer {
       if (slot.age >= slot.duration) {
         slot.active = false;
         slot.light.intensity = 0;
-        slot.light.visible = false;
       } else {
         const t = slot.age / slot.duration;
         slot.light.intensity = slot.peakIntensity * Math.pow(1 - t, 1.75);

@@ -753,6 +753,10 @@ export class HUDController {
       this._syncCommandDeck();
     });
 
+    this.bus.on('portraits:updated', () => {
+      this._refreshPortraits();
+    });
+
     this.bus.on('match:start', () => {
       this._alerts = [];
       this._pings = [];
@@ -776,6 +780,21 @@ export class HUDController {
       this._renderDebrief();
       this._syncVisibility();
     });
+  }
+
+  _refreshPortraits() {
+    const team = this._playerTeam();
+    const faction = team?.faction || 'gdi';
+    for (const ref of this._tileMap.values()) {
+      const fresh = this._getPortraitUrl(ref.modelKey, ref.item?.name, faction);
+      if (fresh && ref.img && ref.img.src !== fresh) {
+        ref.img.src = fresh;
+      }
+    }
+    if (this.state.selection && this.state.selection.length > 0) {
+      this._lastSelStripHtml = '';
+      this._syncCommandDeck();
+    }
   }
 
   // --------------------------------------------------------------------------

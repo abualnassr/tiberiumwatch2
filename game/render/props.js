@@ -1209,19 +1209,21 @@ export class PropsRenderer {
     const bridges = state.bridges || [];
     if (bridges.length === 0) return;
 
-    const steelMat = this._makePBRMat('steel', 2.0, 0.5, {
-      color: 0xbac4ce,
-      roughness: 0.46,
-      metalness: 0.72,
-      normalScale: 1.15,
-      envMapIntensity: 1.3,
+    const steelPbr = this._getPBR('steel', 2.0, 0.5);
+    const steelMat = new THREE.MeshStandardMaterial({
+      color: 0x8695a6,
+      normalMap: steelPbr.normal,
+      normalScale: new THREE.Vector2(1.2, 1.2),
+      roughness: 0.42,
+      metalness: 0.48,
+      envMapIntensity: 1.65,
       vertexColors: true,
     });
-    const DARK_STEEL_TINT = 0x626870;
+    const DARK_STEEL_TINT = 0xa0aebc;
     const charredSteelMat = this._makePBRMat('steel', 1.5, 0.5, {
-      color: 0x3b3836,
-      roughness: 0.74,
-      metalness: 0.56,
+      color: 0x5c5854,
+      roughness: 0.72,
+      metalness: 0.46,
       normalScale: 1.2,
     });
     const concreteMat = this._makePBRMat('concrete', 1.5, 1.5, {
