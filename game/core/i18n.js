@@ -6,8 +6,8 @@ let currentLang = 'en';
 
 const DICT = {
   en: {
-    title: 'TIBERIUM WATCH',
-    subtitle: 'VERSION 2 · NEXT-GEN TACTICAL COMMAND',
+    title: 'TIBERIUM WATCH 2',
+    subtitle: 'NEXT-GEN TACTICAL COMMAND · C&C 3 RULESET',
     playSkirmish: 'LAUNCH SKIRMISH',
     quickEpic: 'EPIC CLASH (TIER 3)',
     faction: 'FACTION',
