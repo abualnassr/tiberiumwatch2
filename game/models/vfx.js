@@ -623,6 +623,10 @@ export class VFXSystem {
     const on = (evt, fn) => this._unsubs.push(this.bus.on(evt, fn));
 
     on('match:start', () => this.clearAll());
+    on('match:end', () => {
+      for (const c of this.callouts) this._releaseCalloutEl(c.el);
+      this.callouts.length = 0;
+    });
 
     on('weapon:fired', (ev) => {
       if (!ev) return;
@@ -822,6 +826,21 @@ export class VFXSystem {
       if (!ev) return;
       this.spawnExplosion(ev.x, (ev.y || 0) + 2.2, ev.z, 1.8, 'flame');
       this.spawnCallout(ev.x, (ev.y || 0) + 5.2, ev.z, 'GARRISON CLEARED', '#ff8c32');
+    });
+
+    on('unit:promoted', (ev) => {
+      const u = ev && ev.unit;
+      if (!u) return;
+      const vet = ev.vet || u.vet || 1;
+      const hex = vet >= 3 ? 0xff4c58 : vet === 2 ? 0x52e0ff : 0xffd84d;
+      const y = (u.y || 0) + 0.5;
+      this._spawnShockwaveRing(u.x, y, u.z, Math.max(3.2, (u.radius || 1.2) * 2.8), hex, false);
+      this._spawnRisingSparks(u.x, y + 0.6, u.z, 12 + vet * 4, hex);
+    });
+
+    on('meteor:strike', (ev) => {
+      if (!ev) return;
+      this._spawnMeteorStrike(ev.x ?? 0, ev.y ?? 0, ev.z ?? 0);
     });
 
     on('power:activated', (ev) => {
@@ -1595,6 +1614,7 @@ export class VFXSystem {
   _spawnIonCannonBlast(x, y, z) {
     this._addShake(2.8);
     this._flashLight(x, y + 18, z, 0x70ecff, 22, 2.2, 180);
+    this.sceneRenderer?.triggerShockwave?.(x, y + 1.5, z, 1.45);
 
     // 1. Massive blinding central orbital beam column (inner white-hot + outer cyan aura)
     const innerMat = new THREE.MeshBasicMaterial({
@@ -1679,6 +1699,7 @@ export class VFXSystem {
   _spawnNuclearMushroomCloud(x, y, z) {
     this._addShake(3.2);
     this._flashLight(x, y + 18, z, 0x80ff70, 24, 2.8, 200);
+    this.sceneRenderer?.triggerShockwave?.(x, y + 1.5, z, 1.55);
 
     // 1. Blinding thermal flash dome
     const flashMat = new THREE.MeshBasicMaterial({
@@ -1774,6 +1795,59 @@ export class VFXSystem {
 
     // 5. Lingering Radioactive Green Ground Glow (16s fallout!)
     this.nukeFallouts.push({ x, y, z, t: 0, dur: 16.0, sporeT: 0 });
+  }
+
+  _spawnMeteorStrike(x, y, z) {
+    // Blazing Blue Tiberium Meteor streaking down from upper atmosphere!
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x62f6ff,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const meteor = new THREE.Mesh(this._geo.warhead, mat);
+    meteor.scale.set(2.2, 2.8, 2.2);
+    const startX = x - 34;
+    const startY = y + 110;
+    const startZ = z - 28;
+    meteor.position.set(startX, startY, startZ);
+    meteor.lookAt(x, y, z);
+    meteor.rotateX(Math.PI * 0.5);
+    this.rootGroup.add(meteor);
+
+    let exploded = false;
+    this.meshEffects.push({
+      mesh: meteor, mat, t: 0, dur: 1.15,
+      onUpdate: (p, m, mt) => {
+        const ease = Math.pow(p, 1.55);
+        const cx = lerp(startX, x, ease);
+        const cy = lerp(startY, y + 1.0, ease);
+        const cz = lerp(startZ, z, ease);
+        m.position.set(cx, cy, cz);
+        // Blazing cyan-emerald plasma trail while streaking down
+        this._pushParticle({
+          additive: true,
+          x: cx, y: cy, z: cz,
+          vx: (Math.random() - 0.5) * 3, vy: 2.5, vz: (Math.random() - 0.5) * 3,
+          sx0: 4.5, sx1: 1.0, sy0: 4.5, sy1: 1.0,
+          rot: Math.random() * 6.28, vrot: 3, seed: p * 10,
+          r: 0.25, g: 0.95, b: 1.0, a: 0.9,
+          kind: 0, p1: 0, p2: 0, flat: 0,
+          t: 0, dur: 0.45, drag: 1.0, grav: 0,
+        }, 1);
+        if (p >= 0.96 && !exploded) {
+          exploded = true;
+          mt.opacity = 0;
+          this._addShake(1.75);
+          this._flashLight(x, y + 8, z, 0x38f4ff, 18, 1.4, 90);
+          this.sceneRenderer?.triggerShockwave?.(x, y + 1.0, z, 1.15);
+          this.spawnExplosion(x, y + 1.2, z, 3.8, 'blueTib', { isDestruction: true, heavyShockwave: true });
+          this._spawnShockwaveRing(x, y + 0.4, z, 24, 0x48f0ff, true);
+          this.spawnCallout(x, y + 7.5, z, '💎 BLUE TIBERIUM METEOR!', '#48f4ff');
+        }
+      },
+    });
   }
 
   // --------------------------------------------------------------------------

@@ -2313,11 +2313,53 @@ export class AudioEngine {
       this._evaVoiceGdi;
   }
 
+  _playRadioSquelch(opening = true, faction = this.faction) {
+    if (!this.ready || this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    if (this.volumes.voice <= 0.01) return;
+    try {
+      const ctx = this.ctx;
+      const t0 = ctx.currentTime;
+      const isNod = faction === 'nod';
+      const vScale = clamp(this.volumes.voice, 0, 1);
+
+      // Subtle military PTT radio tone blip (GDI crisp tactical chirp; Nod sinister low synth click)
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = isNod ? 'sawtooth' : 'sine';
+      const fStart = opening ? (isNod ? 920 : 1840) : (isNod ? 620 : 1320);
+      const fEnd = opening ? (isNod ? 680 : 2360) : (isNod ? 440 : 980);
+      osc.frequency.setValueAtTime(fStart, t0);
+      osc.frequency.exponentialRampToValueAtTime(fEnd, t0 + 0.042);
+
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(0.055 * vScale, t0 + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.052);
+
+      const dest = this.voiceBus || this.sfxBus || ctx.destination;
+      osc.connect(gain);
+      gain.connect(dest);
+      osc.onended = () => {
+        try { osc.disconnect(); gain.disconnect(); } catch (_e) {}
+      };
+      osc.start(t0);
+      osc.stop(t0 + 0.056);
+    } catch (_err) {}
+  }
+
+  _setVoiceDuck(active) {
+    if (!this.ctx || !this.musicGain) return;
+    try {
+      const t = this.ctx.currentTime;
+      const target = active ? this.volumes.music * 0.65 : this.volumes.music;
+      this.musicGain.gain.setTargetAtTime(Math.max(0.0001, target), t, active ? 0.06 : 0.25);
+    } catch (_err) {}
+  }
+
   speak(text, faction = this.faction, dedupKey = text, minGapSec = 4.5) {
     if (!text || this.muted || !this.voiceEnabled || this.paused) return;
     if (this.volumes.voice <= 0.01) return;
 
-    // Default OFF: players hear crisp studio EVA stingers unless they explicitly enable Browser TTS in Settings!
+    // EVA/CABAL tactical voice announcements (ON by default; toggleable in Settings)
     if (!this.evaSpeech) return;
     if (typeof speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') return;
 
@@ -2343,21 +2385,41 @@ export class AudioEngine {
       const utter = new SpeechSynthesisUtterance(String(text));
       const vScale = clamp(this.volumes.voice, 0, 1);
 
-      // Keep pitch & rate natural so selected voices sound crisp and human, never robotic
+      // Keep pitch & rate natural with faction radio identity
       if (fac === 'nod') {
         if (this._evaVoiceNod) utter.voice = this._evaVoiceNod;
-        utter.rate = 0.96;
-        utter.pitch = 0.88;
-        utter.volume = clamp(0.84 * vScale, 0, 1);
+        utter.rate = 0.94;
+        utter.pitch = 0.82;
+        utter.volume = clamp(0.88 * vScale, 0, 1);
       } else {
         if (this._evaVoiceGdi) utter.voice = this._evaVoiceGdi;
-        utter.rate = 1.04;
-        utter.pitch = 1.0;
-        utter.volume = clamp(0.82 * vScale, 0, 1);
+        utter.rate = 1.03;
+        utter.pitch = 1.04;
+        utter.volume = clamp(0.86 * vScale, 0, 1);
       }
+
+      // Opening military radio squelch + smooth music ducking (with guaranteed failsafe unduck!)
+      this._playRadioSquelch(true, fac);
+      this._setVoiceDuck(true);
+      if (this._duckFailsafe) clearTimeout(this._duckFailsafe);
+      const releaseDuck = () => {
+        if (this._duckFailsafe) {
+          clearTimeout(this._duckFailsafe);
+          this._duckFailsafe = null;
+        }
+        this._setVoiceDuck(false);
+        this._playRadioSquelch(false, fac);
+      };
+      utter.onend = releaseDuck;
+      utter.onerror = releaseDuck;
+      this._duckFailsafe = setTimeout(() => {
+        this._duckFailsafe = null;
+        this._setVoiceDuck(false);
+      }, 4500);
+
       speechSynthesis.speak(utter);
     } catch (_err) {
-      // Safely ignore speech synthesis browser restrictions
+      this._setVoiceDuck(false);
     }
   }
 
@@ -2960,6 +3022,12 @@ export class AudioEngine {
       if (!payload) return;
       const { faction, unitType, action } = payload;
       this.playBark(faction, unitType, action);
+    });
+
+    on('meteor:strike', (ev) => {
+      if (!ev) return;
+      this.play('explosionBig', ev.x ?? null, ev.z ?? null, 1.0);
+      this._boostCombat(0.35);
     });
   }
 }

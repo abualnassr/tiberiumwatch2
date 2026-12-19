@@ -3253,3 +3253,388 @@ html[dir="rtl"] .tw-touch-bar {
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================================
+ * PILLAR 3 & 5: 3-MISSION CAMPAIGN, COMMANDER DOCTRINE TREE, PHOTO MODE & TIMELINE
+ * ============================================================================ */
+
+/* Title Screen 3-Mission Campaign Strip */
+.tw-campaign-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.tw-campaign-cards {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.tw-camp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  text-align: start;
+  background: rgba(10, 18, 30, 0.78);
+  border: 1px solid rgba(76, 195, 255, 0.34);
+  color: #eaf4ff;
+  cursor: pointer;
+  transition: transform 0.14s, border-color 0.14s, box-shadow 0.14s;
+  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+}
+
+.tw-camp-card.nod {
+  border-color: rgba(255, 68, 86, 0.42);
+  background: rgba(30, 10, 14, 0.78);
+}
+
+.tw-camp-card:hover {
+  transform: translateY(-2px);
+  border-color: #ffd84d;
+  box-shadow: 0 0 16px rgba(255, 216, 77, 0.38);
+}
+
+.tw-camp-card.cleared {
+  border-color: rgba(56, 232, 130, 0.65);
+}
+
+.tw-camp-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+}
+
+.tw-camp-code {
+  color: var(--accent);
+}
+.tw-camp-card.nod .tw-camp-code {
+  color: #ff6675;
+}
+
+.tw-camp-play {
+  color: #ffd84d;
+}
+.tw-camp-done {
+  color: #38e882;
+}
+
+.tw-camp-title {
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #fff;
+  letter-spacing: 0.04em;
+}
+
+/* Top Bar Commander Doctrine Button & Pulsing Point Badge */
+.tw-doctrine-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: rgba(255, 216, 77, 0.45);
+  color: #ffe285;
+}
+
+.tw-doctrine-btn.has-points {
+  border-color: #ffd84d;
+  background: rgba(255, 216, 77, 0.18);
+  box-shadow: 0 0 12px rgba(255, 216, 77, 0.48);
+  animation: twDocPulse 1.5s ease-in-out infinite;
+}
+
+@keyframes twDocPulse {
+  0%, 100% { box-shadow: 0 0 8px rgba(255, 216, 77, 0.4); }
+  50% { box-shadow: 0 0 18px rgba(255, 216, 77, 0.85); }
+}
+
+.tw-doc-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 99px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 900;
+  color: #081018;
+  background: #ffd84d;
+}
+
+/* Commander Doctrine Tree Modal */
+.tw-doctrine-card {
+  width: min(740px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+}
+
+.tw-doc-points-pill {
+  padding: 5px 11px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  background: rgba(8, 16, 26, 0.85);
+  border: 1px solid var(--border-subtle);
+}
+
+.tw-doc-points-pill.ready {
+  color: #061018;
+  background: #ffd84d;
+  border-color: #fff;
+  box-shadow: 0 0 16px rgba(255, 216, 77, 0.55);
+}
+
+.tw-doc-xp-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tw-doc-xp-meta {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.tw-doc-xp-track {
+  height: 7px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.tw-doc-xp-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), #ffd84d);
+  box-shadow: 0 0 10px rgba(255, 216, 77, 0.6);
+  transition: width 0.25s ease;
+}
+
+.tw-doc-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+}
+
+.tw-doc-perk {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 12px;
+  text-align: start;
+  background: rgba(9, 16, 28, 0.88);
+  border: 1.5px solid var(--border-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+  transition: all 0.15s;
+  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+}
+
+.tw-doc-perk.unlockable {
+  border-color: rgba(255, 216, 77, 0.72);
+}
+
+.tw-doc-perk.unlockable:hover {
+  border-color: #ffffff;
+  background: rgba(255, 216, 77, 0.14);
+  box-shadow: 0 0 18px rgba(255, 216, 77, 0.35);
+  transform: translateY(-1px);
+}
+
+.tw-doc-perk.owned {
+  border-color: #38e882;
+  background: rgba(56, 232, 130, 0.12);
+  cursor: default;
+}
+
+.tw-doc-perk.locked {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.tw-doc-perk-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+}
+
+.tw-doc-perk-ico {
+  font-size: 16px;
+}
+
+.tw-doc-perk-tier {
+  color: var(--accent);
+}
+
+.tw-doc-perk-state {
+  margin-inline-start: auto;
+  color: #ffd84d;
+}
+.tw-doc-perk.owned .tw-doc-perk-state {
+  color: #38e882;
+}
+
+.tw-doc-perk-name {
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #fff;
+}
+
+.tw-doc-perk-desc {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-dim);
+}
+
+/* In-Game Live Campaign Mission Objectives Panel */
+.tw-campaign-box {
+  pointer-events: auto;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-inline-start: 3px solid #ffd84d;
+}
+
+.tw-camp-hud-hdr {
+  font-family: var(--font-display);
+  font-size: 9.5px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  color: #ffd84d;
+  text-transform: uppercase;
+}
+
+.tw-camp-obj-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tw-camp-obj {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: #eef6ff;
+}
+
+.tw-camp-obj.done {
+  color: #38e882;
+  text-decoration: line-through;
+  opacity: 0.85;
+}
+
+.tw-camp-chk {
+  font-family: var(--font-mono);
+  font-weight: 900;
+  color: #ffd84d;
+  flex-shrink: 0;
+}
+.tw-camp-obj.done .tw-camp-chk {
+  color: #38e882;
+}
+
+/* Cinematic Photo Mode (1-Tap Hide HUD) */
+.tw-hud.photo-mode > *:not(.tw-photo-exit) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: opacity 0.25s ease;
+}
+
+.tw-photo-exit {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  pointer-events: auto;
+  padding: 6px 14px;
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: #fff;
+  background: rgba(6, 12, 22, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.32);
+  backdrop-filter: blur(8px);
+  cursor: pointer;
+}
+.tw-photo-exit:hover {
+  border-color: var(--accent);
+  background: rgba(10, 22, 38, 0.9);
+}
+
+/* Post-Match Tactical Battle Timeline Graph */
+.tw-timeline-box {
+  margin: 8px 0 10px;
+  padding: 8px 10px;
+  background: rgba(4, 10, 18, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.tw-timeline-hdr {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--text-dim);
+  margin-bottom: 4px;
+}
+
+.tw-timeline-svg {
+  width: 100%;
+  height: 82px;
+  display: block;
+}
+
+.tw-timeline-empty {
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 12px 0;
+  text-align: center;
+}
+
+@media (max-width: 820px) {
+  .tw-campaign-cards {
+    grid-template-columns: 1fr;
+  }
+  .tw-doc-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tw-debrief-overlay,
+.tw-settings-overlay {
+  z-index: 120;
+}
+
+

@@ -2254,7 +2254,7 @@ export class ModelManager {
     // Grounded contact shadow scale (rendered via shared _shadowInstMesh — 1 draw call for all entities!)
     const shadowScale = b.radius * 2.4;
 
-    // Construction scaffolding cage (visible while constructProg < 1)
+    // Construction scaffolding cage + holographic laser scan ring (visible while constructProg < 1)
     const scafMat = b.faction === 'nod' ? this._sharedMat.scaffoldNod : this._sharedMat.scaffoldGdi;
     const scaffold = new THREE.Mesh(
       new THREE.BoxGeometry(b.radius * 1.75, Math.max(2.6, b.radius * 1.15), b.radius * 1.75, 2, 2, 2),
@@ -2265,6 +2265,65 @@ export class ModelManager {
     scaffold.receiveShadow = false;
     scaffold.visible = b.constructProg < 1;
     root.add(scaffold);
+
+    const scanRingMat = new THREE.MeshBasicMaterial({
+      color: b.faction === 'nod' ? 0xff4658 : 0x52dcff,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const scanRing = new THREE.Mesh(new THREE.RingGeometry(b.radius * 0.92, b.radius * 1.12, 24), scanRingMat);
+    scanRing.rotation.x = -Math.PI / 2;
+    scanRing.position.y = 0.4;
+    scanRing.visible = b.constructProg < 1;
+    root.add(scanRing);
+
+    // Volumetric tactical perimeter spotlight cone on ConYard & base defense towers (HDR bloom showcase!)
+    let spotlight = null;
+    if (b.type === 'cyard' || b.type === 'def_antiinf' || b.type === 'def_antiveh' || b.type === 'def_aa' || b.type === 'def_heavy') {
+      const spotPivot = new THREE.Group();
+      spotPivot.position.set(0, b.type === 'cyard' ? 4.4 : 3.2, 0);
+      const coneLen = b.type === 'cyard' ? 11.5 : 8.5;
+      const coneRad = b.type === 'cyard' ? 2.6 : 1.9;
+      const spotGeo = new THREE.ConeGeometry(coneRad, coneLen, 14, 1, true);
+      spotGeo.translate(0, -coneLen * 0.5, 0);
+      spotGeo.rotateX(Math.PI * 0.34);
+      const spotMat = new THREE.MeshBasicMaterial({
+        color: b.faction === 'nod' ? 0xff4c58 : 0x7ce2ff,
+        transparent: true,
+        opacity: 0.11,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const coneMesh = new THREE.Mesh(spotGeo, spotMat);
+      spotPivot.add(coneMesh);
+      spotPivot.visible = b.constructProg >= 1;
+      root.add(spotPivot);
+      spotlight = { pivot: spotPivot, mat: spotMat, speed: b.type === 'cyard' ? 0.55 : 0.85 };
+    }
+
+    // Superweapon orbital core charge column (grows & pulses brighter as charge approaches 100%)
+    let superBeam = null;
+    if (b.type === 'superweapon') {
+      const sbGeo = new THREE.CylinderGeometry(0.45, 1.35, 16, 12, 1, true);
+      sbGeo.translate(0, 8, 0);
+      const sbMat = new THREE.MeshBasicMaterial({
+        color: b.faction === 'nod' ? 0x52ff6e : 0x48dcff,
+        transparent: true,
+        opacity: 0.0,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const sbMesh = new THREE.Mesh(sbGeo, sbMat);
+      sbMesh.position.y = 2.6;
+      sbMesh.visible = false;
+      root.add(sbMesh);
+      superBeam = { mesh: sbMesh, mat: sbMat };
+    }
 
     // Obelisk / Sonic Emitter apex charging glow orb
     let chargeOrb = null;
@@ -2307,6 +2366,9 @@ export class ModelManager {
       bodyHolder,
       shadowScale,
       scaffold,
+      scanRing,
+      spotlight,
+      superBeam,
       chargeOrb,
       powerOffSpr,
       overlay,
@@ -2877,7 +2939,7 @@ export class ModelManager {
         this._writeFlatInstanceMatrix(this._shadowInstMesh, shadowCount++, b.x, (b.y || 0) + 0.04, b.z, node.shadowScale);
       }
 
-      // Construction unfold animation (0 -> 1)
+      // Construction unfold animation (0 -> 1) + glowing holographic laser scan ring
       const prog = clamp(b.constructProg ?? 1, 0, 1);
       if (prog < 1) {
         const sy = lerp(0.14, 1.0, prog);
@@ -2886,9 +2948,16 @@ export class ModelManager {
         node.scaffold.visible = true;
         node.scaffold.scale.y = lerp(0.3, 1.05, prog);
         node.scaffold.rotation.y = Math.sin(t * 1.2) * 0.04;
+        if (node.scanRing) {
+          node.scanRing.visible = true;
+          const scanWave = 0.5 + 0.5 * Math.sin(t * 5.2 + b.id);
+          node.scanRing.position.y = 0.35 + scanWave * Math.max(2.2, node.visualHeight * 0.95);
+          node.scanRing.rotation.z = t * 2.4;
+          node.scanRing.material.opacity = 0.55 + 0.35 * Math.sin(t * 12 + b.id);
+        }
         node.weldTimer -= safeDt;
         if (node.weldTimer <= 0 && this.bus) {
-          node.weldTimer = 0.22 + Math.random() * 0.25;
+          node.weldTimer = 0.18 + Math.random() * 0.22;
           const a = Math.random() * Math.PI * 2;
           const r = b.radius * 0.65;
           this.bus.emit('vfx:spark', {
@@ -2896,12 +2965,14 @@ export class ModelManager {
             y: b.y + 0.6 + prog * node.visualHeight * 0.75,
             z: b.z + Math.sin(a) * r,
             color: b.faction === 'nod' ? 0xff4252 : 0x58d8ff,
+            rising: true,
           });
         }
       } else {
         node.bodyHolder.scale.set(1, 1, 1);
         node.bodyHolder.position.y = 0;
         node.scaffold.visible = false;
+        if (node.scanRing) node.scanRing.visible = false;
       }
 
       // Power status dimming & offline indicator
@@ -2914,6 +2985,35 @@ export class ModelManager {
           const pScale = 1.45 + Math.sin(t * 6.5 + b.id) * 0.2;
           node.powerOffSpr.position.y = node.visualHeight + 0.35;
           node.powerOffSpr.scale.set(pScale, pScale, 1);
+        }
+      }
+
+      // Volumetric sweeping tactical perimeter spotlight (active when built & powered)
+      if (node.spotlight) {
+        const spotActive = prog >= 1 && !lowPower;
+        node.spotlight.pivot.visible = spotActive;
+        if (spotActive) {
+          if (b.type !== 'cyard' && Number.isFinite(b.turretYaw)) {
+            node.spotlight.pivot.rotation.y = angDiff(b.turretYaw, b.yaw || 0);
+          } else {
+            node.spotlight.pivot.rotation.y = Math.sin(t * node.spotlight.speed + b.id * 1.7) * 1.35 + (t * 0.22);
+          }
+          node.spotlight.mat.opacity = 0.045 + 0.015 * Math.sin(t * 3.1 + b.id);
+        }
+      }
+
+      // Superweapon orbital charging energy column
+      if (node.superBeam && team?.superweapon) {
+        const sw = team.superweapon;
+        const chargeFrac = clamp((sw.charge || 0) / Math.max(1, sw.maxCharge || 180), 0, 1);
+        const showBeam = prog >= 1 && !lowPower && (chargeFrac > 0.15 || sw.ready);
+        node.superBeam.mesh.visible = showBeam;
+        if (showBeam) {
+          const pulse = 0.78 + 0.28 * Math.sin(t * (sw.ready ? 10.5 : 3.0 + chargeFrac * 5.0));
+          const radScale = sw.ready ? 1.25 * pulse : 0.45 + chargeFrac * 0.75;
+          node.superBeam.mesh.scale.set(radScale, sw.ready ? 1.55 : 0.35 + chargeFrac * 1.1, radScale);
+          node.superBeam.mesh.rotation.y = t * (sw.ready ? 3.2 : 1.1);
+          node.superBeam.mat.opacity = sw.ready ? 0.42 * pulse : (0.06 + chargeFrac * 0.24) * pulse;
         }
       }
 
@@ -3294,7 +3394,7 @@ export class ModelManager {
         // Crisp, grounded tank/vehicle chassis recoil kickback along actual firing direction (never lifting tracks!)
         const clampedRecoil = clamp(recoil, 0, 1);
         const kickYaw = clampedRecoil > 0.02 && node.recoilYaw != null ? node.recoilYaw : iyaw;
-        const kickMag = clampedRecoil * (isHeavyTank ? 0.18 : 0.12);
+        const kickMag = clampedRecoil * (isHeavyTank ? 0.25 : 0.14);
         node.tiltGroup.position.set(
           -Math.sin(kickYaw) * kickMag,
           (iy - baseTerrainY) + jumpAlt + strideBob,
@@ -3325,9 +3425,9 @@ export class ModelManager {
           _qTarget.copy(_qYaw);
         }
 
-        // Apply subtle grounded firing pitch recoil (<= 0.05) & walker stride sway
+        // Apply subtle grounded firing pitch recoil & walker stride sway
         if (clampedRecoil > 0.01 || Math.abs(strideSway) > 0.001) {
-          const pitchKick = -clampedRecoil * (isHeavyTank ? 0.05 : 0.035);
+          const pitchKick = -clampedRecoil * (isHeavyTank ? 0.068 : 0.042);
           _euler.set(pitchKick, 0, strideSway, 'YXZ');
           _qSlope.setFromEuler(_euler);
           _qTarget.multiply(_qSlope);

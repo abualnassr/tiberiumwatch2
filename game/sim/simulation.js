@@ -20,9 +20,11 @@ import {
   UNITS,
   UPGRADES,
   POWERS,
+  DOCTRINES,
   getBuildingSpec,
   getFactionPowers,
 } from '../core/factions.js';
+import { getCampaignMission, markCampaignCompleted } from '../core/campaign.js';
 import {
   createTeamState,
   createBuildingEntity,
@@ -53,14 +55,15 @@ export class Simulation {
   // --------------------------------------------------------------------------
   initMatch(opts = {}) {
     const s = this.state;
-    const mapId = opts.mapId ?? s.mapId ?? 'dustbowl';
-    const playerFaction = opts.playerFaction ?? s.teams[0]?.faction ?? 'gdi';
-    const enemyFaction = opts.enemyFaction ?? (playerFaction === 'gdi' ? 'nod' : 'gdi');
-    const difficulty = opts.difficulty ?? s.teams[1]?.difficulty ?? 'normal';
+    const mission = opts.campaignId ? getCampaignMission(opts.campaignId) : null;
+    const mapId = mission?.mapId ?? opts.mapId ?? s.mapId ?? 'dustbowl';
+    const playerFaction = mission?.faction ?? opts.playerFaction ?? s.teams[0]?.faction ?? 'gdi';
+    const enemyFaction = mission?.enemyFaction ?? opts.enemyFaction ?? (playerFaction === 'gdi' ? 'nod' : 'gdi');
+    const difficulty = mission?.difficulty ?? opts.difficulty ?? s.teams[1]?.difficulty ?? 'normal';
     const aiStyle = opts.aiStyle ?? s.teams[1]?.aiStyle ?? 'balanced';
     const seed = opts.seed ?? s.seed ?? 1337;
     const fogEnabled = opts.fogEnabled ?? s.fogEnabled ?? true;
-    const preset = opts.preset ?? s.preset ?? 'classic';
+    const preset = mission?.preset ?? opts.preset ?? s.preset ?? 'classic';
 
     s.tick = 0;
     s.time = 0;
@@ -86,12 +89,31 @@ export class Simulation {
     s.projectiles = [];
     s.strikes = [];
     s.scans = [];
+    s.falloutZones = [];
     s.foxholes = [];
     s.selection = [];
     s.controlGroups = {};
     s.placingBuilding = null;
     s.commandMode = null;
     s.alerts = [];
+    s.meteorTimer = mission?.firstMeteorTime ?? 82;
+    s.meteorCount = 0;
+    s.telemetry = { nextSample: 0, samples: [] };
+    s.campaign = mission
+      ? {
+          id: mission.id,
+          number: mission.number,
+          code: mission.code,
+          title: mission.title,
+          briefing: mission.briefing,
+          objectives: mission.objectives.map((o) => ({
+            id: o.id,
+            label: o.label,
+            done: false,
+          })),
+        }
+      : null;
+
     this._evaCooldowns.clear();
     this._fogTick = 0;
     this._lastGlobalFlankPopup = -99;
@@ -143,12 +165,49 @@ export class Simulation {
       this._spawnStartingBase(teamId, preset);
     }
 
+    // Apply scripted Campaign mission starting forces, credits & weather
+    if (mission) {
+      if (mission.startingCredits) {
+        s.teams[0].credits = mission.startingCredits;
+        s.teams[0].creditsDisplay = mission.startingCredits;
+      }
+      const pStart = map.spec.starts[0];
+      const eStart = map.spec.starts[1];
+      if (Array.isArray(mission.startingUnits) && pStart) {
+        for (let i = 0; i < mission.startingUnits.length; i++) {
+          const ang = (i / mission.startingUnits.length) * Math.PI * 2;
+          const spot = map.findFreeSpot(pStart.x + Math.cos(ang) * 14, pStart.z + Math.sin(ang) * 14, 1.8, s.units);
+          this._spawnUnitDirect(0, mission.startingUnits[i], spot.x, spot.z, pStart.yaw || 0);
+        }
+      }
+      if (Array.isArray(mission.enemyBonusBuildings) && eStart) {
+        for (let i = 0; i < mission.enemyBonusBuildings.length; i++) {
+          const bType = mission.enemyBonusBuildings[i];
+          if (s.buildings.some((b) => !b.dead && b.team === 1 && b.type === bType)) continue;
+          const ang = i * 1.45 + 0.6;
+          const bx = clamp(eStart.x + Math.cos(ang) * 14, -MAP_HALF + 10, MAP_HALF - 10);
+          const bz = clamp(eStart.z + Math.sin(ang) * 14, -MAP_HALF + 10, MAP_HALF - 10);
+          this._spawnBuildingDirect(1, bType, bx, bz, eStart.yaw || 0, true);
+        }
+      }
+      if (Array.isArray(mission.enemyStartingUnits) && eStart) {
+        for (let i = 0; i < mission.enemyStartingUnits.length; i++) {
+          const ang = (i / mission.enemyStartingUnits.length) * Math.PI * 2;
+          const spot = map.findFreeSpot(eStart.x + Math.cos(ang) * 14, eStart.z + Math.sin(ang) * 14, 1.8, s.units);
+          this._spawnUnitDirect(1, mission.enemyStartingUnits[i], spot.x, spot.z, eStart.yaw || 0);
+        }
+      }
+      if (mission.id === 'm2_emerald_storm') {
+        s.ionStorm = { active: true, intensity: 0.7, timer: 32, duration: 32, boltCd: 1.5 };
+      }
+    }
+
     this._recalcTeamStats();
     this._updateFogAndStealth();
 
     this.bus.emit('match:start', { state: s });
     this._emitEva(s.playerTeam, 'evaOnline', {
-      text: t('evaOnline', 'Battlefield control established.'),
+      text: mission ? mission.evaIntro : t('evaOnline', 'Battlefield control established.'),
       sound: 'eva_online',
       voice: 'online',
       color: FACTION_THEME[playerFaction].primary,
@@ -422,8 +481,12 @@ export class Simulation {
     this._recalcTeamStats();
     this._updateTeamTimers(dt);
 
-    // 2b) Dynamic Ion Storm Weather Cycle (lightning strikes + Tiberium surge)
+    // 2b) Dynamic Ion Storm Weather Cycle & Blue Tiberium Meteor Events + Campaign Objectives + Telemetry
     this._updateIonStorm(dt);
+    if (!isTitleDemo) {
+      this._updateMapEvents(dt);
+      this._sampleTelemetry();
+    }
 
     // 3) Tiberium regrowth & toxicity (surges +100% during Ion Storms!)
     this._updateTiberium(s.ionStorm?.active ? dt * 2.0 : dt);
@@ -472,6 +535,231 @@ export class Simulation {
     }
   }
 
+  _updateMapEvents(dt) {
+    const s = this.state;
+    // 1. Dynamic Blue Tiberium Meteor Strikes (contested high-value crystal hotspots!)
+    if (s.phase === 'play' && s.tiberiumFields && s.tiberiumFields.length > 0) {
+      s.meteorTimer = (s.meteorTimer ?? 85) - dt;
+      if (s.meteorTimer <= 0) {
+        s.meteorTimer = 95 + Math.random() * 25;
+        this._spawnTiberiumMeteor();
+      }
+    }
+
+    // 2. Scripted Campaign Mission Live Objectives & Rewards
+    if (s.phase === 'play' && s.campaign) {
+      this._updateCampaignObjectives();
+    }
+  }
+
+  _spawnTiberiumMeteor() {
+    const s = this.state;
+    const blueFields = s.tiberiumFields.filter((f) => f.blue);
+    const pool = blueFields.length > 0 ? blueFields : s.tiberiumFields;
+    if (pool.length === 0) return;
+    const targetField = pool[Math.floor(Math.random() * pool.length)];
+    const mx = targetField.x + (Math.random() - 0.5) * 6;
+    const mz = targetField.z + (Math.random() - 0.5) * 6;
+    const my = s.map?.heightAt ? s.map.heightAt(mx, mz) : 0;
+
+    // Replenish & supercharge field with rich Blue Tiberium crystals!
+    targetField.blue = true;
+    for (let i = 0; i < targetField.crystals.length; i++) {
+      const c = targetField.crystals[i];
+      c.maxAmount = Math.max(c.maxAmount || 360, 460);
+      c.amount = c.maxAmount;
+    }
+    s.meteorCount = (s.meteorCount || 0) + 1;
+
+    if (this.bus) {
+      this.bus.emit('meteor:strike', { x: mx, y: my, z: mz });
+      this.bus.emit('scar:decal', { kind: 'crater', x: mx, z: mz, radius: 7.5, yaw: Math.random() * Math.PI * 2 });
+      this.bus.emit('ui:ping', { team: s.playerTeam, x: mx, z: mz, color: '#48f4ff' });
+      this.bus.emit('eva:alert', {
+        team: s.playerTeam,
+        text: 'Blue Tiberium meteor impact! Rich crystals detected.',
+        x: mx,
+        z: mz,
+        color: '#48f4ff',
+        sound: 'eva_alert',
+      });
+    }
+  }
+
+  _updateCampaignObjectives() {
+    const s = this.state;
+    const mission = getCampaignMission(s.campaign.id);
+    if (!mission) return;
+
+    let allDone = true;
+    for (let i = 0; i < mission.objectives.length; i++) {
+      const def = mission.objectives[i];
+      const live = s.campaign.objectives[i];
+      if (!live) continue;
+      if (!live.done && typeof def.check === 'function' && def.check(s)) {
+        live.done = true;
+        this._emitEva(s.playerTeam, `camp_obj_${def.id}`, {
+          text: def.rewardText || `Objective complete: ${def.label}`,
+          sound: 'upgrade_complete',
+          color: '#38e882',
+        });
+        // Grant scripted mid-mission reinforcements / credits / XP / superweapon boost!
+        const pTeam = s.teams[s.playerTeam];
+        if (def.rewardCredits && pTeam) pTeam.credits += def.rewardCredits;
+        if (def.rewardXp && pTeam) this.grantCommandXp(s.playerTeam, def.rewardXp);
+        if (def.rewardSuperBoost && pTeam?.superweapon) {
+          pTeam.superweapon.charge = Math.min(
+            pTeam.superweapon.maxCharge,
+            (pTeam.superweapon.charge || 0) + pTeam.superweapon.maxCharge * def.rewardSuperBoost
+          );
+        }
+        if (Array.isArray(def.rewardUnits)) {
+          const cy = s.buildings.find((b) => !b.dead && b.team === s.playerTeam && b.type === 'cyard') || s.buildings.find((b) => !b.dead && b.team === s.playerTeam);
+          const rx = cy ? cy.x : (s.map?.spec?.starts?.[0]?.x || -58);
+          const rz = cy ? cy.z : (s.map?.spec?.starts?.[0]?.z || 58);
+          for (let k = 0; k < def.rewardUnits.length; k++) {
+            const spot = s.map.findFreeSpot(rx + (k - 0.5) * 4.5, rz - 9, 1.8, s.units);
+            const u = this._spawnUnitDirect(s.playerTeam, def.rewardUnits[k], spot.x, spot.z, 0);
+            if (u) u.vet = 1;
+          }
+        }
+      }
+      if (!live.done) allDone = false;
+    }
+
+    if (allDone && s.phase === 'play') {
+      s.phase = 'victory';
+      s.winnerTeam = s.playerTeam;
+      markCampaignCompleted(mission.id);
+      this._emitEva(s.playerTeam, 'camp_victory', {
+        text: `Mission accomplished: ${mission.title}!`,
+        sound: 'eva_victory',
+        color: '#38e882',
+      });
+      this.bus.emit('match:end', { winner: s.playerTeam, campaignId: mission.id });
+    }
+  }
+
+  _sampleTelemetry() {
+    const s = this.state;
+    if (!s.telemetry || s.phase !== 'play') return;
+    if (s.time < s.telemetry.nextSample) return;
+    s.telemetry.nextSample = s.time + 10;
+    const calcArmyVal = (tid) => {
+      let val = 0;
+      for (const u of s.units) {
+        if (!u.dead && u.team === tid) val += u.spec?.cost || 500;
+      }
+      return val;
+    };
+    const p = s.teams[0];
+    const e = s.teams[1];
+    s.telemetry.samples.push({
+      t: Math.round(s.time),
+      pCred: Math.round(p?.credits || 0),
+      eCred: Math.round(e?.credits || 0),
+      pArmy: calcArmyVal(0),
+      eArmy: calcArmyVal(1),
+      pKills: (p?.stats?.unitsKilled || 0) + (p?.stats?.buildingsDestroyed || 0) * 3,
+      eKills: (e?.stats?.unitsKilled || 0) + (e?.stats?.buildingsDestroyed || 0) * 3,
+    });
+    if (s.telemetry.samples.length > 90) s.telemetry.samples.shift();
+  }
+
+  // --------------------------------------------------------------------------
+  // COMMANDER DOCTRINE XP & PERK UNLOCKING
+  // --------------------------------------------------------------------------
+  grantCommandXp(teamId, amount) {
+    const team = this.state.teams[teamId];
+    if (!team || !team.isHuman || amount <= 0) return;
+    team.commandXp = (team.commandXp || 0) + amount;
+    const thresholds = [0, 320, 750, 1300, 2000, 2900, 4000];
+    let nextRank = team.commandRank || 1;
+    while (nextRank < thresholds.length && team.commandXp >= thresholds[nextRank]) {
+      nextRank++;
+      team.doctrinePoints = (team.doctrinePoints || 0) + 1;
+      team.commandRank = nextRank;
+      this._emitEva(teamId, `cmd_rank_${nextRank}`, {
+        text: `Commander Rank ${nextRank} reached! New Doctrine Point available.`,
+        sound: 'upgrade_complete',
+        color: '#ffd84d',
+      });
+    }
+  }
+
+  unlockDoctrine(teamId, doctrineId) {
+    const team = this.state.teams[teamId];
+    const doc = DOCTRINES[doctrineId];
+    if (!team || !doc || doc.faction !== team.faction) return false;
+    if (team.doctrines[doctrineId]) return false;
+    if ((team.doctrinePoints || 0) <= 0) return false;
+
+    team.doctrinePoints--;
+    team.doctrines[doctrineId] = true;
+
+    // Recompute stacked passive doctrine modifiers
+    const mods = {
+      powerMult: 1,
+      prodMult: 1,
+      harvestMult: 1,
+      vehArmorMult: 1,
+      dmgMult: 1,
+      superChargeMult: 1,
+      powerCdMult: 1,
+      speedMult: 1,
+    };
+    for (const id of Object.keys(team.doctrines)) {
+      const d = DOCTRINES[id];
+      if (!d || !d.mods) continue;
+      for (const k in d.mods) {
+        mods[k] = (mods[k] || 1) * d.mods[k];
+      }
+    }
+    team.doctrineMods = mods;
+
+    // Instant tactical effects!
+    if (doc.instantCredits) {
+      team.credits += doc.instantCredits;
+    }
+    if (doc.instantHeal) {
+      for (const u of this.state.units) {
+        if (!u.dead && u.team === teamId) {
+          this._healSquad(u, u.maxHp * doc.instantHeal);
+        }
+      }
+    }
+    if (doc.mods?.vehArmorMult) {
+      for (const u of this.state.units) {
+        if (!u.dead && u.team === teamId && !u.spec.squadSize) {
+          const boost = doc.mods.vehArmorMult;
+          u.maxHp = Math.round(u.maxHp * boost);
+          u.hp = Math.min(u.maxHp, Math.round(u.hp * boost));
+        }
+      }
+    }
+    if (Array.isArray(doc.instantUnits) && doc.instantUnits.length > 0) {
+      const cy = this.state.buildings.find((b) => !b.dead && b.team === teamId && b.type === 'cyard')
+        || this.state.buildings.find((b) => !b.dead && b.team === teamId);
+      const sx = cy ? cy.x : (this.state.map?.spec?.starts?.[teamId]?.x || 0);
+      const sz = cy ? cy.z : (this.state.map?.spec?.starts?.[teamId]?.z || 0);
+      for (let i = 0; i < doc.instantUnits.length; i++) {
+        const ang = (i / doc.instantUnits.length) * Math.PI * 2;
+        const spot = this.state.map.findFreeSpot(sx + Math.cos(ang) * 10, sz + Math.sin(ang) * 10, 1.8, this.state.units);
+        const u = this._spawnUnitDirect(teamId, doc.instantUnits[i], spot.x, spot.z, 0);
+        if (u && doc.instantVet) u.vet = Math.max(u.vet || 0, doc.instantVet);
+      }
+      this.bus.emit('ui:ping', { team: teamId, x: sx, z: sz, color: '#ffd84d' });
+    }
+
+    this._recalcTeamStats();
+    this._emitEva(teamId, `doc_${doctrineId}`, {
+      text: `Doctrine activated: ${doc.name}!`,
+      sound: 'upgrade_complete',
+      color: '#ffd84d',
+    });
+    return true;
+  }
+
   _updateIonStorm(dt) {
     const s = this.state;
     if (!s.ionStorm) {
@@ -488,7 +776,7 @@ export class Simulation {
         if (s.phase === 'play' && this.bus) {
           this.bus.emit('eva:alert', {
             team: s.playerTeam,
-            text: 'ION STORM APPROACHING — TIBERIUM SURGE',
+            text: 'Ion storm approaching. Tiberium surge detected.',
             color: '#48e8ff',
             sound: 'evaAlert',
           });
@@ -573,6 +861,8 @@ export class Simulation {
         if (b.spec.grantsRadar) radarBuilt = true;
       }
 
+      const pwrMult = team.doctrineMods?.powerMult || 1.0;
+      if (pwrMult !== 1.0) team.powerGen = Math.round(team.powerGen * pwrMult);
       team.lowPower = team.powerUse > team.powerGen;
       team.hasRadar = radarBuilt && !team.lowPower;
 
@@ -592,17 +882,18 @@ export class Simulation {
       const team = s.teams[i];
       if (team.eliminated) continue;
 
+      const cdRate = 1 / Math.max(0.4, team.doctrineMods?.powerCdMult || 1.0);
       // Support power cooldowns
       for (const pid in team.powerCooldowns) {
         if (team.powerCooldowns[pid] > 0) {
-          team.powerCooldowns[pid] = Math.max(0, team.powerCooldowns[pid] - dt);
+          team.powerCooldowns[pid] = Math.max(0, team.powerCooldowns[pid] - dt * cdRate);
         }
       }
 
       // Research queue (continuous credit drain, slowed on low power)
       if (team.researchQueue) {
         const rq = team.researchQueue;
-        const speedMult = team.lowPower ? ECON.LOW_POWER_PROD_MULT : 1.0;
+        const speedMult = (team.lowPower ? ECON.LOW_POWER_PROD_MULT : 1.0) * (team.doctrineMods?.prodMult || 1.0);
         const stepFrac = (dt * speedMult) / rq.time;
         const stepCost = rq.cost * stepFrac;
         const remainingCost = Math.max(0, rq.cost - rq.paid);
@@ -639,7 +930,7 @@ export class Simulation {
         const swB = this._findBuilding(team.superweapon.buildingId);
         if (swB && !swB.dead && swB.constructProg >= 0.99 && !swB.poweredDown && !team.lowPower) {
           if (!team.superweapon.ready) {
-            team.superweapon.charge += dt;
+            team.superweapon.charge += dt * (team.doctrineMods?.superChargeMult || 1.0);
             if (team.superweapon.charge >= team.superweapon.maxCharge) {
               team.superweapon.charge = team.superweapon.maxCharge;
               team.superweapon.ready = true;
@@ -836,7 +1127,7 @@ export class Simulation {
       const aiProdMult = !team.isHuman
         ? (team.difficulty === 'easy' ? 0.52 : team.difficulty === 'normal' ? 0.84 : team.difficulty === 'brutal' ? 1.12 : 1.0)
         : 1.0;
-      const prodSpeed = (team.lowPower ? ECON.LOW_POWER_PROD_MULT : 1.0) * aiProdMult;
+      const prodSpeed = (team.lowPower ? ECON.LOW_POWER_PROD_MULT : 1.0) * aiProdMult * (team.doctrineMods?.prodMult || 1.0);
 
       // 3) Multi-slot Parallel Structure & Defense construction (ConYard & Crane build multiple simultaneously!)
       if (b.spec.queueGrants) {
@@ -1013,7 +1304,7 @@ export class Simulation {
     const aiDmgMult = !team.isHuman
       ? (team.difficulty === 'easy' ? 0.68 : team.difficulty === 'normal' ? 0.90 : 1.0)
       : 1.0;
-    const dmg = b.spec.dmg * (railUpg ? 1.38 : 1.0) * aiDmgMult;
+    const dmg = b.spec.dmg * (railUpg ? 1.38 : 1.0) * aiDmgMult * (team.doctrineMods?.dmgMult || 1.0);
     const sy = b.y + (b.type === 'def_heavy' ? 6.2 : 3.2);
 
     this._fireWeapon({
@@ -1555,22 +1846,26 @@ export class Simulation {
           return;
         }
         // Still capped after 1.5s retry: trickle-unload at 25% so harvester never stalls permanently
-        const trickle = cash * 0.25;
+        const trickle = cash * 0.25 * (team.doctrineMods?.harvestMult || 1.0);
         team.credits += trickle;
         team.stats.tiberiumHarvested += trickle;
+        team.harvested = (team.harvested || 0) + trickle;
         u._unloadedCash = (u._unloadedCash || 0) + trickle;
         u.cargo -= dump;
       } else {
         u._capWaitT = 0;
-        const allowed = Math.min(cash, effectiveCap - team.credits);
+        const boostedCash = cash * (team.doctrineMods?.harvestMult || 1.0);
+        const allowed = Math.min(boostedCash, effectiveCap - team.credits);
         team.credits += allowed;
         team.stats.tiberiumHarvested += allowed;
+        team.harvested = (team.harvested || 0) + allowed;
         u._unloadedCash = (u._unloadedCash || 0) + allowed;
         u.cargo -= dump;
       }
 
       if (u.cargo <= 1) {
         const totalDisplay = Math.max(1, Math.round(u._unloadedCash || u.spec.cap * valueMult));
+        this.grantCommandXp(u.team, Math.round(totalDisplay * 0.04));
         if (u.team === s.playerTeam) {
           this.bus.emit('popup:text', {
             x: ref.x,
@@ -2634,7 +2929,7 @@ export class Simulation {
     const aiDmgMult = !team.isHuman
       ? (team.difficulty === 'easy' ? 0.68 : team.difficulty === 'normal' ? 0.90 : 1.0)
       : 1.0;
-    let dmg = spec.dmg * vetBonus.dmg * aiDmgMult;
+    let dmg = spec.dmg * vetBonus.dmg * aiDmgMult * (team.doctrineMods?.dmgMult || 1.0);
     let splash = spec.splash || 0;
     let upgraded = false;
 
@@ -3206,7 +3501,10 @@ export class Simulation {
     const team = this.state.teams[u.team];
     team.stats.unitsLost++;
     const enemy = this.state.teams[1 - u.team];
-    if (enemy) enemy.stats.unitsKilled++;
+    if (enemy) {
+      enemy.stats.unitsKilled++;
+      this.grantCommandXp(enemy.id, Math.max(35, Math.round((u.spec?.cost || 500) * 0.08)));
+    }
 
     if (u.spec.air) {
       this._releaseAirfieldPad(u);
@@ -3267,7 +3565,10 @@ export class Simulation {
 
     if (!sold) {
       const enemy = this.state.teams[1 - b.team];
-      if (enemy) enemy.stats.buildingsDestroyed++;
+      if (enemy) {
+        enemy.stats.buildingsDestroyed++;
+        this.grantCommandXp(enemy.id, Math.max(90, Math.round((b.spec?.cost || 1000) * 0.10)));
+      }
       this.bus.emit('scar:decal', { kind: 'crater', x: b.x, z: b.z, radius: b.radius * 1.2, yaw: b.yaw });
     }
     this.bus.emit('building:destroyed', { building: b, sold });

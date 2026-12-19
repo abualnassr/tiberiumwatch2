@@ -17,10 +17,12 @@ import {
   UNITS,
   UPGRADES,
   getBuildingSpec,
+  getFactionDoctrines,
   getFactionPowers,
   getFactionUnits,
   getFactionUpgrades,
 } from '../core/factions.js';
+import { CAMPAIGN_MISSIONS, loadCampaignProgress } from '../core/campaign.js';
 import { getLang, isRtl, setLang, t } from '../core/i18n.js';
 import { clamp } from '../core/math.js';
 
@@ -181,10 +183,13 @@ export class HUDController {
     this._radarDragging = false;
     this._displayCredits = state.teams?.[state.playerTeam]?.credits ?? 10000;
     this.settingsOpen = false;
+    this.doctrineOpen = false;
+    this.photoMode = false;
     this.sidebarCollapsed = false;
     this._deckBuildTab = QUEUE_TAB.STRUCTURES;
     this._deckProdMap = new Map();
     this._deckProdSig = '';
+    this._lastCampaignHtml = '';
 
     // Setup choices on title screen
     this.setup = {
@@ -218,17 +223,22 @@ export class HUDController {
 
       <!-- IN-GAME HUD -->
       <div class="tw-hud tw-hidden" data-el="inGameHud">
+        <!-- Cinematic Photo Mode Exit Pill (visible only when HUD is hidden via H or 📷) -->
+        <button class="tw-photo-exit tw-hidden" data-el="photoExit" title="Exit Cinematic Photo Mode (H)">📷 EXIT PHOTO MODE (H)</button>
+
         <!-- Top Utility Bar -->
         <header class="tw-topbar tw-panel" data-el="topBar">
           <span class="tw-clock" data-el="clock">00:00</span>
           <span class="tw-storm-pill tw-hidden" data-el="stormPill">⚡ ION STORM</span>
           <span class="tw-top-sep"></span>
+          <button class="tw-util-btn tw-doctrine-btn" data-action="doctrine" data-el="btnDoctrine" title="Commander Doctrine Perks (D)">★ DOCTRINE <span class="tw-doc-badge tw-hidden" data-el="docBadge">1</span></button>
           <button class="tw-util-btn tw-slowmo-btn" data-action="slowmo" title="Tactical Bullet-Time 0.35x (T)">⚡ SLOW</button>
           <button class="tw-util-btn" data-action="speed" title="Game Speed">1x</button>
           <button class="tw-util-btn" data-action="pause" title="Pause">II</button>
           <button class="tw-util-btn active" data-action="fog" title="Toggle Fog of War">FOG</button>
           <button class="tw-util-btn" data-action="controls" title="Toggle Control Scheme">MODERN</button>
           <span class="tw-top-sep"></span>
+          <button class="tw-util-btn" data-action="photo" title="Cinematic Photo Mode — Hide HUD (H)">📷</button>
           <button class="tw-util-btn" data-action="lang">عربي</button>
           <button class="tw-util-btn" data-action="mute">SFX</button>
           <button class="tw-util-btn" data-action="settings" data-el="btnSettings" title="Settings &amp; Tactical Guide (F1)">⚙ <span class="tw-util-lbl">SETTINGS</span></button>
@@ -238,7 +248,7 @@ export class HUDController {
         <!-- Active Command / Placement Banner -->
         <div class="tw-mode-banner tw-hidden" data-el="modeBanner"></div>
 
-        <!-- Top-Left EVA / CABAL Live Comms Feed -->
+        <!-- Top-Left EVA / CABAL Live Comms Feed + Campaign Mission Objectives -->
         <aside class="tw-comms" data-el="commsBox">
           <div class="tw-comms-header tw-panel tw-brackets" data-el="commsHeader">
             <div class="tw-portrait-frame">
@@ -253,6 +263,7 @@ export class HUDController {
               <div class="tw-comms-hint" data-el="commsHint">SPACE: Focus Last Alert</div>
             </div>
           </div>
+          <div class="tw-campaign-box tw-panel tw-hidden" data-el="campaignBox"></div>
           <div class="tw-alert-feed" data-el="alertFeed"></div>
         </aside>
 
@@ -357,6 +368,9 @@ export class HUDController {
       <!-- SETTINGS, AUDIO MIXER & TACTICAL COUNTER GUIDE MODAL -->
       <section class="tw-settings-overlay tw-hidden" data-el="settingsModal" role="dialog" aria-modal="true"></section>
 
+      <!-- COMMANDER DOCTRINE PERKS TREE MODAL -->
+      <section class="tw-settings-overlay tw-hidden" data-el="doctrineModal" role="dialog" aria-modal="true"></section>
+
       <!-- VICTORY / DEFEAT DEBRIEF MODAL -->
       <section class="tw-debrief-overlay tw-hidden" data-el="debriefModal"></section>
     `;
@@ -414,12 +428,12 @@ export class HUDController {
       }
     });
 
-    // Global F1 hotkey (Settings) & T hotkey (Tactical Bullet-Time Slow-Mo 0.35x)
+    // Global F1 (Settings), T (Bullet-Time Slow-Mo), H (Photo Mode), D (Commander Doctrine)
     window.addEventListener('keydown', (e) => {
       if (e.code === 'F1') {
         e.preventDefault();
         this.toggleSettings();
-      } else if (e.code === 'KeyT' && this.state.phase === 'play' && !this.settingsOpen) {
+      } else if (e.code === 'KeyT' && this.state.phase === 'play' && !this.settingsOpen && !this.doctrineOpen) {
         e.preventDefault();
         if (typeof this.callbacks.onToggleSlowMo === 'function') {
           this.callbacks.onToggleSlowMo();
@@ -427,10 +441,20 @@ export class HUDController {
           this.state.slowMo = !this.state.slowMo;
         }
         this._updateTopBarLabels();
-      } else if (e.code === 'Escape' && this.settingsOpen && this.state.phase !== 'play') {
-        this.toggleSettings(false);
+      } else if (e.code === 'KeyH' && this.state.phase === 'play' && !this.settingsOpen && !this.doctrineOpen) {
+        e.preventDefault();
+        this.togglePhotoMode();
+      } else if (e.code === 'KeyD' && this.state.phase === 'play' && !this.settingsOpen && !this.photoMode) {
+        e.preventDefault();
+        this.toggleDoctrine();
+      } else if (e.code === 'Escape') {
+        if (this.doctrineOpen) this.toggleDoctrine(false);
+        else if (this.photoMode) this.togglePhotoMode(false);
+        else if (this.settingsOpen && this.state.phase !== 'play') this.toggleSettings(false);
       }
     });
+
+    this.els.photoExit?.addEventListener('click', () => this.togglePhotoMode(false));
 
     // Hybrid touch detection fallback (e.g. iPadOS with trackpad/Pencil initially reporting pointer:fine)
     if (!IS_TOUCH_DEVICE && typeof window !== 'undefined') {
@@ -474,7 +498,11 @@ export class HUDController {
       const btn = e.target.closest('[data-action]');
       if (!btn) return;
       const act = btn.dataset.action;
-      if (act === 'slowmo') {
+      if (act === 'doctrine') {
+        this.toggleDoctrine();
+      } else if (act === 'photo') {
+        this.togglePhotoMode();
+      } else if (act === 'slowmo') {
         if (typeof this.callbacks.onToggleSlowMo === 'function') {
           this.callbacks.onToggleSlowMo();
         } else {
@@ -512,6 +540,8 @@ export class HUDController {
         this.toggleSettings();
       } else if (act === 'menu') {
         this.toggleSettings(false);
+        this.toggleDoctrine(false);
+        this.togglePhotoMode(false);
         this._clearModes();
         if (typeof this.callbacks.onReturnTitle === 'function') {
           this.callbacks.onReturnTitle();
@@ -1441,15 +1471,18 @@ export class HUDController {
       this._syncUpgrades();
       this._syncPowers();
       this._syncCommandDeck();
+      this._syncCampaignBox();
+      this._syncDoctrineButton();
     }
   }
 
   // --------------------------------------------------------------------------
-  // TITLE / SKIRMISH SCREEN
+  // TITLE / SKIRMISH & 3-MISSION CAMPAIGN SCREEN
   // --------------------------------------------------------------------------
   _renderTitleScreen() {
     const s = this.setup;
     const mapSpec = MAPS.find((m) => m.id === s.mapId) || MAPS[0];
+    const campProg = loadCampaignProgress();
 
     this.els.titleScreen.innerHTML = `
       <div class="tw-title-topbar">
@@ -1466,6 +1499,25 @@ export class HUDController {
       </div>
 
       <div class="tw-title-console">
+        <!-- 3-Mission Tactical Campaign Strip -->
+        <div class="tw-campaign-strip">
+          <div class="tw-config-label">★ TACTICAL CAMPAIGN · 3 SCRIPTED OPERATIONS</div>
+          <div class="tw-campaign-cards">
+            ${CAMPAIGN_MISSIONS.map((m) => {
+              const cleared = campProg.completed.includes(m.id);
+              return `
+                <button class="tw-camp-card ${m.faction === 'nod' ? 'nod' : 'gdi'} ${cleared ? 'cleared' : ''}" data-campaign-id="${m.id}">
+                  <div class="tw-camp-top">
+                    <span class="tw-camp-code">${escapeHtml(m.code)} · ${m.faction.toUpperCase()}</span>
+                    ${cleared ? '<span class="tw-camp-done">✓ CLEARED</span>' : '<span class="tw-camp-play">DEPLOY ▶</span>'}
+                  </div>
+                  <div class="tw-camp-title">${escapeHtml(m.title)}</div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
         <div class="tw-title-grid">
           <!-- Faction Selection -->
           <div class="tw-config-group">
@@ -1520,7 +1572,7 @@ export class HUDController {
             <button class="tw-cta-secondary" data-launch="classic">⚔ ${escapeHtml(t('playSkirmish'))}</button>
           </div>
           <div class="tw-map-subtitle">
-            WASD: Pan · Q/E: Orbit · T: Tactical Slow-Mo · Drag-Move: Battle Line · 1-9: Groups
+            WASD: Pan · Q/E: Orbit · T: Slow-Mo · D: Doctrines · H: Photo Mode · 2-Finger Pinch/Twist (iPad)
           </div>
         </div>
       </div>
@@ -1528,6 +1580,35 @@ export class HUDController {
 
     // Wire title screen clicks cleanly once per render
     this.els.titleScreen.onclick = (e) => {
+      const campBtn = e.target.closest('[data-campaign-id]');
+      if (campBtn) {
+        const campaignId = campBtn.dataset.campaignId;
+        const m = CAMPAIGN_MISSIONS.find((x) => x.id === campaignId);
+        if (m) {
+          this.setup.playerFaction = m.faction;
+          this.setup.mapId = m.mapId;
+          this.setup.difficulty = m.difficulty;
+          this.state.controlScheme = this.setup.controlScheme;
+          const opts = {
+            campaignId: m.id,
+            mapId: m.mapId,
+            playerFaction: m.faction,
+            enemyFaction: m.enemyFaction,
+            difficulty: m.difficulty,
+            controlScheme: this.setup.controlScheme,
+            preset: m.preset,
+          };
+          if (typeof this.callbacks.onStartMatch === 'function') {
+            this.callbacks.onStartMatch(opts);
+          } else {
+            this.sim?.initMatch?.(opts);
+            this.state.phase = 'play';
+          }
+          this._syncTheme();
+          this._syncVisibility();
+        }
+        return;
+      }
       const fBtn = e.target.closest('[data-faction]');
       if (fBtn) {
         this.setup.playerFaction = fBtn.dataset.faction;
@@ -3392,20 +3473,301 @@ export class HUDController {
   }
 
   // --------------------------------------------------------------------------
-  // VICTORY / DEFEAT DEBRIEF MODAL
+  // CINEMATIC PHOTO MODE, COMMANDER DOCTRINE TREE & CAMPAIGN OBJECTIVES
   // --------------------------------------------------------------------------
+  togglePhotoMode(force) {
+    const next = typeof force === 'boolean' ? force : !this.photoMode;
+    this.photoMode = next;
+    if (this.els.inGameHud) {
+      this.els.inGameHud.classList.toggle('photo-mode', next);
+    }
+    if (this.els.photoExit) {
+      this.els.photoExit.classList.toggle('tw-hidden', !next);
+    }
+  }
+
+  _syncDoctrineButton() {
+    const team = this._playerTeam();
+    if (!team || !this.els.btnDoctrine || !this.els.docBadge) return;
+    const pts = team.doctrinePoints || 0;
+    this.els.btnDoctrine.classList.toggle('has-points', pts > 0);
+    this.els.btnDoctrine.classList.toggle('active', !!this.doctrineOpen);
+    if (pts > 0) {
+      this.els.docBadge.textContent = String(pts);
+      this.els.docBadge.classList.remove('tw-hidden');
+    } else {
+      this.els.docBadge.classList.add('tw-hidden');
+    }
+  }
+
+  toggleDoctrine(force) {
+    const next = typeof force === 'boolean' ? force : !this.doctrineOpen;
+    this.doctrineOpen = next;
+    if (next) {
+      if (this.settingsOpen) this.toggleSettings(false);
+      this._renderDoctrineModal();
+      this.els.doctrineModal.classList.remove('tw-hidden');
+    } else {
+      this.els.doctrineModal.classList.add('tw-hidden');
+    }
+    this._syncDoctrineButton();
+  }
+
+  _renderDoctrineModal() {
+    const team = this._playerTeam();
+    if (!team) return;
+    const faction = team.faction || 'gdi';
+    const docs = getFactionDoctrines(faction);
+    const pts = team.doctrinePoints || 0;
+    const rank = team.commandRank || 1;
+    const xp = team.commandXp || 0;
+    const thresholds = [0, 320, 750, 1300, 2000, 2900, 4000];
+    const prevT = thresholds[Math.min(rank - 1, thresholds.length - 1)] || 0;
+    const nextT = thresholds[Math.min(rank, thresholds.length - 1)] || 4000;
+    const xpPct = rank >= thresholds.length ? 100 : clamp(((xp - prevT) / Math.max(1, nextT - prevT)) * 100, 0, 100);
+
+    this.els.doctrineModal.innerHTML = `
+      <div class="tw-settings-card tw-doctrine-card tw-panel tw-brackets">
+        <div class="tw-settings-hdr">
+          <div>
+            <div class="tw-settings-kicker">${faction === 'nod' ? 'BROTHERHOOD COMMAND DOCTRINE' : 'GDI COMMANDER DOCTRINE'} // RANK ${rank}</div>
+            <h2 class="tw-settings-title">★ TACTICAL DOCTRINE TREE</h2>
+          </div>
+          <div class="tw-doc-points-pill ${pts > 0 ? 'ready' : ''}">
+            ${pts} DOCTRINE POINT${pts === 1 ? '' : 'S'} READY
+          </div>
+          <button class="tw-settings-close" data-doc-close="1" title="Close (ESC)">✕</button>
+        </div>
+
+        <div class="tw-doc-xp-bar-wrap">
+          <div class="tw-doc-xp-meta">
+            <span>COMMANDER RANK ${rank}</span>
+            <span>${xp} / ${nextT} XP (Earn XP from kills &amp; Tiberium!)</span>
+          </div>
+          <div class="tw-doc-xp-track">
+            <div class="tw-doc-xp-fill" style="width:${xpPct.toFixed(1)}%"></div>
+          </div>
+        </div>
+
+        <div class="tw-doc-grid">
+          ${docs.map((d) => {
+            const owned = !!team.doctrines?.[d.id];
+            const canPick = !owned && pts > 0;
+            return `
+              <button class="tw-doc-perk ${owned ? 'owned' : canPick ? 'unlockable' : 'locked'}" data-doc-id="${d.id}">
+                <div class="tw-doc-perk-top">
+                  <span class="tw-doc-perk-ico">${d.icon}</span>
+                  <span class="tw-doc-perk-tier">TIER ${d.tier}</span>
+                  <span class="tw-doc-perk-state">${owned ? '✓ ACTIVE' : canPick ? 'UNLOCK' : 'LOCKED'}</span>
+                </div>
+                <div class="tw-doc-perk-name">${escapeHtml(d.name)}</div>
+                <div class="tw-doc-perk-desc">${escapeHtml(d.desc)}</div>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+
+    this.els.doctrineModal.onclick = (e) => {
+      if (e.target === this.els.doctrineModal || e.target.closest('[data-doc-close]')) {
+        this.toggleDoctrine(false);
+        return;
+      }
+      const btn = e.target.closest('[data-doc-id]');
+      if (!btn || btn.classList.contains('owned') || btn.classList.contains('locked')) return;
+      const docId = btn.dataset.docId;
+      if (this.sim?.unlockDoctrine?.(this.state.playerTeam, docId)) {
+        this._renderDoctrineModal();
+        this._syncDoctrineButton();
+        this._syncCampaignBox();
+      }
+    };
+  }
+
+  _syncCampaignBox() {
+    const box = this.els.campaignBox;
+    if (!box) return;
+    const camp = this.state.campaign;
+    if (!camp || this.state.phase !== 'play') {
+      if (!box.classList.contains('tw-hidden')) {
+        box.classList.add('tw-hidden');
+        this._lastCampaignHtml = '';
+      }
+      return;
+    }
+    box.classList.remove('tw-hidden');
+    const html = `
+      <div class="tw-camp-hud-hdr">${escapeHtml(camp.code)} · ${escapeHtml(camp.title)}</div>
+      <ul class="tw-camp-obj-list">
+        ${(camp.objectives || []).map((o) => `
+          <li class="tw-camp-obj ${o.done ? 'done' : ''}">
+            <span class="tw-camp-chk">${o.done ? '✓' : '○'}</span>
+            <span>${escapeHtml(o.label)}</span>
+          </li>
+        `).join('')}
+      </ul>
+    `;
+    if (html !== this._lastCampaignHtml) {
+      this._lastCampaignHtml = html;
+      box.innerHTML = html;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // VICTORY / DEFEAT DEBRIEF MODAL + BATTLE TIMELINE GRAPH + SHAREABLE PNG CARD
+  // --------------------------------------------------------------------------
+  _renderTimelineSvg(samples, pColor, eColor) {
+    if (!Array.isArray(samples) || samples.length < 2) {
+      return `<div class="tw-timeline-empty">Play 20+ seconds to generate live Tactical Army Value timeline.</div>`;
+    }
+    const W = 440;
+    const H = 96;
+    const pad = 10;
+    const maxVal = Math.max(1000, ...samples.map((s) => Math.max(s.pArmy, s.eArmy)));
+    const ptsFor = (key) =>
+      samples
+        .map((s, idx) => {
+          const x = pad + (idx / Math.max(1, samples.length - 1)) * (W - pad * 2);
+          const y = H - pad - (s[key] / maxVal) * (H - pad * 2);
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(' ');
+    return `
+      <svg class="tw-timeline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        <line x1="${pad}" y1="${H - pad}" x2="${W - pad}" y2="${H - pad}" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
+        <line x1="${pad}" y1="${H / 2}" x2="${W - pad}" y2="${H / 2}" stroke="rgba(255,255,255,0.08)" stroke-dasharray="4 4" stroke-width="1"/>
+        <polyline fill="none" stroke="${eColor}" stroke-width="2.2" stroke-opacity="0.82" points="${ptsFor('eArmy')}"/>
+        <polyline fill="none" stroke="${pColor}" stroke-width="2.8" points="${ptsFor('pArmy')}"/>
+      </svg>
+    `;
+  }
+
+  _downloadBattleCard() {
+    try {
+      const isWin = this.state.phase === 'victory';
+      const you = this.state.teams?.[this.state.playerTeam];
+      const ai = this.state.teams?.[this.state.playerTeam === 0 ? 1 : 0];
+      const ys = you?.stats || {};
+      const cv = document.createElement('canvas');
+      cv.width = 1200;
+      cv.height = 630;
+      const ctx = cv.getContext('2d');
+
+      // Cinematic dark military card background
+      const bg = ctx.createLinearGradient(0, 0, 1200, 630);
+      bg.addColorStop(0, '#07101c');
+      bg.addColorStop(1, you?.faction === 'nod' ? '#24080c' : '#0b1e36');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, 1200, 630);
+
+      // Border accents
+      const accent = you?.faction === 'nod' ? '#ff3a4c' : '#4cc3ff';
+      const gold = '#f5b82e';
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(24, 24, 1152, 582);
+
+      // Header
+      ctx.fillStyle = accent;
+      ctx.font = '800 22px Orbitron, sans-serif';
+      ctx.fillText('TIBERIUM WATCH II // BATTLEFIELD AFTER-ACTION REPORT', 56, 78);
+
+      ctx.fillStyle = isWin ? '#38e882' : '#ff4d5c';
+      ctx.font = '900 72px Orbitron, sans-serif';
+      ctx.fillText(isWin ? 'VICTORY' : 'DEFEAT', 56, 158);
+
+      ctx.fillStyle = '#d8e8f8';
+      ctx.font = '600 26px sans-serif';
+      const titleLine = this.state.campaign
+        ? `${this.state.campaign.code}: ${this.state.campaign.title} · ${formatTime(this.state.time)}`
+        : `${(you?.faction || 'gdi').toUpperCase()} vs ${(ai?.faction || 'nod').toUpperCase()} · ${this.state.mapId.toUpperCase()} · ${formatTime(this.state.time)}`;
+      ctx.fillText(titleLine, 56, 204);
+
+      // Stat Cards
+      const cards = [
+        ['TIBERIUM HARVESTED', formatCredits(ys.tiberiumHarvested || 0)],
+        ['ENEMY UNITS DESTROYED', String(ys.unitsKilled || 0)],
+        ['STRUCTURES RAZED', String(ys.buildingsDestroyed || 0)],
+        ['COMMANDER RANK', `RANK ${you?.commandRank || 1}`],
+      ];
+      cards.forEach(([lbl, val], idx) => {
+        const cx = 56 + idx * 276;
+        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        ctx.fillRect(cx, 242, 256, 116);
+        ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(cx, 242, 256, 116);
+        ctx.fillStyle = '#9bb2c8';
+        ctx.font = '700 14px sans-serif';
+        ctx.fillText(lbl, cx + 18, 276);
+        ctx.fillStyle = gold;
+        ctx.font = '900 38px Orbitron, monospace';
+        ctx.fillText(val, cx + 18, 330);
+      });
+
+      // Army Value Timeline Graph
+      const samples = this.state.telemetry?.samples || [];
+      ctx.fillStyle = 'rgba(0,0,0,0.32)';
+      ctx.fillRect(56, 386, 1088, 150);
+      ctx.fillStyle = '#9bb2c8';
+      ctx.font = '700 15px sans-serif';
+      ctx.fillText('ARMY STRENGTH TIMELINE (COMMANDER vs ENEMY AI)', 74, 412);
+      if (samples.length >= 2) {
+        const maxV = Math.max(1000, ...samples.map((s) => Math.max(s.pArmy, s.eArmy)));
+        const drawLine = (key, color, w) => {
+          ctx.beginPath();
+          samples.forEach((s, i) => {
+            const x = 76 + (i / (samples.length - 1)) * 1048;
+            const y = 522 - (s[key] / maxV) * 92;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          });
+          ctx.strokeStyle = color;
+          ctx.lineWidth = w;
+          ctx.stroke();
+        };
+        drawLine('eArmy', '#ff4d5c', 3);
+        drawLine('pArmy', accent, 4.5);
+      }
+
+      // Footer showcase badge
+      ctx.fillStyle = '#ffd84d';
+      ctx.font = '800 20px Orbitron, sans-serif';
+      ctx.fillText('✦ BUILT WITH ANTIGRAVITY × NEON  ·  abualnassr.github.io/tiberiumwatch2', 56, 582);
+
+      const a = document.createElement('a');
+      a.download = `tiberium-watch-2-${isWin ? 'victory' : 'battle'}.png`;
+      a.href = cv.toDataURL('image/png');
+      a.click();
+    } catch (_err) {}
+  }
+
   _renderDebrief() {
+    this.toggleDoctrine(false);
+    this.togglePhotoMode(false);
     const isWin = this.state.phase === 'victory';
     const you = this.state.teams?.[this.state.playerTeam];
     const ai = this.state.teams?.[this.state.playerTeam === 0 ? 1 : 0];
     const ys = you?.stats || {};
     const as = ai?.stats || {};
+    const pColor = you?.faction === 'nod' ? '#ff4658' : '#4cc3ff';
+    const eColor = ai?.faction === 'nod' ? '#ff4658' : '#f5b82e';
+    const timelineSvg = this._renderTimelineSvg(this.state.telemetry?.samples || [], pColor, eColor);
+    const campTitle = this.state.campaign ? `${this.state.campaign.code}: ${this.state.campaign.title} · ` : '';
 
     this.els.debriefModal.innerHTML = `
       <div class="tw-debrief-card tw-panel tw-brackets ${isWin ? 'victory' : 'defeat'}">
         <h2 class="tw-debrief-title">${escapeHtml(isWin ? t('victory') : t('defeat'))}</h2>
         <div class="tw-debrief-sub">
-          ${escapeHtml((you?.faction || 'gdi').toUpperCase())} vs ${escapeHtml((ai?.faction || 'nod').toUpperCase())} · ${formatTime(this.state.time)}
+          ${escapeHtml(campTitle)}${escapeHtml((you?.faction || 'gdi').toUpperCase())} vs ${escapeHtml((ai?.faction || 'nod').toUpperCase())} · ${formatTime(this.state.time)} · RANK ${you?.commandRank || 1}
+        </div>
+        <div class="tw-timeline-box">
+          <div class="tw-timeline-hdr">
+            <span>ARMY VALUE TIMELINE</span>
+            <span><i style="color:${pColor}">■</i> COMMANDER · <i style="color:${eColor}">■</i> ENEMY AI</span>
+          </div>
+          ${timelineSvg}
         </div>
         <table class="tw-stats-table">
           <thead>
@@ -3426,6 +3788,7 @@ export class HUDController {
         </table>
         <div class="tw-debrief-actions">
           <button class="tw-cta-primary" data-debrief="again">${escapeHtml(t('playAgain'))}</button>
+          <button class="tw-cta-secondary" data-debrief="share">📸 SAVE BATTLE CARD</button>
           <button class="tw-cta-secondary" data-debrief="menu">${escapeHtml(t('mainMenu'))}</button>
         </div>
       </div>
@@ -3434,9 +3797,14 @@ export class HUDController {
     this.els.debriefModal.onclick = (e) => {
       const btn = e.target.closest('[data-debrief]');
       if (!btn) return;
+      if (btn.dataset.debrief === 'share') {
+        this._downloadBattleCard();
+        return;
+      }
       if (btn.dataset.debrief === 'again') {
         const playerFaction = this.setup.playerFaction;
         const opts = {
+          campaignId: this.state.campaign?.id || null,
           mapId: this.setup.mapId,
           playerFaction,
           enemyFaction: playerFaction === 'gdi' ? 'nod' : 'gdi',
@@ -3456,6 +3824,7 @@ export class HUDController {
         } else {
           this.state.phase = 'title';
         }
+        this._renderTitleScreen();
       }
       this._syncVisibility();
     };

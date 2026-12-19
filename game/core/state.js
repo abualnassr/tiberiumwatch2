@@ -26,6 +26,22 @@ export function createTeamState(id, faction, isHuman, difficulty = 'normal', aiS
     hasRadar: false,
     upgrades: {},
     researchQueue: null, // { id, cost, paid, time, progress }
+    // Commander Doctrine progression (Command XP -> Ranks -> Branching Perks)
+    commandXp: 0,
+    commandRank: 1,
+    doctrinePoints: isHuman ? 1 : 0, // Start with 1 Tactical Doctrine Point ready to customize your strategy!
+    doctrines: {},
+    doctrineMods: {
+      powerMult: 1,
+      prodMult: 1,
+      harvestMult: 1,
+      vehArmorMult: 1,
+      dmgMult: 1,
+      superChargeMult: 1,
+      powerCdMult: 1,
+      speedMult: 1,
+    },
+    harvested: 0,
     powerCooldowns,
     superweapon: {
       buildingId: null,
@@ -258,6 +274,14 @@ export function createWorldState({
     projectiles: [],
     strikes: [],
     scans: [],
+    falloutZones: [],   // [{ x, z, radius, team, timer, tickAcc }]
+    meteorTimer: 92,    // Dynamic Blue Tiberium Meteor Strike countdown
+    meteorCount: 0,
+    campaign: null,     // { id, number, code, title, briefing, objectives: [{ id, label, done }] }
+    telemetry: {
+      nextSample: 0,
+      samples: [],      // [{ t, pCred, eCred, pArmy, eArmy, pKills, eKills }]
+    },
     tiberiumFields: [], // [{ id, x, z, blue, crystals: [{ x, y, z, amount, maxAmount, scale, rot }] }]
     bridges: [],        // [{ id, x, z, length, width, yaw, hp, maxHp, destroyed, cells: [[gx,gz]], hutA, hutB }]
     garrisons: [],      // [{ id, x, y, z, radius, hp, maxHp, owner, squads: [], cd, urbanStyle, dead }]

@@ -107,6 +107,7 @@ function boot() {
       enemyFaction,
       difficulty: opts.difficulty || state.teams[1]?.difficulty || 'normal',
       preset: opts.preset || 'classic',
+      campaignId: opts.campaignId || null,
       seed: opts.seed || Math.floor(Date.now() % 100000),
       fogEnabled: opts.fogEnabled ?? state.fogEnabled,
     });
@@ -166,6 +167,14 @@ function boot() {
   bus.on('weather:storm', (p) => {
     if (!p) return;
     scene.setIonStorm(p.intensity || 0, p.lightning || 0);
+  });
+
+  // Dramatic 2.2s automatic Bullet-Time kill-cam slow-mo on Ion Cannon / Nuclear Missile impact!
+  let autoSlowMoTimer = 0;
+  bus.on('superweapon:impact', () => {
+    if (state.phase === 'play') {
+      autoSlowMoTimer = 2.2;
+    }
   });
 
   input = new InputController(canvas, state, sim, scene, hud, bus);
@@ -253,16 +262,20 @@ function boot() {
     const rawDt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
     lastTime = now;
 
+    if (autoSlowMoTimer > 0) {
+      autoSlowMoTimer = Math.max(0, autoSlowMoTimer - rawDt);
+    }
+
     // Slow scenic camera orbit around the live battle on the title screen
     if (state.phase === 'title') {
       scene.camState.tyaw += rawDt * 0.095;
     }
 
-    // Fixed-step 20 Hz simulation with Tactical Slow-Mo (0.35x Bullet-Time Command!)
-    const isSlowMo = state.phase === 'play' && !!state.slowMo;
+    // Fixed-step 20 Hz simulation with Tactical Slow-Mo & Superweapon Kill-Cam Slow-Mo!
+    const isSlowMo = state.phase === 'play' && (!!state.slowMo || autoSlowMoTimer > 0);
     scene.setSlowMoVisual(isSlowMo);
     if (!state.paused && (state.phase === 'play' || state.phase === 'title')) {
-      const simSpeed = state.phase === 'title' ? 0.85 : isSlowMo ? 0.35 : (state.speed || 1);
+      const simSpeed = state.phase === 'title' ? 0.85 : isSlowMo ? 0.36 : (state.speed || 1);
       const maxSubSteps = scene.isMobile ? 2 : 4;
       accumulator += rawDt * simSpeed;
       let subSteps = 0;

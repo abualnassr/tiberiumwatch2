@@ -579,6 +579,7 @@ export class InputController {
       const pts = Array.from(this._touches.values());
       this._pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       this._pinchMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+      this._pinchAngle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
     }
   }
 
@@ -634,16 +635,26 @@ export class InputController {
       const pts = Array.from(this._touches.values());
       const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+      const curAngle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
       if (this._pinchDist > 8 && curDist > 8) {
         const factor = this._pinchDist / curDist;
         const { sx, sy } = this._canvasCoords(mid.x, mid.y);
         this.sceneRenderer?.zoomAt?.(clamp(factor, 0.85, 1.18), sx, sy);
+      }
+      if (this._pinchAngle != null && curDist > 42) {
+        let dAng = curAngle - this._pinchAngle;
+        while (dAng > Math.PI) dAng -= Math.PI * 2;
+        while (dAng < -Math.PI) dAng += Math.PI * 2;
+        if (Math.abs(dAng) > 0.008 && Math.abs(dAng) < 0.35) {
+          this.sceneRenderer?.orbit?.(dAng * 0.9);
+        }
       }
       if (this._pinchMid) {
         this.sceneRenderer?.pan?.(-(mid.x - this._pinchMid.x), -(mid.y - this._pinchMid.y));
       }
       this._pinchDist = curDist;
       this._pinchMid = mid;
+      this._pinchAngle = curAngle;
     }
   }
 
