@@ -177,8 +177,8 @@ export class PostFXPipeline {
   constructor(renderer) {
     this.renderer = renderer;
     this.enabled = true;
-    this.bloomStrength = 0.48;
-    this.bloomThreshold = 1.02;
+    this.bloomStrength = 0.30;
+    this.bloomThreshold = 1.28;
     this.slowMoBlend = 0;
     this.stormBlend = 0;
     this.lightningFlash = 0;

@@ -477,7 +477,48 @@ function buildTreeTrunkGeometry(zoneType) {
   const parts = [];
   const isBlue = zoneType === 'blue';
   const isRed = zoneType === 'red';
-  const barkTint = isRed ? 0x6a635c : isBlue ? 0xd8ccb8 : 0xbca992;
+  const isDesert = !isBlue && !isRed;
+  const barkTint = isRed ? 0x6a635c : isBlue ? 0xd8ccb8 : 0xb59572;
+
+  if (isDesert) {
+    // Graceful curved, ringed desert oasis palm trunk (5 tapered stacked segments!)
+    const segs = 5;
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    for (let i = 0; i < segs; i++) {
+      const t0 = i / segs;
+      const t1 = (i + 1) / segs;
+      const rBot = lerp(0.30, 0.13, t0);
+      const rTop = lerp(0.24, 0.11, t1);
+      const segH = 0.88;
+      const lean = lerp(0.05, 0.24, t0);
+      const g = scaleGeoUV(
+        paintGeoGradientY(new THREE.CylinderGeometry(rTop, rBot, segH + 0.08, 7), 0x6e533c, barkTint, -segH * 0.5, segH * 0.5),
+        1.2,
+        1.4
+      );
+      g.rotateZ(-lean);
+      g.translate(cx + Math.sin(lean) * segH * 0.5, cy + segH * 0.5, cz);
+      parts.push(g);
+      // Ringed bark collar ridge between segments
+      const ring = paintGeoColor(new THREE.CylinderGeometry(rTop * 1.14, rTop * 1.08, 0.12, 7), 0x5c4430);
+      ring.rotateZ(-lean);
+      ring.translate(cx + Math.sin(lean) * segH, cy + segH, cz);
+      parts.push(ring);
+      cx += Math.sin(lean) * segH;
+      cy += Math.cos(lean) * segH;
+    }
+    // Palm crown heart / date cluster beneath fronds
+    const crown = paintGeoColor(new THREE.DodecahedronGeometry(0.32, 0), 0x523b24);
+    crown.translate(cx, cy + 0.05, cz);
+    parts.push(crown);
+
+    const merged = mergeGeometries(parts);
+    parts.forEach((p) => p.dispose());
+    merged.computeVertexNormals();
+    return merged;
+  }
 
   // Flared root buttresses
   for (let i = 0; i < 4; i++) {
@@ -514,7 +555,7 @@ function buildTreeTrunkGeometry(zoneType) {
       parts.push(b);
     }
   } else {
-    // Arid yellowzone scrub tree or redzone gnarled deadwood
+    // Redzone gnarled deadwood
     const trunk = scaleGeoUV(paintGeoGradientY(new THREE.CylinderGeometry(0.13, 0.27, 2.55, 7), 0x5c5248, barkTint, -1.27, 1.27), 1.3, 1.8);
     trunk.rotateZ(0.1);
     trunk.translate(0, 1.22, 0);
@@ -535,20 +576,17 @@ function buildTreeTrunkGeometry(zoneType) {
       parts.push(b);
     }
 
-    if (isRed) {
-      // Extra jagged dead upper twigs for stark redzone silhouette
-      const twigs = [
-        { x: 0.82, y: 2.82, z: 0.28, rx: 0.3, rz: -0.95, h: 0.72 },
-        { x: -0.74, y: 2.95, z: -0.42, rx: -0.35, rz: 0.82, h: 0.66 },
-        { x: 0.14, y: 3.3, z: 0.65, rx: 0.85, rz: -0.2, h: 0.62 },
-      ];
-      for (const tw of twigs) {
-        const t = paintGeoColor(new THREE.CylinderGeometry(0.015, 0.038, tw.h, 4), 0x4b4640);
-        t.rotateX(tw.rx);
-        t.rotateZ(tw.rz);
-        t.translate(tw.x, tw.y, tw.z);
-        parts.push(t);
-      }
+    const twigs = [
+      { x: 0.82, y: 2.82, z: 0.28, rx: 0.3, rz: -0.95, h: 0.72 },
+      { x: -0.74, y: 2.95, z: -0.42, rx: -0.35, rz: 0.82, h: 0.66 },
+      { x: 0.14, y: 3.3, z: 0.65, rx: 0.85, rz: -0.2, h: 0.62 },
+    ];
+    for (const tw of twigs) {
+      const t = paintGeoColor(new THREE.CylinderGeometry(0.015, 0.038, tw.h, 4), 0x4b4640);
+      t.rotateX(tw.rx);
+      t.rotateZ(tw.rz);
+      t.translate(tw.x, tw.y, tw.z);
+      parts.push(t);
     }
   }
 
@@ -558,8 +596,64 @@ function buildTreeTrunkGeometry(zoneType) {
   return merged;
 }
 
+function createPalmFrondTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = 256;
+  cv.height = 512;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, 256, 512);
+
+  // Central woody olive palm rachis (stem)
+  const stemGrad = ctx.createLinearGradient(0, 0, 0, 512);
+  stemGrad.addColorStop(0.0, '#4a5c28');
+  stemGrad.addColorStop(0.6, '#5e7332');
+  stemGrad.addColorStop(1.0, '#78843c');
+  ctx.fillStyle = stemGrad;
+  ctx.fillRect(122, 10, 12, 488);
+
+  // 26 pairs of slender feathery serrated desert palm leaflets fanning along the frond!
+  const pairs = 26;
+  for (let i = 0; i < pairs; i++) {
+    const t = i / (pairs - 1);
+    const y = 24 + t * 468;
+    // Broad in middle, tapering sharply at base and tip
+    const env = Math.sin(Math.pow(t, 0.72) * Math.PI);
+    const len = 18 + env * 102;
+    const thickness = 4.5 + env * 5.2;
+    const r = Math.round(lerp(48, 86, t) + (i % 3) * 6);
+    const g = Math.round(lerp(72, 106, t) + (i % 2) * 8);
+    const b = Math.round(lerp(28, 42, t));
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(128, y - thickness * 0.45);
+      ctx.quadraticCurveTo(
+        128 + side * len * 0.58,
+        y - thickness * 0.85 + 8,
+        128 + side * len,
+        y + 18 + t * 8
+      );
+      ctx.quadraticCurveTo(
+        128 + side * len * 0.52,
+        y + thickness * 0.75 + 6,
+        128,
+        y + thickness * 0.45
+      );
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /**
- * Build multi-tiered organic sculpted foliage crown clusters (draw call 2 of instanced trees).
+ * Build multi-frond arched desert palm crowns (Yellowzone) or layered broadleaf canopies (Bluezone).
  */
 function buildTreeFoliageGeometry(zoneType) {
   if (zoneType === 'red') return null; // Redzone trees are skeletal deadwood
@@ -567,27 +661,96 @@ function buildTreeFoliageGeometry(zoneType) {
   const isBlue = zoneType === 'blue';
   const parts = [];
 
-  // Multi-tiered overlapping organic canopy lobes (lush broad-leaf/pine mix for Bluezone, arid olive-scrub for Yellowzone)
-  const clusters = isBlue
-    ? [
-        // Lower tier — broad shadowed boughs
-        { r: 1.05, sx: 1.25, sy: 0.62, sz: 1.18, x: 0.58, y: 2.35, z: 0.24, cBot: 0x1b371e, cTop: 0x356232 },
-        { r: 0.98, sx: 1.22, sy: 0.6, sz: 1.15, x: -0.56, y: 2.48, z: -0.32, cBot: 0x19341d, cTop: 0x315c30 },
-        { r: 0.92, sx: 1.18, sy: 0.58, sz: 1.2, x: 0.04, y: 2.45, z: 0.56, cBot: 0x1d3b20, cTop: 0x3a6a36 },
-        { r: 0.88, sx: 1.15, sy: 0.58, sz: 1.12, x: -0.22, y: 2.52, z: -0.55, cBot: 0x1a351c, cTop: 0x346032 },
-        // Mid tier — fuller sunlit volume
-        { r: 0.94, sx: 1.16, sy: 0.68, sz: 1.14, x: 0.32, y: 3.18, z: -0.18, cBot: 0x244a26, cTop: 0x477c3e },
-        { r: 0.88, sx: 1.14, sy: 0.66, sz: 1.1, x: -0.34, y: 3.24, z: 0.22, cBot: 0x224624, cTop: 0x42753b },
-        // Upper crown tier — bright sunlit apex
-        { r: 0.78, sx: 1.05, sy: 0.76, sz: 1.05, x: 0.02, y: 3.88, z: 0.02, cBot: 0x2c592c, cTop: 0x578f46 },
-      ]
-    : [
-        // Yellowzone arid scrub / weathered olive-acacia flat layered canopy
-        { r: 0.92, sx: 1.38, sy: 0.44, sz: 1.28, x: 0.68, y: 2.65, z: 0.18, cBot: 0x383d24, cTop: 0x5c6438 },
-        { r: 0.86, sx: 1.32, sy: 0.42, sz: 1.25, x: -0.62, y: 2.82, z: -0.28, cBot: 0x343922, cTop: 0x565e34 },
-        { r: 0.78, sx: 1.28, sy: 0.42, sz: 1.22, x: 0.12, y: 3.05, z: 0.5, cBot: 0x3e4428, cTop: 0x676f3e },
-        { r: 0.72, sx: 1.22, sy: 0.46, sz: 1.18, x: -0.12, y: 3.22, z: -0.05, cBot: 0x42482a, cTop: 0x6f7744 },
-      ];
+  if (!isBlue) {
+    // Authentic feathery multi-frond arched Desert Date Palm Crown (alpha-cutout serrated leaflets!)
+    const apexX = 0.60;
+    const apexY = 4.30;
+    const apexZ = 0.0;
+
+    const addPalmFrond = (yaw, len, pitchStart, droop, widthScale, colBase, colTip) => {
+      const segs = 5;
+      const positions = [];
+      const uvs = [];
+      const colors = [];
+      const indices = [];
+      const c0 = new THREE.Color(colBase);
+      const c1 = new THREE.Color(colTip);
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+
+      for (let i = 0; i <= segs; i++) {
+        const t = i / segs;
+        const distOut = t * len;
+        const archY = Math.sin(pitchStart) * distOut - droop * t * t * len;
+        const w = 0.86 * widthScale;
+        const foldY = -w * 0.18;
+
+        const cx = apexX + cosY * distOut;
+        const cy = apexY + archY;
+        const cz = apexZ + sinY * distOut;
+        const rx = -sinY * w;
+        const rz = cosY * w;
+
+        const cr = lerp(c0.r, c1.r, t);
+        const cg = lerp(c0.g, c1.g, t);
+        const cb = lerp(c0.b, c1.b, t);
+
+        positions.push(
+          cx - rx, cy + foldY, cz - rz,
+          cx, cy + 0.05, cz,
+          cx + rx, cy + foldY, cz + rz
+        );
+        uvs.push(0.0, t, 0.5, t, 1.0, t);
+        colors.push(
+          cr * 0.92, cg * 0.92, cb * 0.90,
+          cr * 1.05, cg * 1.05, cb * 1.00,
+          cr * 0.92, cg * 0.92, cb * 0.90
+        );
+
+        if (i < segs) {
+          const b = i * 3;
+          const n = (i + 1) * 3;
+          indices.push(b, b + 1, n, n, b + 1, n + 1);
+          indices.push(b + 1, b + 2, n + 1, n + 1, b + 2, n + 2);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+      parts.push(geo);
+    };
+
+    // Outer tier: 9 long sweeping desert date-palm fronds drooping gracefully outward
+    for (let i = 0; i < 9; i++) {
+      const yaw = (i / 9) * Math.PI * 2 + (i % 2) * 0.16;
+      const len = 2.85 + (i % 3) * 0.25;
+      addPalmFrond(yaw, len, 0.30, 0.56, 1.08, 0xc8d4b0, 0xdfe4c0);
+    }
+    // Inner crown tier: 6 shorter ascending sunlit fronds
+    for (let i = 0; i < 6; i++) {
+      const yaw = (i / 6) * Math.PI * 2 + 0.32;
+      addPalmFrond(yaw, 2.05, 0.72, 0.44, 0.92, 0xd4dfb8, 0xebf0cc);
+    }
+
+    const merged = mergeGeometries(parts);
+    parts.forEach((p) => p.dispose());
+    return merged;
+  }
+
+  // Multi-tiered overlapping organic broadleaf canopy lobes for Bluezone
+  const clusters = [
+    { r: 1.05, sx: 1.25, sy: 0.62, sz: 1.18, x: 0.58, y: 2.35, z: 0.24, cBot: 0x1b371e, cTop: 0x356232 },
+    { r: 0.98, sx: 1.22, sy: 0.6, sz: 1.15, x: -0.56, y: 2.48, z: -0.32, cBot: 0x19341d, cTop: 0x315c30 },
+    { r: 0.92, sx: 1.18, sy: 0.58, sz: 1.2, x: 0.04, y: 2.45, z: 0.56, cBot: 0x1d3b20, cTop: 0x3a6a36 },
+    { r: 0.88, sx: 1.15, sy: 0.58, sz: 1.12, x: -0.22, y: 2.52, z: -0.55, cBot: 0x1a351c, cTop: 0x346032 },
+    { r: 0.94, sx: 1.16, sy: 0.68, sz: 1.14, x: 0.32, y: 3.18, z: -0.18, cBot: 0x244a26, cTop: 0x477c3e },
+    { r: 0.88, sx: 1.14, sy: 0.66, sz: 1.1, x: -0.34, y: 3.24, z: 0.22, cBot: 0x224624, cTop: 0x42753b },
+    { r: 0.78, sx: 1.05, sy: 0.76, sz: 1.05, x: 0.02, y: 3.88, z: 0.02, cBot: 0x2c592c, cTop: 0x578f46 },
+  ];
 
   for (let idx = 0; idx < clusters.length; idx++) {
     const cl = clusters[idx];
@@ -597,12 +760,10 @@ function buildTreeFoliageGeometry(zoneType) {
       const vx = pos.getX(i);
       const vy = pos.getY(i);
       const vz = pos.getZ(i);
-      // Organic leafy clumping displacement
       const n =
         0.84 +
         0.22 * Math.sin(vx * 3.8 + idx * 1.9) * Math.cos(vz * 3.5 - idx) +
         0.12 * Math.sin(vy * 5.2 + vx * 2.1);
-      // Slightly flatten undersides of canopy lobes like real foliage boughs
       const flatY = vy < 0 ? vy * 0.74 : vy * 1.06;
       pos.setXYZ(i, vx * n * cl.sx, flatY * n * cl.sy, vz * n * cl.sz);
     }
@@ -615,6 +776,135 @@ function buildTreeFoliageGeometry(zoneType) {
 
   const merged = mergeGeometries(parts);
   parts.forEach((p) => p.dispose());
+  return merged;
+}
+
+/**
+ * Desert industrial rusty oil storage tank + elevated feeder pipeline & concrete plinth.
+ */
+function buildOilTankGeometry() {
+  const parts = [];
+  // Concrete plinth base
+  const pad = paintGeoColor(new THREE.BoxGeometry(3.4, 0.28, 3.4), 0x8f8270);
+  pad.translate(0, 0.14, 0);
+  parts.push(pad);
+
+  // Main weathered terracotta-rust cylindrical oil storage silo
+  const tank = paintGeoGradientY(new THREE.CylinderGeometry(1.22, 1.26, 2.25, 14), 0x6e2b1d, 0x9c422c, -1.12, 1.12);
+  tank.translate(-0.25, 1.38, 0);
+  parts.push(tank);
+
+  // Steel roof rim + hatch cap
+  const rim = paintGeoColor(new THREE.CylinderGeometry(1.26, 1.26, 0.14, 14), 0x5c362c);
+  rim.translate(-0.25, 2.52, 0);
+  parts.push(rim);
+  const hatch = paintGeoColor(new THREE.CylinderGeometry(0.32, 0.34, 0.24, 8), 0x4c4844);
+  hatch.translate(-0.05, 2.66, 0.25);
+  parts.push(hatch);
+
+  // Secondary smaller fuel cylinder & steel feeder pipeline
+  const sub = paintGeoGradientY(new THREE.CylinderGeometry(0.56, 0.58, 1.5, 10), 0x625e56, 0x8a8276, -0.75, 0.75);
+  sub.translate(1.25, 0.95, 0.55);
+  parts.push(sub);
+
+  const pipe = paintGeoColor(new THREE.CylinderGeometry(0.11, 0.11, 2.4, 6), 0x58524c);
+  pipe.rotateZ(Math.PI / 2);
+  pipe.translate(1.1, 1.25, -0.45);
+  parts.push(pipe);
+
+  const strut = paintGeoColor(new THREE.BoxGeometry(0.18, 1.25, 0.18), 0x4a453e);
+  strut.translate(2.0, 0.62, -0.45);
+  parts.push(strut);
+
+  const merged = mergeGeometries(parts);
+  parts.forEach((p) => p.dispose());
+  merged.computeVertexNormals();
+  return merged;
+}
+
+/**
+ * Weathered wooden desert roadside fence (posts + dual rails, 5.4m span).
+ */
+function buildWoodenFenceGeometry() {
+  const parts = [];
+  const posts = [-2.4, -0.8, 0.8, 2.4];
+  for (const z of posts) {
+    const p = paintGeoGradientY(new THREE.BoxGeometry(0.16, 1.15, 0.16), 0x4e3924, 0x7c5e3f, -0.57, 0.57);
+    p.translate(0, 0.55, z);
+    parts.push(p);
+  }
+  for (const y of [0.42, 0.86]) {
+    const rail = paintGeoColor(new THREE.BoxGeometry(0.08, 0.12, 5.1), 0x856645);
+    rail.translate(0, y, 0);
+    parts.push(rail);
+  }
+  const merged = mergeGeometries(parts);
+  parts.forEach((p) => p.dispose());
+  merged.computeVertexNormals();
+  return merged;
+}
+
+/**
+ * Khaki-olive desert military field tent + sandbag skirt.
+ */
+function buildMilitaryTentGeometry() {
+  const parts = [];
+  // Main pitched tent walls
+  const body = paintGeoGradientY(new THREE.BoxGeometry(2.6, 1.25, 3.6), 0x726748, 0x948763, -0.62, 0.62);
+  body.translate(0, 0.62, 0);
+  parts.push(body);
+
+  // Pitched canvas roof (triangular prism via 3-sided cylinder)
+  const roof = paintGeoGradientY(new THREE.CylinderGeometry(1.55, 1.55, 3.8, 3), 0x8a7d5a, 0xa89b74, -1.9, 1.9);
+  roof.rotateX(Math.PI / 2);
+  roof.scale(1.0, 0.55, 1.0);
+  roof.translate(0, 1.58, 0);
+  parts.push(roof);
+
+  // Sandbag perimeter skirting
+  for (const side of [-1, 1]) {
+    const sb = paintGeoColor(new THREE.BoxGeometry(0.42, 0.42, 3.7), 0xa8956e);
+    sb.translate(side * 1.48, 0.21, 0);
+    parts.push(sb);
+  }
+
+  const merged = mergeGeometries(parts);
+  parts.forEach((p) => p.dispose());
+  merged.computeVertexNormals();
+  return merged;
+}
+
+/**
+ * Stacked wooden military supply crates + red/olive fuel barrels.
+ */
+function buildSupplyCratesGeometry() {
+  const parts = [];
+  const c1 = paintGeoGradientY(new THREE.BoxGeometry(1.15, 0.95, 1.15), 0x6e5536, 0x9a7a50, -0.47, 0.47);
+  c1.translate(-0.55, 0.47, 0.25);
+  parts.push(c1);
+
+  const c2 = paintGeoGradientY(new THREE.BoxGeometry(0.95, 0.85, 0.95), 0x5c4b34, 0x856c4a, -0.42, 0.42);
+  c2.rotateY(0.35);
+  c2.translate(0.58, 0.42, -0.25);
+  parts.push(c2);
+
+  const c3 = paintGeoColor(new THREE.BoxGeometry(0.72, 0.65, 0.72), 0x8f7249);
+  c3.rotateY(-0.28);
+  c3.translate(-0.48, 1.26, 0.22);
+  parts.push(c3);
+
+  // Two fuel barrels beside the crates
+  const d1 = paintGeoGradientY(new THREE.CylinderGeometry(0.28, 0.28, 0.88, 10), 0x72231a, 0xa83828, -0.44, 0.44);
+  d1.translate(0.75, 0.44, 0.78);
+  parts.push(d1);
+
+  const d2 = paintGeoGradientY(new THREE.CylinderGeometry(0.28, 0.28, 0.88, 10), 0x3b4828, 0x586b3c, -0.44, 0.44);
+  d2.translate(1.25, 0.44, 0.45);
+  parts.push(d2);
+
+  const merged = mergeGeometries(parts);
+  parts.forEach((p) => p.dispose());
+  merged.computeVertexNormals();
   return merged;
 }
 
@@ -1369,16 +1659,15 @@ export class PropsRenderer {
         });
       }
 
-      // Raised concrete curbs + hazard guardrails + riveted steel Warren trusses
-      const trussH = 2.75;
-      const bays = Math.max(3, Math.round(len / 4.5));
-      const bayLen = len / bays;
+      // Sleek low-profile military highway guardrails & concrete curbs (100% unobstructed tank convoy view!)
+      const railH = 1.05;
+      const postCount = Math.max(8, Math.round(len / 2.2));
 
       for (const side of [-1, 1]) {
-        const sx = side * (halfW - 0.25);
+        const sx = side * (halfW - 0.28);
 
-        // Concrete side curb (UV scaled to match vertical/longitudinal concrete curb look)
-        intactBatch.add(new THREE.BoxGeometry(0.58, 0.64, len), concreteMat, {
+        // Weathered sandstone-concrete bridge parapet curb
+        intactBatch.add(new THREE.BoxGeometry(0.62, 0.56, len), concreteMat, {
           x: sx,
           y: 0.22,
           uvScaleX: 0.3,
@@ -1387,92 +1676,53 @@ export class PropsRenderer {
           receiveShadow: true,
         });
 
-        // Lower riveted steel side plate girder
-        intactBatch.add(new THREE.BoxGeometry(0.24, 0.44, len * 0.98), steelMat, {
-          x: side * (halfW + 0.05),
-          y: -0.1,
+        // Lower weathered steel box girder along outer deck edge
+        intactBatch.add(new THREE.BoxGeometry(0.28, 0.52, len * 0.99), steelMat, {
+          x: side * (halfW + 0.06),
+          y: -0.14,
           castShadow: true,
         });
 
-        // Top riveted steel chord
-        intactBatch.add(new THREE.BoxGeometry(0.32, 0.32, len * 0.92), steelMat, {
+        // Sleek dual horizontal steel highway guardrails
+        intactBatch.add(new THREE.BoxGeometry(0.14, 0.14, len * 0.96), steelMat, {
           x: sx,
-          y: trussH,
+          y: railH,
+          colorHex: DARK_STEEL_TINT,
           castShadow: true,
         });
-
-        // High-vis yellow hazard guardrail
-        intactBatch.add(new THREE.BoxGeometry(0.14, 0.2, len * 0.95), paintMat, {
-          x: side * (halfW - 0.56),
-          y: 0.74,
-          colorHex: 0xe6ab22,
+        intactBatch.add(new THREE.BoxGeometry(0.12, 0.10, len * 0.96), steelMat, {
+          x: sx,
+          y: railH - 0.34,
+          colorHex: DARK_STEEL_TINT,
           castShadow: false,
-          receiveShadow: true,
         });
 
-        // Vertical posts, steel gusset plates & diagonal Warren braces
-        for (let i = 0; i <= bays; i++) {
-          const z = -len * 0.46 + (i / bays) * (len * 0.92);
-          intactBatch.add(new THREE.BoxGeometry(0.28, trussH, 0.28), steelMat, {
-            x: sx,
-            y: trussH * 0.5,
-            z,
-            uvScaleX: 0.225,
-            uvScaleY: 2.8,
-            castShadow: true,
-          });
-
-          // Riveted gusset joint plate at top
-          intactBatch.add(new THREE.BoxGeometry(0.34, 0.42, 0.48), steelMat, {
-            x: sx,
-            y: trussH - 0.14,
-            z,
-            colorHex: DARK_STEEL_TINT,
-            castShadow: false,
-          });
-
-          if (i < bays) {
-            const zMid = z + (len * 0.92) / (bays * 2);
-            const diagLen = Math.hypot(bayLen * 0.92, trussH - 0.35);
-            const tilt = Math.atan2(trussH - 0.35, bayLen * 0.92);
-            intactBatch.add(new THREE.BoxGeometry(0.18, 0.2, diagLen), steelMat, {
+        // Evenly spaced steel railing stanchions & bridgehead concrete bollards
+        for (let i = 0; i <= postCount; i++) {
+          const z = -len * 0.48 + (i / postCount) * (len * 0.96);
+          const isEnd = i === 0 || i === postCount;
+          if (isEnd) {
+            intactBatch.add(new THREE.BoxGeometry(0.72, 1.25, 0.72), concreteMat, {
               x: sx,
-              y: trussH * 0.52,
-              z: zMid,
-              rx: i % 2 === 0 ? tilt : -tilt,
-              colorHex: DARK_STEEL_TINT,
+              y: 0.52,
+              z,
               castShadow: true,
+              receiveShadow: true,
             });
-          }
-        }
-      }
-
-      // Overhead portal cross-beams + diagonal corner knee braces
-      const portals = Math.max(2, bays - 1);
-      for (let i = 0; i < portals; i++) {
-        const z = lerp(-len * 0.38, len * 0.38, portals === 1 ? 0.5 : i / (portals - 1));
-        intactBatch.add(new THREE.BoxGeometry(wid - 0.28, 0.3, 0.34), steelMat, {
-          y: trussH,
-          z,
-          castShadow: true,
-        });
-
-        for (const side of [-1, 1]) {
-          intactBatch.add(new THREE.BoxGeometry(0.95, 0.16, 0.18), steelMat, {
-            x: side * (halfW - 0.65),
-            y: trussH - 0.38,
-            z,
-            rz: side * 0.72,
-            colorHex: DARK_STEEL_TINT,
-            castShadow: false,
-          });
-          // Glowing HDR amber bridge crossing beacons on end portals
-          if (i === 0 || i === portals - 1) {
-            intactBatch.add(new THREE.BoxGeometry(0.24, 0.24, 0.24), bridgeBeaconMat, {
-              x: side * (halfW - 0.25),
-              y: trussH + 0.24,
+            // Subtle warm amber reflector cap on bridgehead bollards
+            intactBatch.add(new THREE.BoxGeometry(0.22, 0.16, 0.22), bridgeBeaconMat, {
+              x: sx,
+              y: 1.22,
               z,
               castShadow: false,
+            });
+          } else {
+            intactBatch.add(new THREE.BoxGeometry(0.16, railH - 0.35, 0.16), steelMat, {
+              x: sx,
+              y: 0.38 + (railH - 0.35) * 0.5,
+              z,
+              colorHex: DARK_STEEL_TINT,
+              castShadow: true,
             });
           }
         }
@@ -2800,6 +3050,10 @@ export class PropsRenderer {
       rock: [],
       barrier: [],
       lamp: [],
+      oiltank: [],
+      fence: [],
+      tent: [],
+      crates: [],
     };
     for (const a of anchors) {
       if (groups[a.kind]) groups[a.kind].push(a);
@@ -2824,7 +3078,7 @@ export class PropsRenderer {
       this.root.add(inst);
     };
 
-    // 1. Concrete Battlefield Ruins (castShadow = false to eliminate ground clutter shadow cost)
+    // 1. Concrete Battlefield Ruins
     if (groups.ruin.length) {
       const ruinMat = this._makePBRMat('concrete', 1, 1, {
         color: 0xc2beb5,
@@ -2833,10 +3087,10 @@ export class PropsRenderer {
         normalScale: 1.15,
         vertexColors: true,
       });
-      addInstanced(groups.ruin, buildRuinGeometry(), ruinMat, false, true);
+      addInstanced(groups.ruin, buildRuinGeometry(), ruinMat, true, true);
     }
 
-    // 2. Multi-Tiered Organic Trees (castShadow = true ONLY on big tree canopies!)
+    // 2. Arched Multi-Frond Desert Palm Trees / Broadleaf Trees (trunks & serrated fronds cast crisp shadows!)
     if (groups.tree.length) {
       const zone = mapSpec.zoneType || 'yellow';
       const barkPBR = this._getBarkPBR();
@@ -2845,39 +3099,90 @@ export class PropsRenderer {
         normalMap: barkPBR ? barkPBR.normal : null,
         normalScale: new THREE.Vector2(1.25, 1.25),
         vertexColors: true,
-        roughness: 0.92,
+        roughness: 0.90,
         metalness: 0.03,
         envMapIntensity: 0.65,
       });
-      addInstanced(groups.tree, buildTreeTrunkGeometry(zone), trunkMat, false, true);
+      addInstanced(groups.tree, buildTreeTrunkGeometry(zone), trunkMat, true, true);
 
       const foliageGeo = buildTreeFoliageGeometry(zone);
       if (foliageGeo) {
+        const isPalm = zone === 'yellow';
+        const palmTex = isPalm ? (this._palmFrondTex || (this._palmFrondTex = createPalmFrondTexture())) : null;
         const foliageMat = new THREE.MeshStandardMaterial({
+          map: palmTex,
+          alphaTest: isPalm ? 0.36 : 0,
           vertexColors: true,
-          roughness: 0.86,
-          metalness: 0.02,
+          roughness: isPalm ? 0.82 : 0.78,
+          metalness: 0.03,
           envMapIntensity: 0.72,
+          side: isPalm ? THREE.DoubleSide : THREE.FrontSide,
           flatShading: false,
         });
         addInstanced(groups.tree, foliageGeo, foliageMat, true, true);
       }
     }
 
-    // 3. Sculpted Displaced Rocky Boulders (castShadow = false)
+    // 3. Sculpted Striated Sandstone Boulders (warm shadow-casting desert rock!)
     if (groups.rock.length) {
       const rockMat = this._makePBRMat('rock', 1, 1, {
-        color: 0xffffff,
-        roughness: 0.9,
-        metalness: 0.06,
+        color: mapSpec.zoneType === 'yellow' ? 0xf2d9ba : 0xffffff,
+        roughness: 0.88,
+        metalness: 0.05,
         normalScale: 1.35,
         vertexColors: true,
-        envMapIntensity: 0.75,
+        envMapIntensity: 0.72,
       });
-      addInstanced(groups.rock, buildRockGeometry(mapSpec.zoneType), rockMat, false, true);
+      addInstanced(groups.rock, buildRockGeometry(mapSpec.zoneType), rockMat, true, true);
     }
 
-    // 4. Concrete Highway Jersey Barriers (castShadow = false)
+    // 4. Industrial Oil Storage Tanks & Pipelines (weathered PBR steel!)
+    if (groups.oiltank.length) {
+      const oilMat = this._makePBRMat('steel', 1, 1, {
+        color: 0xd8c6b8,
+        roughness: 0.72,
+        metalness: 0.34,
+        normalScale: 1.15,
+        vertexColors: true,
+        envMapIntensity: 0.82,
+      });
+      addInstanced(groups.oiltank, buildOilTankGeometry(), oilMat, true, true);
+    }
+
+    // 5. Weathered Wooden Roadside Fences
+    if (groups.fence.length) {
+      const fenceMat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.90,
+        metalness: 0.04,
+        envMapIntensity: 0.62,
+      });
+      addInstanced(groups.fence, buildWoodenFenceGeometry(), fenceMat, true, true);
+    }
+
+    // 6. Khaki-Olive Military Field Tents
+    if (groups.tent.length) {
+      const tentMat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.92,
+        metalness: 0.02,
+        envMapIntensity: 0.60,
+      });
+      addInstanced(groups.tent, buildMilitaryTentGeometry(), tentMat, true, true);
+    }
+
+    // 7. Stacked Supply Crates & Fuel Drums
+    if (groups.crates.length) {
+      const crateMat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.78,
+        metalness: 0.18,
+        envMapIntensity: 0.72,
+      });
+      addInstanced(groups.crates, buildSupplyCratesGeometry(), crateMat, true, true);
+    }
+
+    // 8. Concrete Highway Jersey Barriers
     if (groups.barrier.length) {
       const barrierMat = this._makePBRMat('concrete', 1, 1, {
         color: 0xffffff,
@@ -2886,7 +3191,7 @@ export class PropsRenderer {
         normalScale: 1.0,
         vertexColors: true,
       });
-      addInstanced(groups.barrier, buildBarrierGeometry(), barrierMat, false, true);
+      addInstanced(groups.barrier, buildBarrierGeometry(), barrierMat, true, true);
     }
 
     // 5. Highway Streetlamps with Warm Glowing Amber Luminaires, Halos & Ground Light Pools (castShadow = false)

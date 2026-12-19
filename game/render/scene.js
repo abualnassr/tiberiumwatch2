@@ -17,9 +17,9 @@ const IS_TOUCH_DEVICE =
     (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
     /iPad|iPhone|iPod|Android/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || ''));
 const QUALITY_PRESETS = {
-  low: { pixelRatioCap: 1.2, shadowMapSize: 1024, shadowExtent: 60, shadowInterval: 2, maxPointLights: 3, bloom: 0.36, samples: 0 },
-  medium: { pixelRatioCap: 1.55, shadowMapSize: 1024, shadowExtent: 68, shadowInterval: 1, maxPointLights: 3, bloom: 0.48, samples: 2 },
-  high: { pixelRatioCap: 2.0, shadowMapSize: 2048, shadowExtent: 76, shadowInterval: 1, maxPointLights: 3, bloom: 0.56, samples: 4 },
+  low: { pixelRatioCap: 1.2, shadowMapSize: 1024, shadowExtent: 54, shadowInterval: 2, maxPointLights: 3, bloom: 0.24, samples: 0 },
+  medium: { pixelRatioCap: 1.6, shadowMapSize: 2048, shadowExtent: 56, shadowInterval: 1, maxPointLights: 3, bloom: 0.30, samples: 2 },
+  high: { pixelRatioCap: 2.0, shadowMapSize: 4096, shadowExtent: 58, shadowInterval: 1, maxPointLights: 3, bloom: 0.36, samples: 4 },
 };
 const ADAPTIVE_MIN_PIXEL_RATIO = 1.15;
 const ADAPTIVE_DT_THRESHOLD = 0.028; // Only gently step down if sustained <35 FPS
@@ -384,18 +384,18 @@ export class SceneRenderer {
     this.sunLight.color.copy(this._sunColor);
     this.sunLight.intensity = this._baseSunIntensity;
 
-    this._baseHemiIntensity = spec.zoneType === 'red' ? 0.96 : 1.12;
-    this.hemiLight.color.setHex(spec.hemiSky ?? 0x7aa4d4);
-    this.hemiLight.groundColor.setHex(spec.hemiGround ?? 0x644730);
+    this._baseHemiIntensity = spec.zoneType === 'red' ? 0.96 : spec.zoneType === 'yellow' ? 1.18 : 1.12;
+    this.hemiLight.color.setHex(spec.hemiSky ?? 0x9ac6ee);
+    this.hemiLight.groundColor.setHex(spec.hemiGround ?? 0xa2794c);
     this.hemiLight.intensity = this._baseHemiIntensity;
 
     // Opposite-side cool fill light keeps shadowed armor faces & bridge trusses legible
-    this.rimLight.color.setHex(spec.hemiSky ?? 0x7aa4d4);
-    this.rimLight.position.set(-this._sunDir.x * 110, 60, -this._sunDir.z * 110);
-    this.rimLight.intensity = spec.zoneType === 'red' ? 0.68 : 0.58;
+    this.rimLight.color.setHex(spec.hemiSky ?? 0x9ac6ee);
+    this.rimLight.position.set(-this._sunDir.x * 110, 58, -this._sunDir.z * 110);
+    this.rimLight.intensity = spec.zoneType === 'red' ? 0.68 : 0.48;
 
-    const fogHex = spec.fogColor ?? 0x262018;
-    const fogDensity = spec.zoneType === 'red' ? 0.0029 : spec.zoneType === 'blue' ? 0.0019 : 0.0022;
+    const fogHex = spec.fogColor ?? 0xc8a372;
+    const fogDensity = spec.zoneType === 'red' ? 0.0029 : spec.zoneType === 'blue' ? 0.0015 : 0.0011;
     this.scene.fog = new THREE.FogExp2(fogHex, fogDensity);
     this.scene.background = new THREE.Color(fogHex);
 

@@ -212,7 +212,7 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
     { x: 30, z: 4, blue: true, radius: 10.5 },    // Contested SE-Center Blue
   ];
 
-  // Scenic corner ridges / mesas to frame the battlefield
+  // Scenic corner ridges & sculpted sandstone mesas framing the battlefield & central bridge
   const ridgeCenters = [
     { x: -84, z: -76, r: 18, h: 6.2 },
     { x: 84, z: 76, r: 18, h: 6.2 },
@@ -220,6 +220,9 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
     { x: 84, z: -18, r: 13, h: 4.8 },
     { x: -18, z: -84, r: 14, h: 5.0 },
     { x: 18, z: 84, r: 14, h: 5.0 },
+    // Sculpted sandstone mounds overlooking the central turquoise river & bridge!
+    { x: -16, z: -15, r: 9.2, h: 3.8 },
+    { x: 16, z: 15, r: 9.2, h: 3.8 },
   ];
 
   // Helper to check if point is within a bridge deck projection
@@ -232,6 +235,7 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
   }
 
   // 1) Synthesize terrain heights & splat weights across 181x181 vertices
+  const isDesert = !isSmallTown && !isRedzone;
   for (let gz = 0; gz < VERTS; gz++) {
     const wz = -MAP_HALF + gz * CELL_SIZE;
     for (let gx = 0; gx < VERTS; gx++) {
@@ -241,15 +245,15 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
       // Rolling natural noise
       const n1 = fbm2(wx * 0.022, wz * 0.022, seed + 17, 4);
       const n2 = fbm2(wx * 0.065, wz * 0.065, seed + 91, 3);
-      const roughAmp = isRedzone ? 2.1 : isSmallTown ? 0.9 : 1.45;
-      let h = midGroundH + (n1 - 0.5) * roughAmp + (n2 - 0.5) * 0.45;
+      const roughAmp = isRedzone ? 2.1 : isSmallTown ? 0.9 : 1.35;
+      let h = midGroundH + (n1 - 0.5) * roughAmp + (n2 - 0.5) * 0.38;
 
       // Corner tactical ridges / mesas
       for (let r = 0; r < ridgeCenters.length; r++) {
         const rc = ridgeCenters[r];
         const d = Math.hypot(wx - rc.x, wz - rc.z);
         if (d < rc.r * 1.4) {
-          const t = 1 - smoothstep(rc.r * 0.45, rc.r * 1.35, d);
+          const t = 1 - smoothstep(rc.r * 0.42, rc.r * 1.32, d);
           h += t * rc.h * (0.85 + 0.3 * n2);
         }
       }
@@ -302,7 +306,7 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
           // Blend road height smoothly between plateau and midground
           const desiredRoadH = lerp(midGroundH, basePlateH, clamp(wBase * 1.15, 0, 1));
           const expBlend = lerp(desiredRoadH, expPlateH, wExp);
-          h = lerp(h, expBlend, rampT * 0.78);
+          h = lerp(h, expBlend, rampT * 0.82);
           roadWeight = Math.max(roadWeight, 1 - smoothstep(rw * 0.58, rw * 1.15, dr));
         }
       }
@@ -313,13 +317,13 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
       const cU = channelCenterU(v);
       const distToChannel = Math.abs(u - cU);
       // Slight width variation along channel
-      const localHalfW = channelHalfWidth + Math.sin(v * 0.07) * 0.85;
-      if (distToChannel < localHalfW + 5.5) {
-        const bankT = 1 - smoothstep(localHalfW - 1.2, localHalfW + 5.0, distToChannel);
-        const bedH = waterLevel - 2.2 - (1 - smoothstep(0, localHalfW * 0.7, distToChannel)) * 0.8;
+      const localHalfW = channelHalfWidth + Math.sin(v * 0.07) * 0.95;
+      if (distToChannel < localHalfW + 6.5) {
+        const bankT = 1 - smoothstep(localHalfW - 1.5, localHalfW + 6.0, distToChannel);
+        const bedH = waterLevel - 2.35 - (1 - smoothstep(0, localHalfW * 0.72, distToChannel)) * 0.85;
         h = lerp(h, bedH, bankT);
         // Clear asphalt inside water channel (bridge mesh renders its own deck!)
-        if (distToChannel < localHalfW + 0.5) {
+        if (distToChannel < localHalfW + 0.6) {
           roadWeight *= smoothstep(localHalfW - 1.0, localHalfW + 1.5, distToChannel);
         }
       }
@@ -342,29 +346,32 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
       heights[idx] = h;
 
       // Compute splat channels: R=baseTex, G=rock/cliff, B=asphalt road, A=concrete pad
-      // Concrete pads on main base plateaus & bridgehead plazas
+      // On Desert (Dustbowl), bases sit directly on natural wind-rippled golden sand (no giant grey checkerboard circle!)
       let concreteW = 0;
-      const dC0 = Math.hypot(wx - s0.x, wz - s0.z);
-      const dC1 = Math.hypot(wx - s1.x, wz - s1.z);
-      concreteW = Math.max(
-        1 - smoothstep(12, 20, dC0),
-        1 - smoothstep(12, 20, dC1),
-        (1 - smoothstep(6, 11, dExp0)) * 0.65,
-        (1 - smoothstep(6, 11, dExp1)) * 0.65
-      );
+      if (!isDesert) {
+        const dC0 = Math.hypot(wx - s0.x, wz - s0.z);
+        const dC1 = Math.hypot(wx - s1.x, wz - s1.z);
+        concreteW = Math.max(
+          1 - smoothstep(12, 20, dC0),
+          1 - smoothstep(12, 20, dC1),
+          (1 - smoothstep(6, 11, dExp0)) * 0.65,
+          (1 - smoothstep(6, 11, dExp1)) * 0.65
+        );
+      }
 
-      // Rock on high elevations, riverbanks, and ridges
-      let rockW = clamp((h - (basePlateH + 0.35)) * 0.35, 0, 1);
-      if (distToChannel < localHalfW + 4.2 && distToChannel > localHalfW - 2.0) {
+      // Rock on sculpted mesas/ridges (and non-desert riverbanks; desert keeps golden sandy beaches!)
+      let rockW = clamp((h - (basePlateH + (isDesert ? 0.55 : 0.35))) * 0.42, 0, 1);
+      if (!isDesert && distToChannel < localHalfW + 4.2 && distToChannel > localHalfW - 2.0) {
         rockW = Math.max(rockW, 0.72);
       }
       if (isRedzone) {
         rockW = Math.max(rockW, 0.35 + (n1 - 0.4) * 0.4);
       }
 
-      const asphaltW = clamp(roadWeight, 0, 1);
+      // On Desert, 3D razor-sharp highway ribbon renders the asphalt; splatmap stays soft shoulder dirt!
+      const asphaltW = isDesert ? clamp(roadWeight * 0.25, 0, 0.35) : clamp(roadWeight, 0, 1);
       concreteW = clamp(concreteW * (1 - asphaltW * 0.8), 0, 1);
-      rockW = clamp(rockW * (1 - asphaltW * 0.9) * (1 - concreteW * 0.7), 0, 1);
+      rockW = clamp(rockW * (1 - roadWeight * 0.92) * (1 - concreteW * 0.7), 0, 1);
       let baseW = Math.max(0.05, 1 - rockW - asphaltW - concreteW);
 
       const sum = baseW + rockW + asphaltW + concreteW;
@@ -711,11 +718,11 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
     return true;
   }
 
-  // Streetlamps & concrete barriers flanking roads
+  // Streetlamps, wooden fences & concrete barriers flanking roads
   for (let s = 0; s < roadSegments.length; s++) {
     const [ax, az, bx, bz, rw] = roadSegments[s];
     const segLen = Math.hypot(bx - ax, bz - az);
-    const steps = Math.max(1, Math.floor(segLen / 18));
+    const steps = Math.max(1, Math.floor(segLen / (isDesert ? 13 : 18)));
     const dx = (bx - ax) / segLen;
     const dz = (bz - az) / segLen;
     const nx = -dz;
@@ -723,31 +730,117 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
     const roadYaw = Math.atan2(dx, dz);
     for (let k = 1; k < steps; k++) {
       const t = k / steps;
-      const side = (k % 2 === 0 ? 1 : -1) * (rw + 2.1);
+      const sideSign = k % 2 === 0 ? 1 : -1;
+      const side = sideSign * (rw + (isDesert ? 2.5 : 2.1));
       const px = lerp(ax, bx, t) + nx * side;
       const pz = lerp(az, bz, t) + nz * side;
       if (!isClearForProp(px, pz, true)) continue;
+      if (isDesert) {
+        const pick = k % 5;
+        const kind = pick === 0 ? 'oiltank' : pick === 2 ? 'crates' : pick === 4 ? 'tree' : 'fence';
+        propAnchors.push({
+          kind,
+          x: px,
+          y: rawHeightAt(px, pz),
+          z: pz,
+          yaw: kind === 'fence' ? roadYaw : roadYaw + (sideSign > 0 ? 0 : Math.PI),
+          scale: kind === 'fence' ? 1.0 : randRange(rng, 0.92, 1.22),
+        });
+      } else {
+        propAnchors.push({
+          kind: k % 3 === 0 ? 'barrier' : 'lamp',
+          x: px,
+          y: rawHeightAt(px, pz),
+          z: pz,
+          yaw: roadYaw + (side > 0 ? 0 : Math.PI),
+          scale: randRange(rng, 0.9, 1.15),
+        });
+      }
+    }
+  }
+
+  // Oasis Palm Groves lining the golden sandy riverbanks on Desert (casting crisp frond shadows onto turquoise water!)
+  if (isDesert) {
+    for (let v = -96; v <= 96; v += 14) {
+      const cU = channelCenterU(v);
+      for (const bankSide of [-1, 1]) {
+        const bankU = cU + bankSide * (channelHalfWidth + 3.4 + randRange(rng, 0, 2.8));
+        const bx = (v + bankU) * INV_SQRT2;
+        const bz = (v - bankU) * INV_SQRT2;
+        if (Math.abs(bx) > MAP_HALF - 7 || Math.abs(bz) > MAP_HALF - 7) continue;
+        // Skip directly on bridges or road lanes
+        let blocked = false;
+        for (let i = 0; i < initialBridges.length; i++) {
+          if (dist(bx, bz, initialBridges[i].x, initialBridges[i].z) < initialBridges[i].length * 0.56) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+        for (let s = 0; s < roadSegments.length; s++) {
+          const seg = roadSegments[s];
+          if (distToSegment(bx, bz, seg[0], seg[1], seg[2], seg[3]) < seg[4] + 2.4) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+        const bh = rawHeightAt(bx, bz);
+        if (bh < waterLevel + 0.35) continue;
+        // Cluster of 1-2 oasis palms
+        const clusterCnt = rng() < 0.65 ? 2 : 1;
+        for (let c = 0; c < clusterCnt; c++) {
+          const px = bx + (c === 0 ? 0 : randRange(rng, -2.6, 2.6));
+          const pz = bz + (c === 0 ? 0 : randRange(rng, -2.6, 2.6));
+          const py = rawHeightAt(px, pz);
+          if (py < waterLevel + 0.3) continue;
+          propAnchors.push({
+            kind: 'tree',
+            x: px,
+            y: py,
+            z: pz,
+            yaw: randRange(rng, 0, Math.PI * 2),
+            scale: randRange(rng, 0.92, 1.38),
+          });
+        }
+      }
+    }
+
+    // Perimeter outpost dressing near both bases & bridge approaches (oil tanks, military tents, crates, palms)
+    const desertOutpostSpots = [
+      { kind: 'oiltank', x: -16, z: 22, yaw: 0.4, scale: 1.08 },
+      { kind: 'oiltank', x: 16, z: -22, yaw: 3.5, scale: 1.08 },
+      { kind: 'tent', x: -38, z: 48, yaw: -0.78, scale: 1.05 },
+      { kind: 'tent', x: 38, z: -48, yaw: 2.35, scale: 1.05 },
+      { kind: 'crates', x: -24, z: 28, yaw: 0.6, scale: 1.05 },
+      { kind: 'crates', x: 24, z: -28, yaw: -2.4, scale: 1.05 },
+      { kind: 'tree', x: -46, z: 72, yaw: 1.2, scale: 1.22 },
+      { kind: 'tree', x: -76, z: 48, yaw: 2.8, scale: 1.15 },
+      { kind: 'tree', x: 46, z: -72, yaw: 0.4, scale: 1.22 },
+      { kind: 'tree', x: 76, z: -48, yaw: 4.1, scale: 1.15 },
+    ];
+    for (const spot of desertOutpostSpots) {
       propAnchors.push({
-        kind: k % 3 === 0 ? 'barrier' : 'lamp',
-        x: px,
-        y: rawHeightAt(px, pz),
-        z: pz,
-        yaw: roadYaw + (side > 0 ? 0 : Math.PI),
-        scale: randRange(rng, 0.9, 1.15),
+        kind: spot.kind,
+        x: spot.x,
+        y: rawHeightAt(spot.x, spot.z),
+        z: spot.z,
+        yaw: spot.yaw,
+        scale: spot.scale,
       });
     }
   }
 
-  // Scattered organic / tactical dressing (rocks, trees, ruins)
-  const targetScatter = isSmallTown ? 130 : isRedzone ? 120 : 115;
-  for (let attempt = 0; attempt < 900 && propAnchors.length < targetScatter + 40; attempt++) {
+  // Scattered organic / tactical dressing (palms, rocks, fences, oil tanks, tents, crates, ruins)
+  const targetScatter = isSmallTown ? 130 : isRedzone ? 120 : 148;
+  for (let attempt = 0; attempt < 950 && propAnchors.length < targetScatter + 50; attempt++) {
     const px = randRange(rng, -MAP_HALF + 6, MAP_HALF - 6);
     const pz = randRange(rng, -MAP_HALF + 6, MAP_HALF - 6);
     if (!isClearForProp(px, pz, false)) continue;
     // Keep spacing from existing props
     let tooClose = false;
-    for (let j = propAnchors.length - 1; j >= Math.max(0, propAnchors.length - 40); j--) {
-      if (dist2(px, pz, propAnchors[j].x, propAnchors[j].z) < 22) {
+    for (let j = propAnchors.length - 1; j >= Math.max(0, propAnchors.length - 44); j--) {
+      if (dist2(px, pz, propAnchors[j].x, propAnchors[j].z) < 20) {
         tooClose = true;
         break;
       }
@@ -760,7 +853,7 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
     } else if (isRedzone) {
       kind = r < 0.52 ? 'rock' : r < 0.82 ? 'ruin' : 'tree';
     } else {
-      kind = r < 0.48 ? 'rock' : r < 0.76 ? 'ruin' : r < 0.92 ? 'tree' : 'barrier';
+      kind = r < 0.44 ? 'tree' : r < 0.68 ? 'rock' : r < 0.78 ? 'oiltank' : r < 0.87 ? 'crates' : r < 0.94 ? 'tent' : 'ruin';
     }
     propAnchors.push({
       kind,
@@ -768,7 +861,7 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
       y: rawHeightAt(px, pz),
       z: pz,
       yaw: randRange(rng, 0, Math.PI * 2),
-      scale: randRange(rng, 0.78, 1.45),
+      scale: randRange(rng, 0.84, 1.38),
     });
   }
 
@@ -951,7 +1044,8 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
         }
         if (closedStamp[nIdx] === stamp) continue;
 
-        const tentativeG = curG + DIR_COST[d];
+        const isRoadOrBridge = (grid[nIdx] & CELL_BRIDGE) !== 0 || splat[(nz * VERTS + nx) * 4 + 2] > 24;
+        const tentativeG = curG + DIR_COST[d] * (isRoadOrBridge ? 0.78 : 1.0);
         if (visitedStamp[nIdx] !== stamp || tentativeG < gScore[nIdx]) {
           visitedStamp[nIdx] = stamp;
           gScore[nIdx] = tentativeG;
@@ -1169,6 +1263,7 @@ export function generateMap(mapId = 'dustbowl', seed = 1337) {
     initialTiberiumFields,
     initialGarrisons,
     initialSpikes,
+    roadSegments,
     propAnchors,
     activeBridges,
     setBridgeDestroyed,

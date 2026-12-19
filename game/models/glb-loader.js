@@ -188,9 +188,9 @@ async function parseGLBToPBRParts(buf, targetSpan = 3.5) {
     const emTex = mt && mt.emissiveTexture ? await getTex(mt.emissiveTexture, true) : null;
     const ef = (mt && mt.emissiveFactor) || (emTex ? [1, 1, 1] : [0, 0, 0]);
 
-    // Next-Gen Material Upgrade: crisp roughness/metalness clamp & rich HDR environment response
-    const rawRough = pbr.roughnessFactor !== undefined ? pbr.roughnessFactor : 0.65;
-    const rawMetal = pbr.metallicFactor !== undefined ? pbr.metallicFactor : 0.42;
+    // Next-Gen Military PBR Upgrade: weathered matte armor roughness + natural desert-olive camo grading
+    const rawRough = pbr.roughnessFactor !== undefined ? pbr.roughnessFactor : 0.68;
+    const rawMetal = pbr.metallicFactor !== undefined ? pbr.metallicFactor : 0.36;
     const mat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(bc[0], bc[1], bc[2]),
       map,
@@ -199,12 +199,27 @@ async function parseGLBToPBRParts(buf, targetSpan = 3.5) {
       normalMap: nrmTex,
       emissiveMap: emTex,
       emissive: new THREE.Color(ef[0], ef[1], ef[2]),
-      emissiveIntensity: emTex ? 2.25 : 1.0,
-      roughness: mrTex ? clamp(rawRough, 0.35, 0.92) : clamp(rawRough, 0.24, 0.84),
-      metalness: mrTex ? clamp(rawMetal, 0.2, 0.92) : clamp(rawMetal, 0.16, 0.85),
-      envMapIntensity: 1.35,
+      emissiveIntensity: emTex ? 1.35 : 0.72,
+      roughness: mrTex ? clamp(rawRough, 0.44, 0.94) : clamp(rawRough, 0.38, 0.88),
+      metalness: mrTex ? clamp(rawMetal, 0.14, 0.78) : clamp(rawMetal, 0.14, 0.72),
+      envMapIntensity: 1.05,
       side: mt && mt.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
     });
+    // Shift cartoon bright school-bus yellow into badass weathered C&C Generals desert olive-khaki steel
+    // while keeping Nod crimson, dark gunmetal treads, and cyan/teal IFF accents crisp!
+    mat.customProgramCacheKey = () => 'tw-v3-military-camo-pbr';
+    mat.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+        float twYellowAmt = clamp((diffuseColor.r * 0.65 + diffuseColor.g * 0.55 - diffuseColor.b * 1.15) * 1.35, 0.0, 1.0);
+        float twRedDom = smoothstep(0.16, 0.42, diffuseColor.r - diffuseColor.g);
+        float twGdiMask = twYellowAmt * (1.0 - twRedDom);
+        float twLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+        vec3 twOliveKhaki = vec3(twLum * 0.88, twLum * 0.84, twLum * 0.64);
+        diffuseColor.rgb = mix(diffuseColor.rgb, twOliveKhaki, twGdiMask * 0.72);`
+      );
+    };
     mat.userData.baseEmissiveIntensity = mat.emissiveIntensity;
     matCache[key] = mat;
     return mat;
@@ -425,24 +440,71 @@ function createSelectionRingTexture(hexStr) {
   cv.height = 128;
   const ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, 128, 128);
-  const g = ctx.createRadialGradient(64, 64, 42, 64, 64, 62);
-  g.addColorStop(0, 'rgba(0,0,0,0)');
-  g.addColorStop(0.55, hexStr + 'aa');
-  g.addColorStop(0.8, hexStr + 'ff');
-  g.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = g;
+  // Subtle crisp shadow-backed thin gold tactical ring (Generals-style, zero bloated neon!)
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.42)';
+  ctx.lineWidth = 4.5;
   ctx.beginPath();
-  ctx.arc(64, 64, 62, 0, Math.PI * 2);
-  ctx.fill();
-  // Crisp tactical ring ticks
+  ctx.arc(64, 64, 55, 0, Math.PI * 2);
+  ctx.stroke();
+
   ctx.strokeStyle = hexStr;
-  ctx.lineWidth = 4;
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.arc(64, 64, 55, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Four subtle tactical cardinal compass ticks
+  ctx.lineWidth = 2.6;
   for (let i = 0; i < 4; i++) {
-    const a0 = i * Math.PI * 0.5 + 0.16;
-    const a1 = (i + 1) * Math.PI * 0.5 - 0.16;
+    const a = i * Math.PI * 0.5;
     ctx.beginPath();
-    ctx.arc(64, 64, 54, a0, a1);
+    ctx.moveTo(64 + Math.cos(a) * 51, 64 + Math.sin(a) * 51);
+    ctx.lineTo(64 + Math.cos(a) * 59, 64 + Math.sin(a) * 59);
     ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createRotorBlurTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = 256;
+  cv.height = 256;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, 256, 256);
+
+  // Subtle spinning rotor disc air-blur ring
+  const rg = ctx.createRadialGradient(128, 128, 12, 128, 128, 122);
+  rg.addColorStop(0.0, 'rgba(30, 32, 34, 0.45)');
+  rg.addColorStop(0.25, 'rgba(38, 40, 42, 0.16)');
+  rg.addColorStop(0.84, 'rgba(42, 44, 46, 0.24)');
+  rg.addColorStop(0.95, 'rgba(210, 195, 150, 0.22)');
+  rg.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+  ctx.fillStyle = rg;
+  ctx.beginPath();
+  ctx.arc(128, 128, 122, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 4 motion-blurred dark composite helicopter blades sweeping cleanly around hub
+  for (let i = 0; i < 4; i++) {
+    const baseA = (i / 4) * Math.PI * 2;
+    for (let k = 0; k < 5; k++) {
+      const a = baseA - k * 0.095;
+      const alpha = 0.52 * (1 - k / 5.5);
+      ctx.save();
+      ctx.translate(128, 128);
+      ctx.rotate(a);
+      ctx.fillStyle = `rgba(24, 26, 28, ${alpha.toFixed(3)})`;
+      ctx.fillRect(10, -5 + k * 0.4, 110, 10 - k * 0.8);
+      // Subtle yellow-tan rotor tip safety stripe
+      if (k < 2) {
+        ctx.fillStyle = `rgba(218, 188, 96, ${(alpha * 0.85).toFixed(3)})`;
+        ctx.fillRect(108, -4.5, 9, 9);
+      }
+      ctx.restore();
+    }
   }
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -609,60 +671,60 @@ function createPalette(faction, pbrTex = null) {
 
   return {
     armor: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0xdcb45c : (steelMap ? 0x627084 : 0x3b4452),
+      color: isGdi ? 0xa69f7d : (steelMap ? 0x5c6674 : 0x383e48),
       map: isGdi ? concMap : steelMap,
       normalMap: steelNormal,
       normalScale: new THREE.Vector2(1.2, 1.2),
-      roughness: isGdi ? 0.44 : 0.36,
-      metalness: isGdi ? 0.48 : 0.66,
-      envMapIntensity: 1.48,
+      roughness: isGdi ? 0.58 : 0.46,
+      metalness: isGdi ? 0.34 : 0.54,
+      envMapIntensity: 1.15,
     }),
     darkMetal: (() => {
       const m = new THREE.MeshStandardMaterial({
-        color: isGdi ? 0xd2dce6 : 0xa0aec0,
+        color: isGdi ? 0xbcc4cc : 0x94a0b0,
         map: steelMap,
         normalMap: steelNormal,
         normalScale: new THREE.Vector2(1.25, 1.25),
-        roughness: isGdi ? 0.44 : 0.42,
-        metalness: isGdi ? 0.54 : 0.66,
-        envMapIntensity: 1.65,
+        roughness: isGdi ? 0.52 : 0.48,
+        metalness: isGdi ? 0.48 : 0.58,
+        envMapIntensity: 1.35,
       });
       if (isGdi) {
         m.onBeforeCompile = (shader) => {
           shader.fragmentShader = shader.fragmentShader.replace(
             '#include <map_fragment>',
             `#include <map_fragment>
-            diffuseColor.rgb = mix(diffuseColor.rgb * 2.25, vec3(0.46, 0.52, 0.58), 0.24);`
+            diffuseColor.rgb = mix(diffuseColor.rgb * 2.05, vec3(0.42, 0.46, 0.50), 0.28);`
           );
         };
       }
       return m;
     })(),
     trim: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0xb4c0cc : 0xd43648,
+      color: isGdi ? 0x98a4ad : 0xc4323c,
       map: isGdi ? concMap : steelMap,
       normalMap: steelNormal,
       normalScale: new THREE.Vector2(0.95, 0.95),
-      roughness: 0.36,
-      metalness: 0.58,
-      envMapIntensity: 1.55,
+      roughness: 0.46,
+      metalness: 0.46,
+      envMapIntensity: 1.25,
     }),
     concrete: new THREE.MeshStandardMaterial({
-      color: isGdi ? (concMap ? 0x9fa5ab : 0x6a7076) : (concMap ? 0x727882 : 0x454a54),
+      color: isGdi ? (concMap ? 0xafa798 : 0x7c766a) : (concMap ? 0x727882 : 0x454a54),
       map: concMap,
       normalMap: concNormal,
       normalScale: new THREE.Vector2(1.3, 1.3),
-      roughness: 0.85,
-      metalness: 0.12,
-      envMapIntensity: 1.22,
+      roughness: 0.88,
+      metalness: 0.08,
+      envMapIntensity: 1.05,
     }),
     glow: new THREE.MeshStandardMaterial({
       color: isGdi ? 0x5cd0ff : 0xff3042,
       emissive: isGdi ? 0x3ec6ff : 0xff2236,
-      emissiveIntensity: 3.1,
-      roughness: 0.2,
+      emissiveIntensity: 1.55,
+      roughness: 0.25,
       metalness: 0.2,
-      envMapIntensity: 1.5,
+      envMapIntensity: 1.2,
     }),
     hazard: new THREE.MeshStandardMaterial({
       color: isGdi ? 0xf2b830 : 0xd62434,
@@ -1629,10 +1691,12 @@ export class ModelManager {
       padDisc: new THREE.CircleGeometry(1.22, 24),
       vtolCone: new THREE.ConeGeometry(0.32, 1.45, 10, 1, true),
       vtolCore: new THREE.ConeGeometry(0.16, 0.92, 8, 1, true),
+      rotorDisc: new THREE.PlaneGeometry(5.6, 5.6),
     };
     // Pre-orient instanced ground planes flat on XZ (+Y normal) for zero-allocation matrix writes
     this._sharedGeo.shadowPlane.rotateX(-Math.PI / 2);
     this._sharedGeo.selRingFlat.rotateX(-Math.PI / 2);
+    this._sharedGeo.rotorDisc.rotateX(-Math.PI / 2);
     // Shift thruster cone pivots to their nozzle base so scaling Y elongates smoothly downward
     this._sharedGeo.vtolCone.rotateX(Math.PI);
     this._sharedGeo.vtolCone.translate(0, -0.725, 0);
@@ -1642,10 +1706,11 @@ export class ModelManager {
       contactShadow: createContactShadowTexture(),
       wrenchBeacon: createWrenchBeaconTexture(),
       lowPower: createLowPowerTexture(),
-      selGdi: createSelectionRingTexture('#f2b830'),
-      selNod: createSelectionRingTexture('#ff3848'),
-      frameGdi: createBuildingFrameTexture('#4cc3ff'),
-      frameNod: createBuildingFrameTexture('#ff3848'),
+      rotorBlur: createRotorBlurTexture(),
+      selGdi: createSelectionRingTexture('#f6e29c'),
+      selNod: createSelectionRingTexture('#ff5660'),
+      frameGdi: createBuildingFrameTexture('#f6e29c'),
+      frameNod: createBuildingFrameTexture('#ff5660'),
       vetGdi: [null, createVetBadgeTexture(1, 'gdi'), createVetBadgeTexture(2, 'gdi'), createVetBadgeTexture(3, 'gdi')],
       vetNod: [null, createVetBadgeTexture(1, 'nod'), createVetBadgeTexture(2, 'nod'), createVetBadgeTexture(3, 'nod')],
     };
@@ -1653,33 +1718,41 @@ export class ModelManager {
       contactShadow: new THREE.MeshBasicMaterial({
         map: this._sharedTex.contactShadow,
         transparent: true,
+        opacity: 0.92,
         depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -1,
       }),
+      rotorDisc: new THREE.MeshBasicMaterial({
+        map: this._sharedTex.rotorBlur,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
       selGdi: new THREE.MeshBasicMaterial({
         map: this._sharedTex.selGdi,
         transparent: true,
+        opacity: 0.90,
         depthWrite: false,
-        blending: THREE.AdditiveBlending,
       }),
       selNod: new THREE.MeshBasicMaterial({
         map: this._sharedTex.selNod,
         transparent: true,
+        opacity: 0.90,
         depthWrite: false,
-        blending: THREE.AdditiveBlending,
       }),
       frameGdi: new THREE.MeshBasicMaterial({
         map: this._sharedTex.frameGdi,
         transparent: true,
+        opacity: 0.88,
         depthWrite: false,
-        blending: THREE.AdditiveBlending,
       }),
       frameNod: new THREE.MeshBasicMaterial({
         map: this._sharedTex.frameNod,
         transparent: true,
+        opacity: 0.88,
         depthWrite: false,
-        blending: THREE.AdditiveBlending,
       }),
       hpBg: new THREE.MeshBasicMaterial({ color: 0x090d14, transparent: true, opacity: 0.85, depthTest: false }),
       wrench: new THREE.SpriteMaterial({ map: this._sharedTex.wrenchBeacon, transparent: true, depthTest: false }),
@@ -1713,16 +1786,16 @@ export class ModelManager {
         depthWrite: false,
       }),
       scaffoldGdi: new THREE.MeshBasicMaterial({
-        color: 0x4cc3ff,
+        color: 0xd9a13b,
         wireframe: true,
         transparent: true,
-        opacity: 0.55,
+        opacity: 0.72,
       }),
       scaffoldNod: new THREE.MeshBasicMaterial({
-        color: 0xff2c3c,
+        color: 0xc84638,
         wireframe: true,
         transparent: true,
-        opacity: 0.55,
+        opacity: 0.72,
       }),
       cargoGreen: new THREE.MeshStandardMaterial({
         color: 0x28ff6c,
@@ -2280,30 +2353,8 @@ export class ModelManager {
     scanRing.visible = b.constructProg < 1;
     root.add(scanRing);
 
-    // Volumetric tactical perimeter spotlight cone on ConYard & base defense towers (HDR bloom showcase!)
-    let spotlight = null;
-    if (b.type === 'cyard' || b.type === 'def_antiinf' || b.type === 'def_antiveh' || b.type === 'def_aa' || b.type === 'def_heavy') {
-      const spotPivot = new THREE.Group();
-      spotPivot.position.set(0, b.type === 'cyard' ? 4.4 : 3.2, 0);
-      const coneLen = b.type === 'cyard' ? 11.5 : 8.5;
-      const coneRad = b.type === 'cyard' ? 2.6 : 1.9;
-      const spotGeo = new THREE.ConeGeometry(coneRad, coneLen, 14, 1, true);
-      spotGeo.translate(0, -coneLen * 0.5, 0);
-      spotGeo.rotateX(Math.PI * 0.34);
-      const spotMat = new THREE.MeshBasicMaterial({
-        color: b.faction === 'nod' ? 0xff4c58 : 0x7ce2ff,
-        transparent: true,
-        opacity: 0.11,
-        side: THREE.DoubleSide,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      const coneMesh = new THREE.Mesh(spotGeo, spotMat);
-      spotPivot.add(coneMesh);
-      spotPivot.visible = b.constructProg >= 1;
-      root.add(spotPivot);
-      spotlight = { pivot: spotPivot, mat: spotMat, speed: b.type === 'cyard' ? 0.55 : 0.85 };
-    }
+    // Keep daylight bases clean & photorealistic (no artificial cartoon spotlight cones!)
+    const spotlight = null;
 
     // Superweapon orbital core charge column (grows & pulses brighter as charge approaches 100%)
     let superBeam = null;
@@ -2579,10 +2630,32 @@ export class ModelManager {
       });
     }
 
-    // Glowing VTOL thruster flame/glow cones beneath flying aircraft
+    // Glowing VTOL thruster flame/glow cones + spinning motion-blurred rotor disc on gunships!
     let vtolThrusters = null;
+    let rotorGroup = null;
     if (spec.air) {
       vtolThrusters = this._createVTOLThrusters(u.type, u.faction, tiltGroup);
+      if (u.type === 'gdi_orca' || u.type === 'nod_venom') {
+        rotorGroup = new THREE.Group();
+        rotorGroup.position.set(0, 1.05, 0.12);
+        const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.45, 8), this.palettes.gdi.darkMetal);
+        mast.position.y = -0.18;
+        rotorGroup.add(mast);
+        // Motion-blurred spinning rotor disc
+        const disc = new THREE.Mesh(this._sharedGeo.rotorDisc, this._sharedMat.rotorDisc);
+        disc.scale.set(0.86, 1, 0.86);
+        disc.castShadow = false;
+        disc.renderOrder = 8;
+        rotorGroup.add(disc);
+        // Sleek dark carbon rotor blades (cast razor-crisp helicopter rotor shadow onto desert sand!)
+        const bladeMat = this._sharedMat.charred;
+        const b1 = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.03, 0.13), bladeMat);
+        const b2 = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.03, 4.4), bladeMat);
+        b1.castShadow = true;
+        b2.castShadow = true;
+        rotorGroup.add(b1, b2);
+        tiltGroup.add(rotorGroup);
+      }
     }
 
     // Harvester glowing Tiberium cargo hopper
@@ -2668,6 +2741,7 @@ export class ModelManager {
       memberHolders,
       memberState,
       vtolThrusters,
+      rotorGroup,
       cargoMesh,
       avatarAddons,
       dozerMesh,
@@ -3250,6 +3324,10 @@ export class ModelManager {
           }
         }
 
+        if (node.rotorGroup) {
+          const spinRate = u.landed ? 5.5 : 26.0;
+          node.rotorGroup.rotation.y += safeDt * spinRate;
+        }
         // Ground shadow scales & fades with altitude
         node.shadowScale = lerp(u.radius * 2.3, u.radius * 1.4, clamp(node.altitude / 9, 0, 1));
       } else if (node.isInfantry) {

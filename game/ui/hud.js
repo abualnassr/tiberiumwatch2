@@ -254,8 +254,15 @@ export class HUDController {
         <!-- Interactive Beginner Tutorial Coach Card -->
         <section class="tw-tut-card tw-panel tw-brackets tw-hidden" data-el="tutCard"></section>
 
-        <!-- Top-Left EVA / CABAL Live Comms Feed + Campaign Mission Objectives -->
+        <!-- Top-Left Generals Resource Pill + Compact EVA Live Comms + Campaign Objectives -->
         <aside class="tw-comms" data-el="commsBox">
+          <div class="tw-gen-pill tw-interactive" data-el="genPill" title="Credits · Power Grid · Active Forces">
+            <span class="tw-gp-item tw-gp-credits" data-el="genCredits">$10,000</span>
+            <span class="tw-gp-sep"></span>
+            <span class="tw-gp-item tw-gp-power" data-el="genPower">⚡ 0/0</span>
+            <span class="tw-gp-sep"></span>
+            <span class="tw-gp-item tw-gp-units" data-el="genUnits">🛡 0</span>
+          </div>
           <div class="tw-comms-header tw-panel tw-brackets" data-el="commsHeader">
             <div class="tw-portrait-frame">
               <img data-el="evaPortrait" src="./assets/v2/ui/eva_gdi.webp" alt="EVA" />
@@ -1841,6 +1848,25 @@ export class HUDController {
         cls += ' used-mark';
       }
       if (cell.className !== cls) cell.className = cls;
+    }
+
+    // Sync compact top-left Generals resource pill ($Credits · ⚡ Power · 🛡 Active Units)
+    if (this.els.genCredits) {
+      this.els.genCredits.textContent = formatCredits(this._displayCredits);
+    }
+    if (this.els.genPower) {
+      this.els.genPower.textContent = `⚡ ${gen}/${use}`;
+      this.els.genPower.classList.toggle('low', status === 'low');
+      this.els.genPower.classList.toggle('warn', status === 'warn');
+    }
+    if (this.els.genUnits) {
+      let activeUnits = 0;
+      const units = this.state?.units || [];
+      const pt = this.state?.playerTeam ?? 0;
+      for (let i = 0; i < units.length; i++) {
+        if (!units[i].dead && units[i].team === pt) activeUnits++;
+      }
+      this.els.genUnits.textContent = `🛡 ${activeUnits}`;
     }
 
     // Radar online/offline state

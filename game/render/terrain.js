@@ -514,6 +514,7 @@ export class TerrainRenderer {
       this._roadDataTex = null;
     }
     this._terrainMesh = null;
+    this._highwayMesh = null;
     this._skirtMesh = null;
     this._waterMesh = null;
     this._fogMesh = null;
@@ -1187,19 +1188,20 @@ export class TerrainRenderer {
       uConcreteNormal: { value: concretePBR.normal },
       uZoneTint: {
         value: new THREE.Color(
-          mapSpec.zoneType === 'red' ? 0xb8c4bc : mapSpec.zoneType === 'blue' ? 0xf6f8f4 : 0xfff5e8
+          mapSpec.zoneType === 'red' ? 0xb8c4bc : mapSpec.zoneType === 'blue' ? 0xf6f8f4 : 0xfff8eb
         ),
       },
+      uIsDesert: { value: mapSpec.zoneType === 'yellow' ? 1.0 : 0.0 },
     };
     this._terrainUniforms = uniforms;
 
     const terrainMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.88,
-      metalness: 0.04,
-      envMapIntensity: 0.85,
+      roughness: 0.90,
+      metalness: 0.02,
+      envMapIntensity: 0.72,
     });
-    terrainMat.customProgramCacheKey = () => 'tw-v2-pbr-splat-terrain-v3';
+    terrainMat.customProgramCacheKey = () => 'tw-v3-pbr-splat-terrain-generals';
     terrainMat.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, uniforms);
 
@@ -1224,6 +1226,7 @@ export class TerrainRenderer {
           `#include <common>
           uniform float uTime;
           uniform float uWaterLevel;
+          uniform float uIsDesert;
           uniform sampler2D uSplatMap;
           uniform sampler2D uRoadData;
           uniform sampler2D uTibMap;
@@ -1266,10 +1269,11 @@ export class TerrainRenderer {
           vec3 twTibInfo = texture2D(uTibMap, twMapUv).rgb;
           vec4 twScar = texture2D(uScarMap, twMapUv);
 
-          // Automatic cliff/slope enhancement using world normal
+          // Automatic cliff/slope sandstone enhancement using world normal (gentle riverbanks stay sandy on desert!)
           vec3 twWN = normalize(vTwWorldNormal);
           float twSlope = 1.0 - clamp(twWN.y, 0.0, 1.0);
-          float twCliffBoost = smoothstep(0.14, 0.42, twSlope);
+          float twBankKeepSand = uIsDesert * (1.0 - smoothstep(uWaterLevel + 0.2, uWaterLevel + 2.4, vTwWorldPos.y));
+          float twCliffBoost = smoothstep(0.18, 0.48, twSlope) * (1.0 - twBankKeepSand * 0.92);
 
           float wBase = twSplat.r * (1.0 - twCliffBoost * 0.85);
           float wRock = clamp(twSplat.g + twCliffBoost * 0.95, 0.0, 1.4);
@@ -1282,20 +1286,23 @@ export class TerrainRenderer {
           wAsph /= wSum;
           wConc /= wSum;
 
-          // World-space tiling UVs + triplanar cliff side UVs (zero cliff stretching!)
-          vec2 uvBase = vTwWorldPos.xz * 0.088;
-          vec2 uvRockTop = vTwWorldPos.xz * 0.075;
-          vec2 uvRockSide = vec2(vTwWorldPos.x + vTwWorldPos.z, vTwWorldPos.y * 1.45) * 0.082;
+          // Sweeping fine-grained wind-rippled Sahara sand UVs + triplanar sandstone cliff UVs
+          vec2 uvBase = vTwWorldPos.xz * (uIsDesert > 0.5 ? 0.068 : 0.075);
+          vec2 uvRockTop = vTwWorldPos.xz * 0.062;
+          vec2 uvRockSide = vec2(vTwWorldPos.x + vTwWorldPos.z, vTwWorldPos.y * 1.35) * 0.072;
           vec2 uvAsph = vTwWorldPos.xz * 0.135;
           vec2 uvConc = vTwWorldPos.xz * 0.125;
 
-          // Subtle macro variation eliminates tiling repetition on large plains
-          float macroN = twNoise(vTwWorldPos.xz * 0.042) * 0.65 + twNoise(vTwWorldPos.xz * 0.115) * 0.35;
+          // Smooth organic desert dune light/warmth drift + dusty darker patches (zero tiling!)
+          float macroN = twNoise(vTwWorldPos.xz * 0.028) * 0.62 + twNoise(vTwWorldPos.xz * 0.082) * 0.38;
 
-          // Conditionally sample ONLY active splat layers (cuts fragment texture bandwidth 60-70%!)
           vec3 colBase = vec3(0.0);
           if (wBase > 0.01 || wAsph > 0.02) {
-            colBase = texture2D(uBaseAlbedo, uvBase).rgb * mix(0.86, 1.13, macroN);
+            colBase = texture2D(uBaseAlbedo, uvBase).rgb * mix(0.86, 1.10, macroN);
+            if (uIsDesert > 0.5) {
+              float warmPatch = smoothstep(0.24, 0.78, twNoise(vTwWorldPos.xz * 0.048 + vec2(4.1, 8.3)));
+              colBase *= mix(vec3(0.92, 0.87, 0.80), vec3(1.06, 1.00, 0.92), warmPatch);
+            }
           }
 
           vec3 colRock = vec3(0.0);
@@ -1311,27 +1318,31 @@ export class TerrainRenderer {
                 twCliffBoost
               );
             }
-            colRock *= mix(0.82, 1.14, macroN);
+            colRock *= mix(0.88, 1.12, macroN);
           }
 
           vec3 colAsph = vec3(0.0);
           if (wAsph > 0.01) {
-            colAsph = texture2D(uAsphaltAlbedo, uvAsph).rgb;
+            if (uIsDesert > 0.5) {
+              // Compacted dusty desert road shoulder underneath the razor-sharp 3D highway ribbon
+              colAsph = mix(colBase * 0.78, texture2D(uAsphaltAlbedo, uvAsph).rgb * 0.85, 0.42);
+            } else {
+              colAsph = texture2D(uAsphaltAlbedo, uvAsph).rgb;
+            }
           }
 
           vec3 colConc = vec3(0.0);
           if (wConc > 0.01) {
             colConc = texture2D(uConcreteAlbedo, uvConc).rgb;
-            // Weather military FOB concrete pads with drifted sand dust & subtle grime variation
             float padWear = twNoise(vTwWorldPos.xz * 0.24 + vec2(4.2, 1.9));
             float dustDrift = smoothstep(0.46, 0.88, padWear) * 0.36;
             colConc = mix(colConc * mix(0.84, 1.08, macroN), colBase * 0.96, dustDrift);
           }
 
-          // Authentic highway detail: weathered dashed yellow centerlines, white edge stripes, shoulder dust wear & tire lanes
+          // Splat-based highway paint for non-desert maps (desert uses crisp 3D highway ribbons!)
           float twTireWear = 0.0;
           float twShoulderWear = 0.0;
-          if (wAsph > 0.02) {
+          if (wAsph > 0.02 && uIsDesert < 0.5) {
             vec4 twRd = texture2D(uRoadData, twMapUv);
             float edgeDist = twRd.r * 6.0;
             float centerMask = twRd.g;
@@ -1341,53 +1352,44 @@ export class TerrainRenderer {
             vec2 roadTan = vec2(cos(halfAng), sin(halfAng));
             float alongRoad = dot(vTwWorldPos.xz, roadTan);
 
-            // Battle-worn paint flaking & surface weathering
             float paintChip = twNoise(vTwWorldPos.xz * 0.92) * 0.62 + twNoise(vTwWorldPos.xz * 2.75) * 0.38;
             float wearKeep = smoothstep(0.24, 0.62, paintChip);
 
-            // Darker compacted convoy tire lanes flanking the centerline
             twTireWear = smoothstep(0.95, 1.55, edgeDist) * (1.0 - smoothstep(2.15, 2.75, edgeDist)) * (1.0 - centerMask * 0.85) * smoothstep(0.35, 0.75, wAsph);
             colAsph *= mix(1.0, 0.84, twTireWear);
 
-            // Dusty cracked road-edge shoulder wear transitioning into surrounding terrain
             twShoulderWear = (1.0 - smoothstep(0.05, 0.82, edgeDist)) * smoothstep(0.08, 0.55, wAsph);
             float dustPatch = smoothstep(0.30, 0.74, twNoise(vTwWorldPos.xz * 0.55 + vec2(3.1, 7.4)));
             vec3 shoulderDust = colBase * 0.88 + vec3(0.05, 0.045, 0.038);
             colAsph = mix(colAsph, shoulderDust, twShoulderWear * (0.28 + 0.34 * dustPatch));
 
-            // Weathered dashed yellow highway center lane markings (sign-invariant cos along roadTan)
             float dashMask = smoothstep(0.08, 0.28, cos(alongRoad * 1.12));
             float yellowLine = centerMask * dashMask * mix(0.42, 0.90, wearKeep) * smoothstep(0.45, 0.78, wAsph);
             colAsph = mix(colAsph, vec3(0.84, 0.64, 0.17), yellowLine * 0.88);
 
-            // Weathered faded white outer road-edge lane lines
             float whiteBand = smoothstep(0.56, 0.72, edgeDist) * (1.0 - smoothstep(0.86, 1.04, edgeDist));
             float whiteLine = whiteBand * mix(0.28, 0.72, wearKeep) * smoothstep(0.38, 0.72, wAsph);
             colAsph = mix(colAsph, vec3(0.78, 0.79, 0.76), whiteLine * 0.72);
           }
 
-          // Tri-scale desert/earth micro-contrast & stratified cliff band shading
-          float fineGrain = twNoise(vTwWorldPos.xz * 0.36 + vec2(11.3, 5.7));
-          colBase *= mix(0.88, 1.12, fineGrain);
-          float strata = 0.86 + 0.26 * sin(vTwWorldPos.y * 3.4 + macroN * 4.5);
+          float strata = 0.88 + 0.22 * sin(vTwWorldPos.y * 3.2 + macroN * 4.2);
           colRock *= mix(1.0, strata, twCliffBoost);
 
           vec3 twAlbedo = colBase * wBase + colRock * wRock + colAsph * wAsph + colConc * wConc;
           twAlbedo *= uZoneTint;
 
-          // Drifting animated high-altitude cloud shadows sweeping across the battlefield!
-          float cloudN1 = twNoise(vTwWorldPos.xz * 0.017 + vec2(uTime * 0.042, uTime * 0.022));
-          float cloudN2 = twNoise(vTwWorldPos.xz * 0.038 - vec2(uTime * 0.018, -uTime * 0.028));
-          float cloudShadow = mix(0.74, 1.07, smoothstep(0.28, 0.78, cloudN1 * 0.7 + cloudN2 * 0.3));
+          // Subtle warm sunlit drifting cloud modulation (gentle so golden daylight stays bright & crisp!)
+          float cloudN1 = twNoise(vTwWorldPos.xz * 0.015 + vec2(uTime * 0.035, uTime * 0.018));
+          float cloudShadow = mix(0.88, 1.05, smoothstep(0.25, 0.78, cloudN1));
           twAlbedo *= cloudShadow;
 
-          // Subtle wet shoreline darkening near waterLevel
-          float twWet = 1.0 - smoothstep(uWaterLevel - 0.15, uWaterLevel + 0.85, vTwWorldPos.y);
-          twAlbedo *= mix(1.0, 0.52, twWet * 0.88);
+          // Natural wet-sand darkening transitioning into shallow turquoise water
+          float twWet = 1.0 - smoothstep(uWaterLevel - 0.10, uWaterLevel + 0.72, vTwWorldPos.y);
+          twAlbedo *= mix(1.0, 0.62, twWet * 0.82);
 
-          // Irradiated mineral darkening beneath Tiberium fields
+          // Grounded dark mineralized soil beneath Tiberium crystals (clean & crisp, never neon-mud!)
           float twTib = twTibInfo.r;
-          twAlbedo = mix(twAlbedo, twAlbedo * vec3(0.36, 0.58, 0.44), smoothstep(0.04, 0.72, twTib) * 0.74);
+          twAlbedo = mix(twAlbedo, twAlbedo * vec3(0.52, 0.62, 0.50), smoothstep(0.08, 0.78, twTib) * 0.52);
 
           // Composite dynamic 1024x1024 battle-scar decals (craters, scorches, treads, tib stains)
           twAlbedo = mix(twAlbedo, twScar.rgb, clamp(twScar.a * 0.94, 0.0, 0.94));
@@ -1397,12 +1399,12 @@ export class TerrainRenderer {
         .replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
-          float twAsphRough = mix(0.64, 0.48, twTireWear * 0.85);
-          twAsphRough = mix(twAsphRough, 0.86, twShoulderWear * 0.75);
-          float twLayerRough = 0.90 * wBase + 0.88 * wRock + twAsphRough * wAsph + 0.76 * wConc;
-          twLayerRough = mix(twLayerRough, 0.24, twWet * 0.88);
+          float twAsphRough = mix(0.66, 0.50, twTireWear * 0.85);
+          twAsphRough = mix(twAsphRough, 0.88, twShoulderWear * 0.75);
+          float twLayerRough = 0.91 * wBase + 0.88 * wRock + twAsphRough * wAsph + 0.76 * wConc;
+          twLayerRough = mix(twLayerRough, 0.28, twWet * 0.85);
           twLayerRough = mix(twLayerRough, 0.95, clamp(twScar.a * 0.7, 0.0, 0.7));
-          roughnessFactor = clamp(twLayerRough, 0.18, 0.97);`
+          roughnessFactor = clamp(twLayerRough, 0.20, 0.97);`
         )
         .replace(
           '#include <normal_fragment_maps>',
@@ -1434,7 +1436,7 @@ export class TerrainRenderer {
           }
 
           tsN = length(tsN) > 0.001 ? normalize(tsN) : vec3(0.0, 0.0, 1.0);
-          float bumpStrength = mix(1.05, 1.48, twCliffBoost);
+          float bumpStrength = mix(1.22, 1.55, twCliffBoost);
           tsN.xy *= bumpStrength;
           tsN = normalize(tsN);
 
@@ -1446,13 +1448,13 @@ export class TerrainRenderer {
         .replace(
           '#include <emissivemap_fragment>',
           `#include <emissivemap_fragment>
-          if (twTib > 0.02) {
-            float veinN = twNoise(vTwWorldPos.xz * 0.45 + vec2(uTime * 0.06, -uTime * 0.05));
-            float crackN = abs(twNoise(vTwWorldPos.xz * 0.95) - 0.5);
-            float vein = smoothstep(0.32, 0.85, veinN) * 0.65 + (1.0 - smoothstep(0.0, 0.12, crackN)) * 0.85;
-            float pulse = 0.78 + 0.22 * sin(uTime * 2.4 + vTwWorldPos.x * 0.16 + vTwWorldPos.z * 0.16);
-            vec3 tibCol = mix(vec3(0.10, 1.35, 0.42), vec3(0.18, 0.95, 1.65), twTibInfo.b);
-            totalEmissiveRadiance += tibCol * twTib * (0.42 + 0.95 * vein) * pulse;
+          if (twTib > 0.04) {
+            float veinN = twNoise(vTwWorldPos.xz * 0.52 + vec2(uTime * 0.05, -uTime * 0.04));
+            float crackN = abs(twNoise(vTwWorldPos.xz * 1.15) - 0.5);
+            float vein = smoothstep(0.45, 0.88, veinN) * 0.45 + (1.0 - smoothstep(0.0, 0.09, crackN)) * 0.65;
+            float pulse = 0.82 + 0.18 * sin(uTime * 2.1 + vTwWorldPos.x * 0.16 + vTwWorldPos.z * 0.16);
+            vec3 tibCol = mix(vec3(0.06, 0.48, 0.22), vec3(0.10, 0.42, 0.72), twTibInfo.b);
+            totalEmissiveRadiance += tibCol * twTib * (0.14 + 0.36 * vein) * pulse;
           }`
         );
     };
@@ -1462,11 +1464,17 @@ export class TerrainRenderer {
     this._terrainMesh.castShadow = false;
     this.root.add(this._terrainMesh);
 
+    // 3b. Razor-Sharp 3D Weathered Asphalt Highway Ribbons (conforming seamlessly to terrain & bridge approaches!)
+    if (map.roadSegments && map.roadSegments.length > 0 && mapSpec.zoneType === 'yellow') {
+      this._highwayMesh = this._buildHighwayRibbons(map, waterLevel);
+      if (this._highwayMesh) this.root.add(this._highwayMesh);
+    }
+
     // 4. Seamless Outer Horizon Terrain Skirt (480x480 — zero floating edges!)
     this._skirtMesh = this._buildHorizonSkirt(map, mapSpec, basePBR, rockPBR);
     this.root.add(this._skirtMesh);
 
-    // 5. Animated Water / River Shader Plane
+    // 5. Shadow-Receiving Turquoise Oasis Water Plane (palms, bridges & helicopters cast real shadows on water!)
     if (waterLevel > -50) {
       this._waterMesh = this._buildWaterPlane(mapSpec, waterLevel);
       this.root.add(this._waterMesh);
@@ -1475,6 +1483,195 @@ export class TerrainRenderer {
     // 6. Volumetric Fog of War / Shroud Overlay conforming to terrain
     this._fogMesh = this._buildFogOverlay(map, mapSpec, waterLevel);
     this.root.add(this._fogMesh);
+  }
+
+  _buildHighwayTexture() {
+    if (this._highwayTex) return this._highwayTex;
+    const W = 512;
+    const H = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, W, H);
+
+    // Soft windblown golden desert sand-feathered outer borders (U = 0..1 across width)
+    const bgGrad = ctx.createLinearGradient(0, 0, W, 0);
+    bgGrad.addColorStop(0.00, 'rgba(182, 146, 98, 0.0)');
+    bgGrad.addColorStop(0.08, 'rgba(164, 134, 92, 0.62)');
+    bgGrad.addColorStop(0.14, 'rgba(84, 80, 74, 0.96)');
+    bgGrad.addColorStop(0.20, 'rgba(72, 70, 68, 1.0)');
+    bgGrad.addColorStop(0.50, 'rgba(78, 76, 73, 1.0)');
+    bgGrad.addColorStop(0.80, 'rgba(72, 70, 68, 1.0)');
+    bgGrad.addColorStop(0.86, 'rgba(84, 80, 74, 0.96)');
+    bgGrad.addColorStop(0.92, 'rgba(164, 134, 92, 0.62)');
+    bgGrad.addColorStop(1.00, 'rgba(182, 146, 98, 0.0)');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle dark compacted tire lanes
+    ctx.fillStyle = 'rgba(34, 32, 30, 0.24)';
+    ctx.fillRect(W * 0.27, 0, W * 0.14, H);
+    ctx.fillRect(W * 0.59, 0, W * 0.14, H);
+
+    // Fine weathered asphalt grit & sand-drift speckles
+    let s = 9187;
+    const rnd = () => {
+      s = (s * 16807) % 2147483647;
+      return (s - 1) / 2147483646;
+    };
+    for (let i = 0; i < 4200; i++) {
+      const x = W * (0.12 + rnd() * 0.76);
+      const y = rnd() * H;
+      const bright = rnd() > 0.5;
+      ctx.fillStyle = bright ? 'rgba(155, 140, 118, 0.11)' : 'rgba(25, 24, 22, 0.14)';
+      ctx.fillRect(x, y, 2 + rnd() * 3, 2 + rnd() * 3);
+    }
+
+    // Crisp weathered white outer shoulder stripes
+    ctx.fillStyle = 'rgba(230, 224, 210, 0.80)';
+    ctx.fillRect(W * 0.175, 0, W * 0.022, H);
+    ctx.fillRect(W * 0.803, 0, W * 0.022, H);
+
+    // Razor-crisp dashed warm-yellow highway centerline (tiles seamlessly vertically!)
+    ctx.fillStyle = 'rgba(235, 190, 68, 0.92)';
+    const dashCount = 4;
+    const stepH = H / dashCount;
+    for (let i = 0; i < dashCount; i++) {
+      ctx.fillRect(W * 0.487, i * stepH + stepH * 0.16, W * 0.026, stepH * 0.54);
+    }
+
+    // Subtle windblown sand drifts across road edges so asphalt looks genuinely embedded in the desert
+    for (let i = 0; i < 36; i++) {
+      const leftSide = i % 2 === 0;
+      const sx = leftSide ? W * 0.13 : W * 0.87;
+      const sy = rnd() * H;
+      const rx = 18 + rnd() * 32;
+      const ry = 22 + rnd() * 44;
+      const g = ctx.createRadialGradient(sx, sy, 2, sx, sy, rx);
+      g.addColorStop(0, 'rgba(202, 166, 114, 0.48)');
+      g.addColorStop(1, 'rgba(202, 166, 114, 0.0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 8;
+    tex.needsUpdate = true;
+    this._highwayTex = tex;
+    return tex;
+  }
+
+  _buildHighwayRibbons(map, waterLevel) {
+    const segs = map.roadSegments || [];
+    const bridges = map.initialBridges || [];
+    const positions = [];
+    const uvs = [];
+    const indices = [];
+    let vOffset = 0;
+
+    const sampleH = (x, z) => (typeof map.rawHeightAt === 'function' ? map.rawHeightAt(x, z) : 0);
+
+    // Check if point falls inside a bridge's open water span (where 3D bridge deck sits!)
+    const inBridgeDeck = (x, z) => {
+      for (let i = 0; i < bridges.length; i++) {
+        const b = bridges[i];
+        const dx = x - b.x;
+        const dz = z - b.z;
+        const fx = Math.sin(b.yaw);
+        const fz = Math.cos(b.yaw);
+        const rx = Math.cos(b.yaw);
+        const rz = -Math.sin(b.yaw);
+        const along = Math.abs(dx * fx + dz * fz);
+        const across = Math.abs(dx * rx + dz * rz);
+        if (along < b.length * 0.485 && across < b.width * 0.72) return true;
+      }
+      return false;
+    };
+
+    for (let s = 0; s < segs.length; s++) {
+      const [ax, az, bx, bz, rw] = segs[s];
+      const totalLen = Math.hypot(bx - ax, bz - az);
+      if (totalLen < 2) continue;
+      const steps = Math.max(4, Math.ceil(totalLen / 1.45));
+      const fx = (bx - ax) / totalLen;
+      const fz = (bz - az) / totalLen;
+      const rx = -fz;
+      const rz = fx;
+      const halfW = rw * 1.18; // Slight extra margin for soft sand-feathered shoulders!
+
+      let prevValid = false;
+      for (let k = 0; k <= steps; k++) {
+        const t = k / steps;
+        const cx = lerp(ax, bx, t);
+        const cz = lerp(az, bz, t);
+        const ch = sampleH(cx, cz);
+        const valid = !inBridgeDeck(cx, cz) && ch > waterLevel + 0.15;
+
+        if (!valid) {
+          prevValid = false;
+          continue;
+        }
+
+        const lx = cx - rx * halfW;
+        const lz = cz - rz * halfW;
+        const rxp = cx + rx * halfW;
+        const rzp = cz + rz * halfW;
+        const ly = Math.max(sampleH(lx, lz), ch - 0.14) + 0.13;
+        const ry = Math.max(sampleH(rxp, rzp), ch - 0.14) + 0.13;
+        const cy = ch + 0.15;
+        const vCoord = (t * totalLen) / 13.5;
+
+        // 3 vertices across width (left shoulder, road crown, right shoulder) for smooth terrain hug!
+        positions.push(lx, ly, lz, cx, cy, cz, rxp, ry, rzp);
+        uvs.push(0.0, vCoord, 0.5, vCoord, 1.0, vCoord);
+
+        if (prevValid) {
+          const p0 = vOffset - 3;
+          const p1 = vOffset - 2;
+          const p2 = vOffset - 1;
+          const c0 = vOffset;
+          const c1 = vOffset + 1;
+          const c2 = vOffset + 2;
+          // Counter-clockwise +Y upward normal winding!
+          indices.push(p0, p1, c0, p1, c1, c0);
+          indices.push(p1, p2, c1, p2, c2, c1);
+        }
+        vOffset += 3;
+        prevValid = true;
+      }
+    }
+
+    if (indices.length === 0) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+
+    const mat = new THREE.MeshStandardMaterial({
+      map: this._buildHighwayTexture(),
+      roughness: 0.78,
+      metalness: 0.05,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+      envMapIntensity: 0.72,
+    });
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.receiveShadow = true;
+    mesh.castShadow = false;
+    mesh.renderOrder = 1;
+    return mesh;
   }
 
   _buildHorizonSkirt(map, mapSpec, basePBR, rockPBR) {
@@ -1499,13 +1696,12 @@ export class TerrainRenderer {
     };
 
     for (let r = 0; r <= RINGS; r++) {
-      // Exponential ring spacing gives fine detail near arena border and broad reach to 240
       const t = r / RINGS;
       const half = lerp(MAP_HALF, OUTER_HALF, Math.pow(t, 1.35));
 
       for (let i = 0; i < PERIM; i++) {
         const side = Math.floor(i / SIDE_SEGS);
-        const f = (i % SIDE_SEGS) / SIDE_SEGS; // [0, 1)
+        const f = (i % SIDE_SEGS) / SIDE_SEGS;
         let nx, nz;
         if (side === 0) {
           nx = lerp(-1, 1, f);
@@ -1527,16 +1723,15 @@ export class TerrainRenderer {
         const borderZ = clamp(wz, -MAP_HALF, MAP_HALF);
         const baseH = edgeHeight(borderX, borderZ);
 
-        // Rolling distant dunes / hills / basalt ridges outside playable map
         const n1 = fbm2(wx * 0.018 + 11.3, wz * 0.018 - 7.1, seed + 71, 4);
         const n2 = fbm2(wx * 0.052 - 3.7, wz * 0.052 + 5.2, seed + 131, 3);
-        const amp = mapSpec.zoneType === 'red' ? 14.5 : mapSpec.zoneType === 'blue' ? 9.5 : 12.0;
-        const farHills = (n1 - 0.36) * amp + (n2 - 0.5) * 3.5;
+        const amp = mapSpec.zoneType === 'red' ? 14.5 : mapSpec.zoneType === 'blue' ? 9.5 : 11.5;
+        const farHills = (n1 - 0.36) * amp + (n2 - 0.5) * 3.2;
         const blend = Math.pow(t, 1.15);
         const wy = r === 0 ? baseH : lerp(baseH, baseH * 0.35 + farHills, blend);
 
         positions.push(wx, wy, wz);
-        uvs.push(wx * 0.075, wz * 0.075);
+        uvs.push(wx * 0.044, wz * 0.044);
       }
     }
 
@@ -1564,7 +1759,7 @@ export class TerrainRenderer {
       map: basePBR.albedo,
       normalMap: basePBR.normal,
       normalScale: new THREE.Vector2(0.85, 0.85),
-      color: mapSpec.zoneType === 'red' ? 0x9aa69e : mapSpec.zoneType === 'blue' ? 0xdbe2d8 : 0xebdcca,
+      color: mapSpec.zoneType === 'red' ? 0x9aa69e : mapSpec.zoneType === 'blue' ? 0xdbe2d8 : 0xf4e4cb,
       roughness: 0.92,
       metalness: 0.02,
       envMapIntensity: 0.6,
@@ -1580,31 +1775,133 @@ export class TerrainRenderer {
     const geo = new THREE.PlaneGeometry(460, 460, 1, 1);
     geo.rotateX(-Math.PI / 2);
 
-    const sunPos = mapSpec.sunPos || [95, 115, 70];
-    const fogDensity = mapSpec.zoneType === 'red' ? 0.0029 : mapSpec.zoneType === 'blue' ? 0.0019 : 0.0022;
+    const sunPos = mapSpec.sunPos || [122, 62, 56];
+    const isDesert = mapSpec.zoneType === 'yellow';
 
     this._waterUniforms = {
       uTime: { value: 0 },
       uWaterLevel: { value: waterLevel },
-      uWaterColor: { value: new THREE.Color(mapSpec.waterColor ?? 0x1a3d48) },
+      uWaterColor: { value: new THREE.Color(mapSpec.waterColor ?? 0x1e8c98) },
       uSunDir: { value: new THREE.Vector3(sunPos[0], sunPos[1], sunPos[2]).normalize() },
-      uSunColor: { value: new THREE.Color(mapSpec.sunColor ?? 0xffe4b8) },
-      uSkyHorizon: { value: new THREE.Color(mapSpec.skyHorizon ?? 0x8a6948) },
-      uFogColor: { value: new THREE.Color(mapSpec.fogColor ?? 0x262018) },
-      uFogDensity: { value: fogDensity },
+      uSunColor: { value: new THREE.Color(mapSpec.sunColor ?? 0xffe4ad) },
+      uSkyHorizon: { value: new THREE.Color(mapSpec.skyHorizon ?? 0xdfba84) },
       uHeightData: { value: this._tibHeightTex },
+      uIsDesert: { value: isDesert ? 1.0 : 0.0 },
     };
 
-    const mat = new THREE.ShaderMaterial({
-      vertexShader: WATER_VERT,
-      fragmentShader: WATER_FRAG,
-      uniforms: this._waterUniforms,
+    // PBR MeshStandardMaterial + onBeforeCompile so THREE.js REAL SHADOWS from palm fronds,
+    // bridges, tanks & helicopters cast crisply right across the turquoise water surface!
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.16,
+      metalness: 0.08,
       transparent: true,
       depthWrite: false,
+      envMapIntensity: 1.15,
     });
+    mat.customProgramCacheKey = () => 'tw-v3-pbr-shadow-water';
+    mat.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, this._waterUniforms);
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          varying vec3 vWatWorldPos;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          vWatWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform float uTime;
+          uniform float uWaterLevel;
+          uniform vec3 uWaterColor;
+          uniform vec3 uSunDir;
+          uniform vec3 uSunColor;
+          uniform vec3 uSkyHorizon;
+          uniform sampler2D uHeightData;
+          uniform float uIsDesert;
+          varying vec3 vWatWorldPos;
+
+          float wHash(vec2 p) {
+            p = fract(p * vec2(127.1, 311.7));
+            p += dot(p, p + 34.5);
+            return fract(p.x * p.y);
+          }
+          float wNoise(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            vec2 u = f * f * (3.0 - 2.0 * f);
+            return mix(
+              mix(wHash(i), wHash(i + vec2(1.0, 0.0)), u.x),
+              mix(wHash(i + vec2(0.0, 1.0)), wHash(i + vec2(1.0, 1.0)), u.x),
+              u.y
+            );
+          }
+          float wWave(vec2 p, float t) {
+            vec2 flow = vec2(t * 0.16, t * 0.44);
+            return wNoise(p * 0.42 + flow) * 0.55 + wNoise(p * 0.95 - vec2(t * 0.25, -t * 0.38)) * 0.45;
+          }`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+          vec2 wp = vWatWorldPos.xz;
+          vec2 mapUv = (wp + 90.0) / 180.0;
+          float inMap = step(0.0, mapUv.x) * step(mapUv.x, 1.0) * step(0.0, mapUv.y) * step(mapUv.y, 1.0);
+          float terrainH = uWaterLevel - 2.8;
+          if (inMap > 0.5) {
+            float packedH = texture2D(uHeightData, clamp(mapUv, 0.002, 0.998)).g;
+            terrainH = packedH * 30.0 - 10.0;
+          }
+          float depth = max(0.0, uWaterLevel - terrainH);
+          float depthT = clamp(depth / 2.4, 0.0, 1.0);
+          float wRipple = wWave(wp, uTime);
+
+          // Crystal desert oasis palette: warm sunlit sandy shallows -> aqua -> turquoise -> deep teal!
+          vec3 sandBed = uIsDesert > 0.5 ? vec3(0.76, 0.64, 0.44) : vec3(0.32, 0.36, 0.32);
+          vec3 aquaShallow = uIsDesert > 0.5 ? vec3(0.34, 0.74, 0.72) : uWaterColor * vec3(1.15, 1.38, 1.35);
+          vec3 midTurq = uIsDesert > 0.5 ? vec3(0.11, 0.52, 0.58) : uWaterColor * vec3(0.78, 0.95, 1.05);
+          vec3 deepTeal = uIsDesert > 0.5 ? vec3(0.04, 0.26, 0.35) : uWaterColor * vec3(0.28, 0.42, 0.52);
+
+          vec3 col = mix(sandBed, aquaShallow, smoothstep(0.02, 0.48, depth));
+          col = mix(col, midTurq, smoothstep(0.35, 1.35, depth));
+          col = mix(col, deepTeal, smoothstep(1.15, 2.45, depth));
+
+          // Delicate sunlit shallow caustics & gentle water ripple brightness
+          float caustic = pow(clamp(1.0 - abs(wRipple - 0.52) * 3.8, 0.0, 1.0), 2.6);
+          col += vec3(0.14, 0.26, 0.24) * caustic * (1.0 - depthT * 0.85);
+
+          // Soft organic water-edge foam shimmer (NO harsh chalky white stripe!)
+          float edgeMask = smoothstep(0.02, 0.14, depth) * (1.0 - smoothstep(0.18, 0.52, depth));
+          float foamN = smoothstep(0.45, 0.82, wNoise(wp * 1.15 - vec2(0.0, uTime * 0.45)));
+          col = mix(col, vec3(0.84, 0.90, 0.88), edgeMask * foamN * 0.32 * inMap);
+
+          // Silky transparent sandy beach fade at shoreline -> rich opaque turquoise channel
+          float alpha = clamp(smoothstep(0.0, 0.44, depth) * 0.86 + smoothstep(0.44, 1.8, depth) * 0.12, 0.0, 0.97);
+          diffuseColor.rgb = col;
+          diffuseColor.a = alpha;`
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+          float wEps = 0.22;
+          float wc = wWave(vWatWorldPos.xz, uTime);
+          float wx = wWave(vWatWorldPos.xz + vec2(wEps, 0.0), uTime);
+          float wz = wWave(vWatWorldPos.xz + vec2(0.0, wEps), uTime);
+          vec3 wN = normalize(vec3((wc - wx) * 0.55, 1.0, (wc - wz) * 0.55));
+          normal = normalize((viewMatrix * vec4(wN, 0.0)).xyz);`
+        );
+    };
 
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.y = waterLevel;
+    mesh.receiveShadow = true;
+    mesh.castShadow = false;
     mesh.renderOrder = 2;
     return mesh;
   }

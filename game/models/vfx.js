@@ -19,10 +19,10 @@ const _col = new THREE.Color();
 const _size2 = new THREE.Vector2();
 const _projOut = { x: 0, y: 0, visible: false };
 
-const MAX_ACTIVE_PARTICLES_DESKTOP = 240;
-const MAX_ACTIVE_PARTICLES_MOBILE = 135;
-const DEBRIS_CAP_DESKTOP = 88;
-const DEBRIS_CAP_MOBILE = 36;
+const MAX_ACTIVE_PARTICLES_DESKTOP = 340;
+const MAX_ACTIVE_PARTICLES_MOBILE = 180;
+const DEBRIS_CAP_DESKTOP = 96;
+const DEBRIS_CAP_MOBILE = 40;
 
 // ----------------------------------------------------------------------------
 // GPU-Instanced Procedural Billboard / Ground-Ring Sprite Batch
@@ -138,18 +138,18 @@ function createSpriteBatch(cap, additive) {
           float edge = smoothstep(1.0, 0.16, r + (n - 0.5) * 0.58);
           a = edge * vCol.a;
           if (vKind.y > 0.5) {
-            // Soot-capped volumetric explosion: white-yellow heart -> fiery orange-red -> charred smoke rim
-            float heat = clamp((1.0 - r * 1.05) + (n - 0.45) * 0.55, 0.0, 1.0);
-            vec3 soot = vec3(0.09, 0.07, 0.07);
-            vec3 deepRed = col * vec3(0.85, 0.32, 0.08);
-            vec3 hotCore = vec3(3.1, 2.35, 1.15); // HDR incandescent blast heart (blooms!)
-            vec3 fcol = mix(soot, deepRed, smoothstep(0.12, 0.42, heat));
-            fcol = mix(fcol, col * 1.95, smoothstep(0.40, 0.70, heat));
-            fcol = mix(fcol, hotCore, smoothstep(0.70, 0.96, heat));
+            // Photorealistic Generals oil-fire blast: deep charcoal soot rim -> fiery crimson-orange -> warm amber heart (no flat white blowout!)
+            float heat = clamp((1.0 - r * 1.12) + (n - 0.48) * 0.55, 0.0, 1.0);
+            vec3 soot = vec3(0.035, 0.03, 0.03);
+            vec3 deepRed = col * vec3(0.75, 0.24, 0.04);
+            vec3 hotCore = vec3(1.58, 0.86, 0.22);
+            vec3 fcol = mix(soot, deepRed, smoothstep(0.18, 0.52, heat));
+            fcol = mix(fcol, col * 1.35, smoothstep(0.50, 0.78, heat));
+            fcol = mix(fcol, hotCore, smoothstep(0.76, 0.98, heat));
             col = fcol;
           } else {
-            // Volumetric top-lit battle smoke puff
-            float shade = 0.62 + 0.48 * (0.5 - q.y * 0.5) + (n - 0.5) * 0.32;
+            // Volumetric top-lit battle smoke / dust puff
+            float shade = 0.58 + 0.46 * (0.5 - q.y * 0.5) + (n - 0.5) * 0.30;
             col *= shade;
           }
         } else if (k < 2.5) {
@@ -474,10 +474,12 @@ export class VFXSystem {
     this.nukeDescents = [];   // Descending nuclear warheads
     this.flybys = [];         // Support power Orca / Stealth Bomber flybys
     this.dropPods = [];       // Orbital Zone Trooper drop pods
+    this.burningSites = [];   // Persistent 12-16s burning oil-fire wrecks & scorched craters
 
     this._elapsed = 0;
     this._hasSimProjectiles = false;
     this._simProjTrailAccum = 0;
+    this._dustAccum = 0;
 
     // Cached viewport dimensions (updated via sceneRenderer in-memory size / resize event — zero per-frame DOM reads!)
     this._viewW = (typeof window !== 'undefined' && window.innerWidth) || 1280;
@@ -1349,49 +1351,48 @@ export class VFXSystem {
     }
   }
 
-  // Persistent billowing dark charcoal damage smoke plumes (+ flame tongues when critically damaged)
+  // Persistent billowing dark carbon-black oil-fire smoke plumes (+ fiery orange flame cores!)
   _spawnDamageSmoke(x, y, z, scale = 1.0, fire = false) {
     const cap = this.maxParticles;
-    if (this.particles.length >= cap * 0.80) return;
-    const s = clamp(scale, 0.45, 3.2);
-    const smokeReserve = Math.round(cap * 0.16);
-    // Rich billowing dark soot plume (1 puff per tick to avoid overdraw)
-    const ox = (Math.random() - 0.5) * s * 0.5;
-    const oz = (Math.random() - 0.5) * s * 0.5;
+    if (this.particles.length >= cap * 0.88) return;
+    const s = clamp(scale, 0.55, 3.4);
+    const smokeReserve = Math.round(cap * 0.14);
+    // Thick, opaque billowing carbon-black oil smoke column contrasting sharply over golden sand!
+    const ox = (Math.random() - 0.5) * s * 0.55;
+    const oz = (Math.random() - 0.5) * s * 0.55;
     this._pushParticle({
       additive: false,
-      x: x + ox, y: y + 0.1, z: z + oz,
-      vx: (Math.random() - 0.5) * 0.75 + 0.28,
-      vy: 1.55 + Math.random() * 1.15,
-      vz: (Math.random() - 0.5) * 0.75 + 0.14,
-      sx0: s * 0.95, sx1: s * (3.25 + Math.random() * 0.8),
-      sy0: s * 0.95, sy1: s * (3.25 + Math.random() * 0.8),
-      rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 0.75,
+      x: x + ox, y: y + 0.25, z: z + oz,
+      vx: (Math.random() - 0.5) * 0.72 + 0.58,
+      vy: 1.95 + Math.random() * 1.25,
+      vz: (Math.random() - 0.5) * 0.72 - 0.34,
+      sx0: s * 1.15, sx1: s * (3.85 + Math.random() * 0.95),
+      sy0: s * 1.15, sy1: s * (3.85 + Math.random() * 0.95),
+      rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 0.85,
       seed: Math.random() * 14,
-      r: 0.10, g: 0.10, b: 0.12, a: 0.72,
+      r: 0.055, g: 0.05, b: 0.052, a: 0.88,
       kind: 1, p1: 0, p2: 0, flat: 0,
-      t: 0, dur: 2.1 + Math.random() * 0.9, drag: 0.35, grav: -0.18,
+      t: 0, dur: 2.6 + Math.random() * 1.1, drag: 0.28, grav: -0.22,
     }, 0, smokeReserve);
     if (fire) {
-      // Flickering fiery flame core at damage breach
+      // Rich fiery orange oil-fire tongue at base of smoke plume
       this._pushParticle({
         additive: false,
-        x: x + (Math.random() - 0.5) * s * 0.3,
-        y: y + 0.08,
-        z: z + (Math.random() - 0.5) * s * 0.3,
-        vx: (Math.random() - 0.5) * 0.55,
-        vy: 1.45 + Math.random() * 0.8,
-        vz: (Math.random() - 0.5) * 0.55,
-        sx0: s * 0.68, sx1: s * 1.55,
-        sy0: s * 0.68, sy1: s * 1.65,
+        x: x + (Math.random() - 0.5) * s * 0.35,
+        y: y + 0.14,
+        z: z + (Math.random() - 0.5) * s * 0.35,
+        vx: (Math.random() - 0.5) * 0.45 + 0.18,
+        vy: 1.65 + Math.random() * 0.9,
+        vz: (Math.random() - 0.5) * 0.45 - 0.12,
+        sx0: s * 0.78, sx1: s * 1.75,
+        sy0: s * 0.82, sy1: s * 1.95,
         rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 2.2, seed: Math.random() * 10,
-        r: 1.0, g: 0.52, b: 0.12, a: 0.92,
+        r: 1.0, g: 0.46, b: 0.08, a: 0.95,
         kind: 1, p1: 1, p2: 0, flat: 0,
-        t: 0, dur: 0.50 + Math.random() * 0.18, drag: 0.35, grav: -0.4,
-      }, 0, Math.round(cap * 0.12));
-      // Occasional rising burning embers
-      if (Math.random() < 0.45) {
-        this._spawnRisingSparks(x, y + 0.2, z, 1, 0xff9228);
+        t: 0, dur: 0.55 + Math.random() * 0.22, drag: 0.35, grav: -0.45,
+      }, 0, Math.round(cap * 0.10));
+      if (Math.random() < 0.5) {
+        this._spawnRisingSparks(x, y + 0.25, z, 1, 0xff9228);
       }
     }
   }
@@ -1409,6 +1410,19 @@ export class VFXSystem {
     const isSonic = style === 'sonic' || style === 'rail';
     const isGreen = style === 'greenTib';
     const isVapor = style === 'vapor';
+
+    // Register lingering burning oil-fire crater on vehicle/building destruction (Generals signature!)
+    if (isDestruction && !isBlue && !isSonic && !isGreen) {
+      if (this.burningSites.length >= 14) this.burningSites.shift();
+      this.burningSites.push({
+        x,
+        y: Math.max(0, y - 0.35),
+        z,
+        scale: clamp(scale * 0.68, 0.85, 2.2),
+        life: 11.5 + Math.random() * 5.0,
+        tick: 0.05,
+      });
+    }
 
     const mainCol = isBlue
       ? [0.18, 0.92, 1.0]
@@ -1430,35 +1444,45 @@ export class VFXSystem {
       this.sceneRenderer.triggerShockwave(x, y + 0.8, z, clamp(scale * 0.35, 0.45, 1.15));
     }
 
-    // 1. Crisp Incandescent Detonation Flash (brief bright flash, fades fast so volumetric fireballs shine!)
+    // 1. Crisp Brief Detonation Core Flash (tighter & fiery amber so thick black oil smoke dominates!)
     this._pushParticle({
       additive: true,
-      x, y: y + 0.45, z, vx: 0, vy: 0.5, vz: 0,
-      sx0: scale * (isDestruction ? 1.55 : 1.1),
-      sx1: scale * (isDestruction ? 4.2 : 3.1),
-      sy0: scale * (isDestruction ? 1.55 : 1.1),
-      sy1: scale * (isDestruction ? 4.2 : 3.1),
+      x, y: y + 0.35, z, vx: 0, vy: 0.4, vz: 0,
+      sx0: scale * (isDestruction ? 1.05 : 0.78),
+      sx1: scale * (isDestruction ? 2.4 : 1.8),
+      sy0: scale * (isDestruction ? 1.05 : 0.78),
+      sy1: scale * (isDestruction ? 2.4 : 1.8),
       rot: Math.random() * 6.28, vrot: 0, seed: Math.random() * 10,
-      r: isDestruction && !isBlue && !isSonic ? 1.0 : mainCol[0],
-      g: isDestruction && !isBlue && !isSonic ? 0.90 : mainCol[1],
-      b: isDestruction && !isBlue && !isSonic ? 0.56 : mainCol[2],
-      a: 0.95,
+      r: isBlue || isSonic ? mainCol[0] : 1.0,
+      g: isBlue || isSonic ? mainCol[1] : 0.52,
+      b: isBlue || isSonic ? mainCol[2] : 0.14,
+      a: 0.68,
       kind: 0, p1: 0, p2: 0, flat: 0,
-      t: 0, dur: 0.16 + scale * 0.04, drag: 0, grav: 0,
+      t: 0, dur: 0.11 + scale * 0.02, drag: 0, grav: 0,
     }, 2);
 
-    if (isDestruction) {
-      // Sharp starburst flash on vehicle/building destruction
-      this._pushParticle({
-        additive: true,
-        x, y: y + 0.65, z, vx: 0, vy: 0.8, vz: 0,
-        sx0: scale * 1.4, sx1: scale * 3.6,
-        sy0: scale * 1.4, sy1: scale * 3.6,
-        rot: Math.random() * 6.28, vrot: 1.8, seed: Math.random() * 10,
-        r: 1.0, g: isBlue ? 0.95 : 0.82, b: isBlue ? 1.0 : 0.34, a: 0.95,
-        kind: 5, p1: 0, p2: 0, flat: 0,
-        t: 0, dur: 0.18 + scale * 0.03, drag: 0, grav: 0,
-      }, 2);
+    // 1b. Immediate billowing carbon-black oil-fire smoke clouds bursting above detonation!
+    if (!isBlue && !isSonic && !isGreen) {
+      const smokeBurst = isDestruction ? 5 : 2;
+      for (let k = 0; k < smokeBurst; k++) {
+        const ang = (k / smokeBurst) * Math.PI * 2 + Math.random() * 0.6;
+        const dist = scale * (0.25 + Math.random() * 0.55);
+        this._pushParticle({
+          additive: false,
+          x: x + Math.cos(ang) * dist,
+          y: y + 0.5 + k * 0.35,
+          z: z + Math.sin(ang) * dist,
+          vx: Math.cos(ang) * (0.8 + Math.random() * 0.9) + 0.65,
+          vy: 1.8 + Math.random() * 1.6,
+          vz: Math.sin(ang) * (0.8 + Math.random() * 0.9) - 0.35,
+          sx0: scale * 1.15, sx1: scale * (3.6 + Math.random() * 1.1),
+          sy0: scale * 1.15, sy1: scale * (3.6 + Math.random() * 1.1),
+          rot: Math.random() * 6.28, vrot: (Math.random() - 0.5) * 0.9, seed: Math.random() * 12,
+          r: 0.045, g: 0.04, b: 0.042, a: 0.92,
+          kind: 1, p1: 0, p2: 0, flat: 0,
+          t: 0, dur: 2.8 + Math.random() * 1.2, drag: 0.32, grav: -0.24,
+        }, 1);
+      }
     }
 
     // 2. Subtle Thin Ground Dust/Pressure Shockwave (never an opaque orange bullseye!)
@@ -2112,6 +2136,64 @@ export class VFXSystem {
       }
     }
 
+    // 0b. Persistent burning oil-fire wrecks & scorched craters (billowing black smoke + flames!)
+    for (let i = this.burningSites.length - 1; i >= 0; i--) {
+      const bs = this.burningSites[i];
+      bs.life -= safeDt;
+      if (bs.life <= 0) {
+        this.burningSites.splice(i, 1);
+        continue;
+      }
+      bs.tick -= safeDt;
+      if (bs.tick <= 0) {
+        bs.tick = 0.26 + Math.random() * 0.14;
+        this._spawnDamageSmoke(bs.x, bs.y, bs.z, bs.scale * clamp(bs.life / 4.5, 0.45, 1.1), bs.life > 3.0);
+      }
+    }
+
+    // 0c. Continuous golden desert sand-dust trails kicking up behind rolling tanks & harvesters!
+    this._dustAccum += safeDt;
+    if (this._dustAccum >= 0.12 && state && state.units && state.units.length > 0) {
+      this._dustAccum = 0;
+      const isDesert = !state.map || state.map.spec?.zoneType === 'yellow';
+      const dr = isDesert ? 0.78 : 0.56;
+      const dg = isDesert ? 0.66 : 0.54;
+      const db = isDesert ? 0.47 : 0.48;
+      let emitted = 0;
+      for (let i = 0; i < state.units.length && emitted < 10; i++) {
+        const u = state.units[i];
+        if (u.dead || !u.spec || u.spec.air || u.spec.armor === 'inf' || u.spec.armor === 'heavy_inf') continue;
+        const spd = Math.hypot(u.vx || 0, u.vz || 0);
+        if (spd < 1.35) continue;
+        const backX = -Math.sin(u.yaw || 0) * (u.radius * 0.95);
+        const backZ = -Math.cos(u.yaw || 0) * (u.radius * 0.95);
+        const side = (Math.random() - 0.5) * u.radius * 0.85;
+        const perpX = Math.cos(u.yaw || 0) * side;
+        const perpZ = -Math.sin(u.yaw || 0) * side;
+        const uy = this._groundY(state, u.x + backX, u.z + backZ);
+        this._pushParticle({
+          additive: false,
+          x: u.x + backX + perpX,
+          y: uy + 0.25,
+          z: u.z + backZ + perpZ,
+          vx: backX * 0.35 + (Math.random() - 0.5) * 0.6,
+          vy: 0.48 + Math.random() * 0.35,
+          vz: backZ * 0.35 + (Math.random() - 0.5) * 0.6,
+          sx0: 0.75 + u.radius * 0.28,
+          sx1: 2.25 + u.radius * 0.62,
+          sy0: 0.65 + u.radius * 0.22,
+          sy1: 1.95 + u.radius * 0.50,
+          rot: Math.random() * 6.28,
+          vrot: (Math.random() - 0.5) * 1.1,
+          seed: Math.random() * 10,
+          r: dr, g: dg, b: db, a: 0.38,
+          kind: 1, p1: 0, p2: 0, flat: 0,
+          t: 0, dur: 0.85 + Math.random() * 0.35, drag: 1.2, grav: -0.05,
+        }, 0, 48);
+        emitted++;
+      }
+    }
+
     // 1. Render live simulation projectiles (state.projectiles) with smoke contrails!
     if (state && state.projectiles && state.projectiles.length > 0) {
       this._hasSimProjectiles = true;
@@ -2623,6 +2705,7 @@ export class VFXSystem {
     this.debris.length = 0;
     this.visualProjs.length = 0;
     this.delayedBlasts.length = 0;
+    this.burningSites.length = 0;
     this.radarScans.length = 0;
     this.nukeFallouts.length = 0;
     this.ionCharges.length = 0;
