@@ -6,16 +6,68 @@ import { FACTION_THEME, GRID_RES, MAP_HALF, MAP_SIZE } from '../core/constants.j
 import { MAPS, POWERS, getBuildingSpec } from '../core/factions.js';
 import { clamp, fbm2, lerp } from '../core/math.js';
 
-const TERRAIN_SEGS = 120;
-const SCAR_SIZE = 512;
-const SCAR_UPLOAD_INTERVAL = 0.25; // Max 4 Hz battle-scar GPU uploads
+const TERRAIN_SEGS = 128;
+const SCAR_SIZE = 1024;
+const SCAR_UPLOAD_INTERVAL = 0.20; // Max 5 Hz crisp 1024x1024 battle-scar GPU uploads
 const FOG_TEX_RES = 90;            // Downsampled 2x2 from 180x180 state.fog
-const FOG_UPDATE_INTERVAL = 0.10;  // 10 Hz volumetric fog update (12x faster overall)
+const FOG_UPDATE_INTERVAL = 0.10;  // 10 Hz volumetric fog update
 const MAX_BUILD_RINGS = 20;
 const MAX_RALLY_LINES = 6;
 const MAX_CMD_MARKERS = 16;
 const MAX_FORMATION_PIPS = 16;
 const MAX_EMBER_DECALS = 24;
+
+// GPU-Driven Atmospheric Dust Motes, Embers & Tiberium Spores (0 CPU per frame!)
+const ATMOS_VERT = /* glsl */ `
+  attribute vec3 aSeed; // x = phase, y = speed, z = kind (0=dust, 1=spore, 2=ember)
+  uniform float uTime;
+  uniform vec3 uCamCenter;
+  uniform float uWind;
+  varying float vKind;
+  varying float vAlpha;
+
+  void main() {
+    vKind = aSeed.z;
+    vec3 p = position;
+    float t = uTime * (0.45 + aSeed.y * 0.55) * (1.0 + uWind * 1.4);
+    // Wrap endlessly inside a 110x18x110 box centered around the camera target
+    vec3 rel = p;
+    rel.x = mod(p.x + t * (2.6 + uWind * 5.0) - uCamCenter.x + 55.0, 110.0) - 55.0;
+    rel.z = mod(p.z + t * (1.1 + uWind * 2.4) - uCamCenter.z + 55.0, 110.0) - 55.0;
+    rel.y = mod(p.y + (aSeed.z > 0.5 ? t * 0.85 : sin(t * 0.7 + aSeed.x) * 0.9), 18.0) + 0.6;
+    vec3 wp = vec3(uCamCenter.x + rel.x, rel.y, uCamCenter.z + rel.z);
+
+    vec4 mvPos = modelViewMatrix * vec4(wp, 1.0);
+    float dist = max(8.0, -mvPos.z);
+    float edgeFade = (1.0 - smoothstep(38.0, 54.0, length(rel.xz))) * smoothstep(0.4, 2.2, rel.y) * (1.0 - smoothstep(14.0, 18.5, rel.y));
+    float twinkle = 0.55 + 0.45 * sin(uTime * (1.8 + aSeed.y * 2.5) + aSeed.x * 6.28);
+    vAlpha = edgeFade * twinkle * (aSeed.z > 1.5 ? 0.85 : aSeed.z > 0.5 ? 0.65 : 0.42);
+
+    float baseSize = aSeed.z > 1.5 ? 115.0 : aSeed.z > 0.5 ? 135.0 : 95.0;
+    gl_PointSize = clamp(baseSize / dist, 1.5, 9.5);
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const ATMOS_FRAG = /* glsl */ `
+  uniform vec3 uDustColor;
+  varying float vKind;
+  varying float vAlpha;
+
+  void main() {
+    vec2 c = gl_PointCoord * 2.0 - 1.0;
+    float r2 = dot(c, c);
+    if (r2 > 1.0) discard;
+    float soft = pow(1.0 - r2, 2.0);
+    vec3 col = uDustColor;
+    if (vKind > 1.5) {
+      col = vec3(2.4, 1.15, 0.35); // HDR glowing ember spark
+    } else if (vKind > 0.5) {
+      col = vec3(0.32, 1.85, 0.92); // HDR drifting Tiberium spore
+    }
+    gl_FragColor = vec4(col, soft * vAlpha);
+  }
+`;
 
 // Fading Hot Crater & Beam/Flame Ember Shader (cracked molten glow cooling to ash)
 const EMBER_VERT = /* glsl */ `
@@ -78,15 +130,15 @@ const EMBER_FRAG = /* glsl */ `
     float intensity = mask * pow(heat, 1.35) * flicker;
     if (intensity < 0.015) discard;
 
-    // Cool from white-orange molten core -> fiery orange -> deep dull ember red
-    vec3 coolCol = vec3(0.75, 0.11, 0.02);
-    vec3 hotCol = vec3(1.65, 0.68, 0.14);
+    // HDR molten glow (triggers selective bloom on fresh impact!)
+    vec3 coolCol = vec3(0.85, 0.14, 0.02);
+    vec3 hotCol = vec3(2.45, 0.95, 0.22);
     vec3 col = mix(coolCol, hotCol, clamp(heat * 1.15 * (0.55 + mask * 0.65), 0.0, 1.0));
     gl_FragColor = vec4(col, clamp(intensity * 0.95, 0.0, 0.95));
   }
 `;
 
-// Animated Water / River Shader with Shoreline Depth Foam & Specular Caustics
+// Photorealistic Flowing River Water Shader with Fresnel Sky Reflection, HDR Sun Glints & Sandy Shallows
 const WATER_VERT = /* glsl */ `
   varying vec3 vWorldPos;
   varying float vFogDepth;
@@ -130,6 +182,15 @@ const WATER_FRAG = /* glsl */ `
     );
   }
 
+  float waveHeight(vec2 p, float t) {
+    vec2 flow = vec2(t * 0.22, t * 0.68);
+    float h = 0.0;
+    h += noise2(p * 0.38 + flow) * 0.50;
+    h += noise2(p * 0.78 - vec2(t * 0.34, -t * 0.54)) * 0.30;
+    h += noise2(p * 1.65 + vec2(t * 0.52, t * 0.92)) * 0.20;
+    return h;
+  }
+
   void main() {
     vec2 p = vWorldPos.xz;
     vec2 mapUv = (p + 90.0) / 180.0;
@@ -141,46 +202,50 @@ const WATER_FRAG = /* glsl */ `
     }
     float depth = max(0.0, uWaterLevel - terrainH);
 
-    // Dual-layer scrolling procedural ripples
-    vec2 uv1 = p * 0.22 + vec2(uTime * 0.34, uTime * 0.19);
-    vec2 uv2 = p * 0.37 - vec2(uTime * 0.24, -uTime * 0.29);
-    float w1 = noise2(uv1);
-    float w2 = noise2(uv2);
-    float w3 = noise2(p * 0.72 + vec2(-uTime * 0.45, uTime * 0.38));
+    // Finite-difference micro-wave surface normal for razor-crisp water ripples
+    float eps = 0.18;
+    float hc = waveHeight(p, uTime);
+    float hx = waveHeight(p + vec2(eps, 0.0), uTime);
+    float hz = waveHeight(p + vec2(0.0, eps), uTime);
+    vec3 N = normalize(vec3((hc - hx) * 1.35, 1.0, (hc - hz) * 1.35));
 
-    vec3 N = normalize(vec3(
-      (w1 - 0.5) * 0.28 + (w2 - 0.5) * 0.22 + (w3 - 0.5) * 0.12,
-      1.0,
-      (w2 - 0.5) * 0.28 - (w1 - 0.5) * 0.18 + (w3 - 0.5) * 0.12
-    ));
+    // Drifting cloud shadow synced with terrain clouds
+    float cloudN = noise2(p * 0.017 + vec2(uTime * 0.042, uTime * 0.022));
+    float cloudShadow = mix(0.76, 1.05, smoothstep(0.30, 0.76, cloudN));
 
     vec3 V = normalize(cameraPosition - vWorldPos);
     vec3 L = normalize(uSunDir);
     vec3 H = normalize(L + V);
 
-    // Caustic shimmer bands & sunlit specular sparkle
-    float caustic = pow(clamp(1.0 - abs(w1 - w2) * 2.8, 0.0, 1.0), 2.4);
-    float sparkle = pow(clamp(w3 * 0.6 + w1 * 0.4, 0.0, 1.0), 5.0);
-    float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.8);
-    float spec = pow(max(0.0, dot(N, H)), 72.0) * 2.45 + pow(max(0.0, dot(N, H)), 14.0) * 0.36 + sparkle * 0.32;
+    // Crisp Fresnel reflection + HDR solar glints (softly blooms!)
+    float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.6);
+    float tightSpec = pow(max(0.0, dot(N, H)), 180.0) * 3.8;
+    float broadSpec = pow(max(0.0, dot(N, H)), 26.0) * 0.42;
 
-    vec3 shallowCol = uWaterColor * vec3(1.85, 2.25, 2.05);
-    vec3 deepCol = uWaterColor * vec3(0.68, 0.78, 0.86);
-    float depthT = clamp(depth / 2.4, 0.0, 1.0);
-    vec3 col = mix(shallowCol, deepCol, depthT);
+    // Realistic shallow amber riverbed -> teal midwater -> deep slate channel
+    vec3 bedCol = vec3(0.46, 0.38, 0.25);
+    vec3 shallowCol = mix(bedCol, uWaterColor * vec3(1.15, 1.45, 1.38), smoothstep(0.04, 0.65, depth));
+    vec3 deepCol = uWaterColor * vec3(0.32, 0.46, 0.54);
+    float depthT = clamp(depth / 2.2, 0.0, 1.0);
+    vec3 col = mix(shallowCol, deepCol, smoothstep(0.0, 1.0, depthT));
 
-    // Add luminous caustics, sky reflection & crisp solar glint
-    col += (shallowCol * 0.85 + vec3(0.18, 0.34, 0.38)) * caustic * (0.62 * (1.0 - depthT * 0.45));
-    col = mix(col, mix(uSkyHorizon, uSunColor, 0.28) * 1.08, clamp(fresnel * 0.78, 0.0, 0.82));
-    col += uSunColor * spec;
+    // Subtle sunlit underwater caustics ONLY in shallow banks (natural, not neon!)
+    float caustic = pow(clamp(1.0 - abs(hc - 0.5) * 4.2, 0.0, 1.0), 3.2);
+    col += uSunColor * caustic * (1.0 - depthT) * 0.24;
 
-    // Animated frothy riverbank shoreline foam
-    float shoreBand = 1.0 - smoothstep(0.04, 0.72, depth);
-    float foamWave = sin(depth * 17.0 - uTime * 3.6 + w1 * 6.5) * 0.5 + 0.5;
-    float foam = shoreBand * (0.56 + 0.44 * foamWave) * inMap;
-    col = mix(col, vec3(0.92, 0.96, 0.98), clamp(foam * 0.78, 0.0, 0.84));
+    // Sky reflection + drifting cloud light modulation + HDR solar sparkle
+    vec3 skyRefl = mix(uSkyHorizon * 0.85, vec3(0.42, 0.56, 0.72), 0.35);
+    col = mix(col * cloudShadow, skyRefl, clamp(fresnel * 0.78 + 0.08, 0.0, 0.82));
+    col += uSunColor * (tightSpec + broadSpec) * cloudShadow;
 
-    float alpha = clamp(0.52 + smoothstep(0.0, 0.42, depth) * 0.42 + foam * 0.26, 0.0, 0.95);
+    // Crisp organic riverbank whitewater foam
+    float shoreBand = 1.0 - smoothstep(0.03, 0.52, depth);
+    float foamNoise = noise2(p * 1.4 - vec2(0.0, uTime * 0.85));
+    float foamWave = sin(depth * 22.0 - uTime * 3.2 + hc * 7.0) * 0.5 + 0.5;
+    float foam = shoreBand * smoothstep(0.28, 0.78, foamNoise * 0.65 + foamWave * 0.55) * inMap;
+    col = mix(col, vec3(0.92, 0.94, 0.92), clamp(foam * 0.78, 0.0, 0.85));
+
+    float alpha = clamp(0.42 + smoothstep(0.0, 0.55, depth) * 0.52 + foam * 0.32, 0.0, 0.96);
 
     // FogExp2 match
     float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
@@ -363,9 +428,10 @@ export class TerrainRenderer {
     this._fogTex.wrapT = THREE.ClampToEdgeWrapping;
     this._fogUpdateAccum = FOG_UPDATE_INTERVAL;
 
-    // Build reusable tactical overlay pools & fading hot crater/beam ember decals
+    // Build reusable tactical overlay pools, fading hot ember decals & GPU atmospheric dust/spores
     this._initTacticalOverlays();
     this._initEmberPool();
+    this._initAtmosphereParticles();
 
     // Subscribe to EventBus decals, weapon directional scorches & command markers
     this._unsubs = [];
@@ -488,6 +554,49 @@ export class TerrainRenderer {
         duration: 5.0,
       });
     }
+  }
+
+  _initAtmosphereParticles() {
+    const COUNT = 320;
+    const pos = new Float32Array(COUNT * 3);
+    const seed = new Float32Array(COUNT * 3);
+    let s = 4219;
+    const rand = () => {
+      s = (s * 16807) % 2147483647;
+      return (s - 1) / 2147483646;
+    };
+    for (let i = 0; i < COUNT; i++) {
+      pos[i * 3] = (rand() - 0.5) * 110;
+      pos[i * 3 + 1] = rand() * 18;
+      pos[i * 3 + 2] = (rand() - 0.5) * 110;
+      seed[i * 3] = rand();
+      seed[i * 3 + 1] = rand();
+      const r = rand();
+      // 72% sunlit dust motes, 18% drifting glowing Tiberium spores, 10% warm embers
+      seed[i * 3 + 2] = r > 0.90 ? 2.0 : r > 0.72 ? 1.0 : 0.0;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seed, 3));
+    this._atmosUniforms = {
+      uTime: { value: 0 },
+      uCamCenter: { value: new THREE.Vector3(0, 0, 0) },
+      uWind: { value: 0.25 },
+      uDustColor: { value: new THREE.Color(0xf4d8a4) },
+    };
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: ATMOS_VERT,
+      fragmentShader: ATMOS_FRAG,
+      uniforms: this._atmosUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    pts.renderOrder = 14;
+    this._overlayGroup.add(pts);
+    this._atmosPoints = pts;
   }
 
   _spawnEmberGlow(x, z, radius, duration = 5.2, yaw = 0, isBeam = false) {
@@ -1029,9 +1138,8 @@ export class TerrainRenderer {
     this._tibHeightTex.wrapT = THREE.ClampToEdgeWrapping;
     this._tibHeightTex.needsUpdate = true;
 
-    // 3. Playable Terrain Mesh (96x96 on iPad/mobile = 18,432 tris; 120x120 on desktop = 28,800 tris)
-    const segs = this.sceneRenderer && this.sceneRenderer.isMobile ? 96 : TERRAIN_SEGS;
-    const geo = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, segs, segs);
+    // 3. Full 128x128 Playable Terrain Mesh across both iPad Retina and Desktop
+    const geo = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, TERRAIN_SEGS, TERRAIN_SEGS);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position;
     const sampleTerrainHeight =
@@ -1214,6 +1322,10 @@ export class TerrainRenderer {
           vec3 colConc = vec3(0.0);
           if (wConc > 0.01) {
             colConc = texture2D(uConcreteAlbedo, uvConc).rgb;
+            // Weather military FOB concrete pads with drifted sand dust & subtle grime variation
+            float padWear = twNoise(vTwWorldPos.xz * 0.24 + vec2(4.2, 1.9));
+            float dustDrift = smoothstep(0.46, 0.88, padWear) * 0.36;
+            colConc = mix(colConc * mix(0.84, 1.08, macroN), colBase * 0.96, dustDrift);
           }
 
           // Authentic highway detail: weathered dashed yellow centerlines, white edge stripes, shoulder dust wear & tire lanes
@@ -1254,18 +1366,30 @@ export class TerrainRenderer {
             colAsph = mix(colAsph, vec3(0.78, 0.79, 0.76), whiteLine * 0.72);
           }
 
+          // Tri-scale desert/earth micro-contrast & stratified cliff band shading
+          float fineGrain = twNoise(vTwWorldPos.xz * 0.36 + vec2(11.3, 5.7));
+          colBase *= mix(0.88, 1.12, fineGrain);
+          float strata = 0.86 + 0.26 * sin(vTwWorldPos.y * 3.4 + macroN * 4.5);
+          colRock *= mix(1.0, strata, twCliffBoost);
+
           vec3 twAlbedo = colBase * wBase + colRock * wRock + colAsph * wAsph + colConc * wConc;
           twAlbedo *= uZoneTint;
 
+          // Drifting animated high-altitude cloud shadows sweeping across the battlefield!
+          float cloudN1 = twNoise(vTwWorldPos.xz * 0.017 + vec2(uTime * 0.042, uTime * 0.022));
+          float cloudN2 = twNoise(vTwWorldPos.xz * 0.038 - vec2(uTime * 0.018, -uTime * 0.028));
+          float cloudShadow = mix(0.74, 1.07, smoothstep(0.28, 0.78, cloudN1 * 0.7 + cloudN2 * 0.3));
+          twAlbedo *= cloudShadow;
+
           // Subtle wet shoreline darkening near waterLevel
-          float twWet = 1.0 - smoothstep(uWaterLevel - 0.15, uWaterLevel + 0.75, vTwWorldPos.y);
-          twAlbedo *= mix(1.0, 0.56, twWet * 0.85);
+          float twWet = 1.0 - smoothstep(uWaterLevel - 0.15, uWaterLevel + 0.85, vTwWorldPos.y);
+          twAlbedo *= mix(1.0, 0.52, twWet * 0.88);
 
           // Irradiated mineral darkening beneath Tiberium fields
           float twTib = twTibInfo.r;
-          twAlbedo = mix(twAlbedo, twAlbedo * vec3(0.45, 0.62, 0.50), smoothstep(0.05, 0.75, twTib) * 0.65);
+          twAlbedo = mix(twAlbedo, twAlbedo * vec3(0.36, 0.58, 0.44), smoothstep(0.04, 0.72, twTib) * 0.74);
 
-          // Composite dynamic 512x512 battle-scar decals (craters, scorches, treads, tib stains)
+          // Composite dynamic 1024x1024 battle-scar decals (craters, scorches, treads, tib stains)
           twAlbedo = mix(twAlbedo, twScar.rgb, clamp(twScar.a * 0.94, 0.0, 0.94));
 
           diffuseColor.rgb *= twAlbedo;`
@@ -1310,7 +1434,7 @@ export class TerrainRenderer {
           }
 
           tsN = length(tsN) > 0.001 ? normalize(tsN) : vec3(0.0, 0.0, 1.0);
-          float bumpStrength = mix(0.95, 1.35, twCliffBoost);
+          float bumpStrength = mix(1.05, 1.48, twCliffBoost);
           tsN.xy *= bumpStrength;
           tsN = normalize(tsN);
 
@@ -1323,11 +1447,12 @@ export class TerrainRenderer {
           '#include <emissivemap_fragment>',
           `#include <emissivemap_fragment>
           if (twTib > 0.02) {
-            float veinN = twNoise(vTwWorldPos.xz * 0.42 + vec2(uTime * 0.05, -uTime * 0.04));
-            float vein = smoothstep(0.32, 0.85, veinN);
-            float pulse = 0.78 + 0.22 * sin(uTime * 2.1 + vTwWorldPos.x * 0.15 + vTwWorldPos.z * 0.15);
-            vec3 tibCol = mix(vec3(0.08, 0.98, 0.34), vec3(0.14, 0.68, 1.0), twTibInfo.b);
-            totalEmissiveRadiance += tibCol * twTib * (0.28 + 0.52 * vein) * pulse;
+            float veinN = twNoise(vTwWorldPos.xz * 0.45 + vec2(uTime * 0.06, -uTime * 0.05));
+            float crackN = abs(twNoise(vTwWorldPos.xz * 0.95) - 0.5);
+            float vein = smoothstep(0.32, 0.85, veinN) * 0.65 + (1.0 - smoothstep(0.0, 0.12, crackN)) * 0.85;
+            float pulse = 0.78 + 0.22 * sin(uTime * 2.4 + vTwWorldPos.x * 0.16 + vTwWorldPos.z * 0.16);
+            vec3 tibCol = mix(vec3(0.10, 1.35, 0.42), vec3(0.18, 0.95, 1.65), twTibInfo.b);
+            totalEmissiveRadiance += tibCol * twTib * (0.42 + 0.95 * vein) * pulse;
           }`
         );
     };
@@ -1355,7 +1480,7 @@ export class TerrainRenderer {
   _buildHorizonSkirt(map, mapSpec, basePBR, rockPBR) {
     // 10 concentric rings wrapping seamlessly from MAP_HALF (90) out to 240 (480x480)
     const RINGS = 10;
-    const SIDE_SEGS = this.sceneRenderer && this.sceneRenderer.isMobile ? 96 : TERRAIN_SEGS; // Exact 1:1 border match!
+    const SIDE_SEGS = TERRAIN_SEGS; // Exact 1:1 border match with 128x128 playable terrain!
     const PERIM = SIDE_SEGS * 4;
     const OUTER_HALF = 240;
     const V = GRID_RES + 1;
@@ -1978,8 +2103,13 @@ export class TerrainRenderer {
     if (this._terrainUniforms) this._terrainUniforms.uTime.value = this._time;
     if (this._waterUniforms) this._waterUniforms.uTime.value = this._time;
     if (this._fogUniforms) this._fogUniforms.uTime.value = this._time;
+    if (this._atmosUniforms && this.sceneRenderer?.camState) {
+      this._atmosUniforms.uTime.value = this._time;
+      this._atmosUniforms.uCamCenter.value.set(this.sceneRenderer.camState.x, 0, this.sceneRenderer.camState.z);
+      this._atmosUniforms.uWind.value = 0.25 + (this.sceneRenderer._stormBlend || 0) * 1.65;
+    }
 
-    // Throttle battle-scar GPU uploads to at most 4 Hz (0.25s)
+    // Throttle battle-scar GPU uploads to at most 5 Hz
     this._scarUploadAccum = Math.min(SCAR_UPLOAD_INTERVAL, this._scarUploadAccum + step);
     if (this._scarDirty && this._scarUploadAccum >= SCAR_UPLOAD_INTERVAL) {
       this._scarTex.needsUpdate = true;
@@ -2000,6 +2130,11 @@ export class TerrainRenderer {
     this._fogTex.dispose();
     this._fallbackAlbedo.dispose();
     this._fallbackNormal.dispose();
+    if (this._atmosPoints) {
+      this._atmosPoints.geometry.dispose();
+      this._atmosPoints.material.dispose();
+      this._atmosPoints = null;
+    }
     if (this._emberGeo) {
       this._emberGeo.dispose();
       this._emberGeo = null;

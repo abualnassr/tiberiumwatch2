@@ -1127,12 +1127,12 @@ export class PropsRenderer {
 
     if (greenList.length > 0) {
       this._tibGreenMat = new THREE.MeshStandardMaterial({
-        color: 0x1ee65c,
-        emissive: 0x10a83d,
-        emissiveIntensity: 0.85,
-        roughness: 0.22,
-        metalness: 0.18,
-        envMapIntensity: 1.5,
+        color: 0x2aff70,
+        emissive: 0x18e050,
+        emissiveIntensity: 1.95,
+        roughness: 0.16,
+        metalness: 0.22,
+        envMapIntensity: 1.85,
       });
       this._tibGreenInst = new THREE.InstancedMesh(clusterGeo, this._tibGreenMat, greenList.length);
       this._tibGreenInst.castShadow = false;
@@ -1144,12 +1144,12 @@ export class PropsRenderer {
 
     if (blueList.length > 0) {
       this._tibBlueMat = new THREE.MeshStandardMaterial({
-        color: 0x28b8ff,
-        emissive: 0x1076e8,
-        emissiveIntensity: 1.05,
-        roughness: 0.18,
-        metalness: 0.26,
-        envMapIntensity: 1.7,
+        color: 0x48d4ff,
+        emissive: 0x1ea4ff,
+        emissiveIntensity: 2.4,
+        roughness: 0.12,
+        metalness: 0.30,
+        envMapIntensity: 2.1,
       });
       this._tibBlueInst = new THREE.InstancedMesh(
         greenList.length > 0 ? clusterGeo.clone() : clusterGeo,
@@ -1211,15 +1211,31 @@ export class PropsRenderer {
 
     const steelPbr = this._getPBR('steel', 2.0, 0.5);
     const steelMat = new THREE.MeshStandardMaterial({
-      color: 0x8695a6,
+      color: 0xdce4ec,
+      map: steelPbr.albedo,
       normalMap: steelPbr.normal,
-      normalScale: new THREE.Vector2(1.2, 1.2),
-      roughness: 0.42,
-      metalness: 0.48,
-      envMapIntensity: 1.65,
+      normalScale: new THREE.Vector2(1.35, 1.35),
+      roughness: 0.44,
+      metalness: 0.56,
+      envMapIntensity: 1.75,
       vertexColors: true,
     });
-    const DARK_STEEL_TINT = 0xa0aebc;
+    steelMat.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+        // Preserve riveted steel grain & weathering while lifting dark charcoal albedo into sunlit gunmetal
+        diffuseColor.rgb = mix(diffuseColor.rgb * 2.35, vec3(0.56, 0.62, 0.68), 0.24);`
+      );
+    };
+    const DARK_STEEL_TINT = 0xa8b4c2;
+    const bridgeBeaconMat = new THREE.MeshStandardMaterial({
+      color: 0xffc448,
+      emissive: 0xff9818,
+      emissiveIntensity: 2.6,
+      roughness: 0.2,
+      metalness: 0.1,
+    });
     const charredSteelMat = this._makePBRMat('steel', 1.5, 0.5, {
       color: 0x5c5854,
       roughness: 0.72,
@@ -1450,6 +1466,15 @@ export class PropsRenderer {
             colorHex: DARK_STEEL_TINT,
             castShadow: false,
           });
+          // Glowing HDR amber bridge crossing beacons on end portals
+          if (i === 0 || i === portals - 1) {
+            intactBatch.add(new THREE.BoxGeometry(0.24, 0.24, 0.24), bridgeBeaconMat, {
+              x: side * (halfW - 0.25),
+              y: trussH + 0.24,
+              z,
+              castShadow: false,
+            });
+          }
         }
       }
 
@@ -1985,23 +2010,23 @@ export class PropsRenderer {
       );
       const steelMat = regDamageMat(
         this._makePBRMat('steel', 1.2, 1.2, {
-          color: 0xa2acb4,
-          roughness: 0.5,
-          metalness: 0.68,
-          normalScale: 1.1,
-          envMapIntensity: 1.2,
+          color: 0xc2ccd6,
+          roughness: 0.46,
+          metalness: 0.56,
+          normalScale: 1.15,
+          envMapIntensity: 1.55,
         }),
-        0xa2acb4
+        0xc2ccd6
       );
 
-      // Recessed glowing garrison windows (1 merged mesh per building)
+      // Recessed reflective warm-lit urban garrison windows (1 merged mesh per building)
       const windowMat = new THREE.MeshStandardMaterial({
-        color: 0x16202a,
-        emissive: 0x081018,
-        emissiveIntensity: 0.35,
-        roughness: 0.16,
-        metalness: 0.78,
-        envMapIntensity: 1.4,
+        color: 0x243444,
+        emissive: 0x4e6e84,
+        emissiveIntensity: 0.72,
+        roughness: 0.14,
+        metalness: 0.82,
+        envMapIntensity: 1.8,
       });
 
       let smokeBaseY = 3.2;

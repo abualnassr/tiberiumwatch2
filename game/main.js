@@ -151,9 +151,21 @@ function boot() {
     getEvaSpeech: () => audio.getEvaSpeech(),
     onSetQuality: (level) => scene.setQuality(level),
     getQuality: () => scene.getQuality(),
+    onToggleSlowMo: () => {
+      state.slowMo = !state.slowMo;
+      scene.setSlowMoVisual(!!state.slowMo);
+      bus.emit('ui:slowMoChanged', { active: !!state.slowMo });
+      return !!state.slowMo;
+    },
     onUpdateSettings: (opts) => (input ? input.applySettings(opts) : opts),
     getSettings: () => (input ? input.getSettings() : { edgeScroll: true, panSpeed: 1.0 }),
     onReturnTitle: () => returnToTitle(),
+  });
+
+  // Connect dynamic Ion Storm weather events to SceneRenderer sky & lightning flash
+  bus.on('weather:storm', (p) => {
+    if (!p) return;
+    scene.setIonStorm(p.intensity || 0, p.lightning || 0);
   });
 
   input = new InputController(canvas, state, sim, scene, hud, bus);
@@ -171,7 +183,31 @@ function boot() {
   window.addEventListener('resize', () => scene.resize());
   scene.resize();
 
-  // Initialize either live skirmish or title backdrop
+  // Helper to stage an immediate dramatic bridge battle behind the Title Screen
+  function stageTitleBattle() {
+    const bridge = state.bridges?.[0] || { x: 0, z: 0 };
+    scene.camState.tdist = 52;
+    scene.camState.dist = 52;
+    scene.focusOn(bridge.x, bridge.z, true);
+    const gdiUnits = state.units.filter((u) => !u.dead && u.team === 0 && !u.spec?.harvester);
+    const nodUnits = state.units.filter((u) => !u.dead && u.team === 1 && !u.spec?.harvester);
+    for (let i = 0; i < Math.min(8, gdiUnits.length); i++) {
+      const u = gdiUnits[i];
+      u.x = bridge.x - 14 - (i % 3) * 4.2;
+      u.z = bridge.z + 9 + Math.floor(i / 3) * 4.2;
+      u.prevX = u.x; u.prevZ = u.z;
+    }
+    for (let i = 0; i < Math.min(8, nodUnits.length); i++) {
+      const u = nodUnits[i];
+      u.x = bridge.x + 14 + (i % 3) * 4.2;
+      u.z = bridge.z - 9 - Math.floor(i / 3) * 4.2;
+      u.prevX = u.x; u.prevZ = u.z;
+    }
+    sim.commandMove(gdiUnits.slice(0, 8).map((u) => u.id), bridge.x + 8, bridge.z - 8, { attackMove: true });
+    sim.commandMove(nodUnits.slice(0, 8).map((u) => u.id), bridge.x - 8, bridge.z + 8, { attackMove: true });
+  }
+
+  // Initialize either live skirmish or dramatic live-battle title backdrop
   if (directPlay) {
     startMatch({
       mapId: initialMap,
@@ -194,6 +230,7 @@ function boot() {
     state.phase = 'title';
     state.alerts.length = 0;
     buildWorldVisuals(true);
+    stageTitleBattle();
     if (hud) hud.update(0.2);
   }
 
@@ -216,14 +253,16 @@ function boot() {
     const rawDt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
     lastTime = now;
 
-    // Slow scenic camera orbit on title screen
+    // Slow scenic camera orbit around the live battle on the title screen
     if (state.phase === 'title') {
-      scene.camState.tyaw += rawDt * 0.08;
+      scene.camState.tyaw += rawDt * 0.095;
     }
 
-    // Fixed-step 20 Hz simulation (cap subSteps to 2 on iPad/mobile to avoid catch-up spirals)
+    // Fixed-step 20 Hz simulation with Tactical Slow-Mo (0.35x Bullet-Time Command!)
+    const isSlowMo = state.phase === 'play' && !!state.slowMo;
+    scene.setSlowMoVisual(isSlowMo);
     if (!state.paused && (state.phase === 'play' || state.phase === 'title')) {
-      const simSpeed = state.phase === 'title' ? 1 : (state.speed || 1);
+      const simSpeed = state.phase === 'title' ? 0.85 : isSlowMo ? 0.35 : (state.speed || 1);
       const maxSubSteps = scene.isMobile ? 2 : 4;
       accumulator += rawDt * simSpeed;
       let subSteps = 0;
@@ -236,15 +275,16 @@ function boot() {
     }
 
     const interpAlpha = state.paused ? 1 : Math.min(1, Math.max(0, accumulator / SIM_DT));
+    const vfxDt = isSlowMo ? rawDt * 0.42 : rawDt;
 
-    // Update camera, input, visuals, VFX, HUD, audio
+    // Update camera (always 100% responsive even in Slow-Mo!), visuals, VFX, HUD, audio
     input.update(rawDt);
     scene.update(rawDt);
     const overlayState = input.getOverlayState();
-    terrain.update(rawDt, state, overlayState);
-    props.update(rawDt, state);
-    models.update(rawDt, state, interpAlpha, (e) => sim.isEntityVisibleToPlayer(e));
-    vfx.update(rawDt, state);
+    terrain.update(vfxDt, state, overlayState);
+    props.update(vfxDt, state);
+    models.update(vfxDt, state, interpAlpha, (e) => sim.isEntityVisibleToPlayer(e));
+    vfx.update(vfxDt, state);
     hud.update(rawDt);
     audio.update(rawDt);
     scene.render();

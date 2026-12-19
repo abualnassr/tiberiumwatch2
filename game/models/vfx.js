@@ -142,10 +142,10 @@ function createSpriteBatch(cap, additive) {
             float heat = clamp((1.0 - r * 1.05) + (n - 0.45) * 0.55, 0.0, 1.0);
             vec3 soot = vec3(0.09, 0.07, 0.07);
             vec3 deepRed = col * vec3(0.85, 0.32, 0.08);
-            vec3 hotCore = vec3(1.0, 0.96, 0.78);
-            vec3 fcol = mix(soot, deepRed, smoothstep(0.12, 0.44, heat));
-            fcol = mix(fcol, col * 1.15, smoothstep(0.42, 0.72, heat));
-            fcol = mix(fcol, hotCore, smoothstep(0.72, 0.96, heat));
+            vec3 hotCore = vec3(3.1, 2.35, 1.15); // HDR incandescent blast heart (blooms!)
+            vec3 fcol = mix(soot, deepRed, smoothstep(0.12, 0.42, heat));
+            fcol = mix(fcol, col * 1.95, smoothstep(0.40, 0.70, heat));
+            fcol = mix(fcol, hotCore, smoothstep(0.70, 0.96, heat));
             col = fcol;
           } else {
             // Volumetric top-lit battle smoke puff
@@ -158,12 +158,12 @@ function createSpriteBatch(cap, additive) {
           float ring = smoothstep(thick, 0.0, abs(r - 0.86));
           float inner = smoothstep(0.86, 0.55, r) * 0.09 * vKind.z;
           a = (ring * 0.78 + inner) * vCol.a;
-          col = mix(col, vec3(1.0, 0.96, 0.88), ring * 0.55);
+          col = mix(col * 1.5, vec3(2.2, 2.0, 1.65), ring * 0.6);
         } else if (k < 3.5) {
-          // 3: Elongated spark / tracer flare
+          // 3: Blazing HDR spark / tracer flare
           float d = length(vec2(q.x * 2.6, q.y));
           a = smoothstep(1.0, 0.0, d) * vCol.a;
-          col = mix(col, vec3(1.0), smoothstep(0.5, 0.0, d) * 0.7);
+          col = mix(col * 1.9, vec3(2.8, 2.6, 2.2), smoothstep(0.55, 0.0, d) * 0.75);
         } else if (k < 4.5) {
           // 4: Tactical radar sweep ring + rotating wedge
           float ring = smoothstep(0.06, 0.0, abs(r - 0.92)) + smoothstep(0.03, 0.0, abs(r - 0.5)) * 0.45;
@@ -171,8 +171,9 @@ function createSpriteBatch(cap, additive) {
           float sweep = fract((ang / 6.2831853) - uTime * 0.55);
           float wedge = smoothstep(0.28, 0.0, sweep) * step(r, 0.93) * 0.42;
           a = (ring * 0.9 + wedge) * vCol.a;
+          col *= 1.65;
         } else {
-          // 5: Crisp directional / 6-point muzzle flash starburst
+          // 5: Crisp HDR directional / 6-point muzzle flash starburst
           float ang = atan(q.y, q.x);
           float core = exp(-r * r * 10.5);
           float rays6 = pow(abs(cos(ang * 3.0 + vSeed)), 7.0) * smoothstep(1.0, 0.04, r);
@@ -180,7 +181,7 @@ function createSpriteBatch(cap, additive) {
           float halo = smoothstep(0.75, 0.0, r) * 0.35;
           float intensity = core * 1.15 + rays6 * 0.95 + rays4 + halo;
           a = clamp(intensity, 0.0, 1.0) * vCol.a;
-          col = mix(col, vec3(1.0, 0.99, 0.92), clamp(core * 0.95 + rays6 * 0.4, 0.0, 1.0));
+          col = mix(col * 1.85, vec3(3.0, 2.75, 2.1), clamp(core * 0.95 + rays6 * 0.45, 0.0, 1.0));
         }
 
         if (a < 0.004) discard;
@@ -332,8 +333,8 @@ function createBeamBatch(cap) {
         float aura = smoothstep(1.0, 0.0, across);
         float endFade = smoothstep(0.0, 0.04, vUv.y) * smoothstep(1.0, 0.94, vUv.y);
         float wave = 0.85 + 0.25 * sin(vUv.y * 18.0 - uTime * vMeta.z + vMeta.w);
-        float a = (core * 0.95 + aura * aura * 0.45) * endFade * wave * vCol.a;
-        vec3 col = mix(vCol.rgb, vec3(1.0), core * vMeta.y);
+        float a = (core * 0.96 + aura * aura * 0.52) * endFade * wave * vCol.a;
+        vec3 col = mix(vCol.rgb * 1.95, vec3(3.1, 3.0, 2.85), core * vMeta.y);
         if (a < 0.004) discard;
         gl_FragColor = vec4(col, a);
       }
@@ -1301,7 +1302,7 @@ export class VFXSystem {
       t: 0, dur: 0.34 + maxRadius * 0.018, drag: 0, grav: 0,
     }, 2);
     // Translucent expanding 3D concussion dome shell for heavy blasts
-    if (withDome && maxRadius >= 4.2 && !this.isMobile) {
+    if (withDome && maxRadius >= 4.2) {
       const domeMat = new THREE.MeshBasicMaterial({
         color: colorHex,
         transparent: true,
@@ -1402,10 +1403,13 @@ export class VFXSystem {
     const lightBoost = isDestruction ? 1.45 : 1.0;
     this._flashLight(
       x, y + scale * 0.6, z, lightHex,
-      clamp(scale * 4.8 * lightBoost, 3.5, 22),
-      0.34 + scale * 0.08,
-      scale * 15 + 16
+      clamp(scale * 5.2 * lightBoost, 4.0, 24),
+      0.38 + scale * 0.08,
+      scale * 16 + 18
     );
+    if ((isDestruction || scale >= 1.9) && this.sceneRenderer && typeof this.sceneRenderer.triggerShockwave === 'function') {
+      this.sceneRenderer.triggerShockwave(x, y + 0.8, z, clamp(scale * 0.35, 0.45, 1.15));
+    }
 
     // 1. Crisp Incandescent Detonation Flash (brief bright flash, fades fast so volumetric fireballs shine!)
     this._pushParticle({

@@ -377,7 +377,8 @@ export class Simulation {
   // --------------------------------------------------------------------------
   step(dt) {
     const s = this.state;
-    if (s.paused || s.phase !== 'play') return;
+    if (s.paused || (s.phase !== 'play' && s.phase !== 'title')) return;
+    const isTitleDemo = s.phase === 'title';
 
     s.tick++;
     s.time += dt;
@@ -408,8 +409,11 @@ export class Simulation {
     this._recalcTeamStats();
     this._updateTeamTimers(dt);
 
-    // 3) Tiberium regrowth & toxicity
-    this._updateTiberium(dt);
+    // 2b) Dynamic Ion Storm Weather Cycle (lightning strikes + Tiberium surge)
+    this._updateIonStorm(dt);
+
+    // 3) Tiberium regrowth & toxicity (surges +100% during Ion Storms!)
+    this._updateTiberium(s.ionStorm?.active ? dt * 2.0 : dt);
 
     // 4) Tiberium Spikes income
     this._updateSpikes(dt);
@@ -438,16 +442,89 @@ export class Simulation {
       this._updateFogAndStealth();
     }
 
-    // 11) Skirmish AI
+    // 11) Skirmish AI (both teams run AI during live Title Screen showcase!)
     for (let i = 0; i < s.teams.length; i++) {
       const team = s.teams[i];
-      if (!team.isHuman && !team.eliminated) {
+      if ((!team.isHuman || isTitleDemo) && !team.eliminated) {
         updateAI(this, team, dt);
       }
     }
 
-    // 12) Cleanup dead entities & win/loss evaluation
-    this._cleanupAndCheckVictory();
+    // 12) Cleanup dead entities & win/loss evaluation (never end title showcase)
+    if (!isTitleDemo) {
+      this._cleanupAndCheckVictory();
+    } else {
+      s.units = s.units.filter((u) => !u.dead);
+      s.buildings = s.buildings.filter((b) => !b.dead);
+    }
+  }
+
+  _updateIonStorm(dt) {
+    const s = this.state;
+    if (!s.ionStorm) {
+      s.ionStorm = { active: false, intensity: 0, timer: 55, duration: 22, boltCd: 2.2 };
+    }
+    const st = s.ionStorm;
+    if (!st.active) {
+      st.intensity = Math.max(0, st.intensity - dt * 0.45);
+      st.timer -= dt;
+      if (st.timer <= 0) {
+        st.active = true;
+        st.timer = st.duration;
+        st.boltCd = 1.1;
+        if (s.phase === 'play' && this.bus) {
+          this.bus.emit('eva:alert', {
+            team: s.playerTeam,
+            text: 'ION STORM APPROACHING — TIBERIUM SURGE',
+            color: '#48e8ff',
+            sound: 'evaAlert',
+          });
+        }
+      }
+    } else {
+      st.intensity = Math.min(1, st.intensity + dt * 0.45);
+      st.timer -= dt;
+      st.boltCd -= dt;
+      let flash = 0;
+      if (st.boltCd <= 0) {
+        st.boltCd = 2.0 + Math.random() * 2.8;
+        flash = 0.85 + Math.random() * 0.45;
+        // Dramatic sky-to-ground Ion Lightning Strike visual!
+        const lx = (Math.random() - 0.5) * 110;
+        const lz = (Math.random() - 0.5) * 110;
+        const ly = s.map?.heightAt ? s.map.heightAt(lx, lz) : 0;
+        if (this.bus) {
+          this.bus.emit('weapon:fired', {
+            wpn: 'railgun',
+            faction: 'gdi',
+            sx: lx + (Math.random() - 0.5) * 8,
+            sy: ly + 42,
+            sz: lz + (Math.random() - 0.5) * 8,
+            tx: lx,
+            ty: ly + 0.3,
+            tz: lz,
+          });
+          this.bus.emit('projectile:impact', {
+            x: lx,
+            y: ly + 0.5,
+            z: lz,
+            splash: 4.5,
+            blueTib: true,
+          });
+        }
+      }
+      if (this.bus) {
+        this.bus.emit('weather:storm', { active: true, intensity: st.intensity, lightning: flash });
+      }
+      if (st.timer <= 0) {
+        st.active = false;
+        st.timer = 70 + Math.random() * 30;
+      }
+      return;
+    }
+    if (this.bus) {
+      this.bus.emit('weather:storm', { active: false, intensity: st.intensity, lightning: 0 });
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -4200,8 +4277,8 @@ export class Simulation {
         return la - lb;
       });
 
-      const spacing = Math.max(2.8, maxRadius * 2.6);
-      const cols = Math.ceil(Math.sqrt(ordered.length * 1.35));
+      const spacing = Math.max(3.4, maxRadius * 3.15);
+      const cols = Math.ceil(Math.sqrt(ordered.length * 1.55));
       const rows = Math.ceil(ordered.length / cols);
       const claimedSpots = [];
 

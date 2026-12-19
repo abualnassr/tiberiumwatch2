@@ -617,40 +617,52 @@ function createPalette(faction, pbrTex = null) {
       metalness: isGdi ? 0.48 : 0.66,
       envMapIntensity: 1.48,
     }),
-    darkMetal: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0x647282 : (steelMap ? 0x5c687c : 0x2a313d),
-      map: isGdi ? null : steelMap,
-      normalMap: steelNormal,
-      normalScale: new THREE.Vector2(1.05, 1.05),
-      roughness: isGdi ? 0.44 : 0.46,
-      metalness: isGdi ? 0.48 : 0.62,
-      envMapIntensity: 1.55,
-    }),
+    darkMetal: (() => {
+      const m = new THREE.MeshStandardMaterial({
+        color: isGdi ? 0xd2dce6 : 0xa0aec0,
+        map: steelMap,
+        normalMap: steelNormal,
+        normalScale: new THREE.Vector2(1.25, 1.25),
+        roughness: isGdi ? 0.44 : 0.42,
+        metalness: isGdi ? 0.54 : 0.66,
+        envMapIntensity: 1.65,
+      });
+      if (isGdi) {
+        m.onBeforeCompile = (shader) => {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <map_fragment>',
+            `#include <map_fragment>
+            diffuseColor.rgb = mix(diffuseColor.rgb * 2.25, vec3(0.46, 0.52, 0.58), 0.24);`
+          );
+        };
+      }
+      return m;
+    })(),
     trim: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0xa6b2be : 0xc63242,
+      color: isGdi ? 0xb4c0cc : 0xd43648,
       map: isGdi ? concMap : steelMap,
       normalMap: steelNormal,
-      normalScale: new THREE.Vector2(0.85, 0.85),
-      roughness: 0.38,
-      metalness: 0.56,
-      envMapIntensity: 1.44,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughness: 0.36,
+      metalness: 0.58,
+      envMapIntensity: 1.55,
     }),
     concrete: new THREE.MeshStandardMaterial({
-      color: isGdi ? (concMap ? 0x93989e : 0x62676c) : (concMap ? 0x686e78 : 0x3f444d),
+      color: isGdi ? (concMap ? 0x9fa5ab : 0x6a7076) : (concMap ? 0x727882 : 0x454a54),
       map: concMap,
       normalMap: concNormal,
-      normalScale: new THREE.Vector2(1.28, 1.28),
-      roughness: 0.86,
+      normalScale: new THREE.Vector2(1.3, 1.3),
+      roughness: 0.85,
       metalness: 0.12,
-      envMapIntensity: 1.18,
+      envMapIntensity: 1.22,
     }),
     glow: new THREE.MeshStandardMaterial({
-      color: isGdi ? 0x4cc3ff : 0xff2838,
-      emissive: isGdi ? 0x34b8ff : 0xff1e30,
-      emissiveIntensity: 2.25,
-      roughness: 0.24,
+      color: isGdi ? 0x5cd0ff : 0xff3042,
+      emissive: isGdi ? 0x3ec6ff : 0xff2236,
+      emissiveIntensity: 3.1,
+      roughness: 0.2,
       metalness: 0.2,
-      envMapIntensity: 1.35,
+      envMapIntensity: 1.5,
     }),
     hazard: new THREE.MeshStandardMaterial({
       color: isGdi ? 0xf2b830 : 0xd62434,
@@ -1582,11 +1594,10 @@ export class ModelManager {
     this.scene.add(this.rootGroup);
 
     // Shared photorealistic PBR WebP textures (riveted steel & poured concrete)
-    const maxAniso = this.isMobile
-      ? 2
-      : this.renderer && this.renderer.capabilities && typeof this.renderer.capabilities.getMaxAnisotropy === 'function'
-      ? Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
-      : 4;
+    const maxAniso =
+      this.renderer && this.renderer.capabilities && typeof this.renderer.capabilities.getMaxAnisotropy === 'function'
+        ? Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
+        : 4;
     this._pbrTex = loadProceduralPBRTextures(maxAniso, (texSet, allDone) => {
       applyPBRTexturesToPalettes(this.palettes, texSet);
       // Refresh any already-cached V2 procedural structure portraits once WebP maps decode
@@ -2631,11 +2642,7 @@ export class ModelManager {
     const tmpl = this.unitTemplates.get(node.modelKey);
     node.usingPlaceholder = !tmpl;
     node.isStealthVisual = false;
-    const isLowQuality =
-      this.isMobile ||
-      (this.sceneRenderer && typeof this.sceneRenderer.getQuality === 'function' && this.sceneRenderer.getQuality() === 'low');
     const disableShadow =
-      isLowQuality ||
       node.isInfantry ||
       (node.spec && (node.spec.armor === 'inf' || node.spec.armor === 'heavy_inf'));
 

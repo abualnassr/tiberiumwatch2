@@ -218,7 +218,9 @@ export class HUDController {
         <!-- Top Utility Bar -->
         <header class="tw-topbar tw-panel" data-el="topBar">
           <span class="tw-clock" data-el="clock">00:00</span>
+          <span class="tw-storm-pill tw-hidden" data-el="stormPill">⚡ ION STORM</span>
           <span class="tw-top-sep"></span>
+          <button class="tw-util-btn tw-slowmo-btn" data-action="slowmo" title="Tactical Bullet-Time 0.35x (T)">⚡ SLOW</button>
           <button class="tw-util-btn" data-action="speed" title="Game Speed">1x</button>
           <button class="tw-util-btn" data-action="pause" title="Pause">II</button>
           <button class="tw-util-btn active" data-action="fog" title="Toggle Fog of War">FOG</button>
@@ -403,11 +405,19 @@ export class HUDController {
       }
     });
 
-    // Global F1 hotkey to toggle Settings & Tactical Guide modal
+    // Global F1 hotkey (Settings) & T hotkey (Tactical Bullet-Time Slow-Mo 0.35x)
     window.addEventListener('keydown', (e) => {
       if (e.code === 'F1') {
         e.preventDefault();
         this.toggleSettings();
+      } else if (e.code === 'KeyT' && this.state.phase === 'play' && !this.settingsOpen) {
+        e.preventDefault();
+        if (typeof this.callbacks.onToggleSlowMo === 'function') {
+          this.callbacks.onToggleSlowMo();
+        } else {
+          this.state.slowMo = !this.state.slowMo;
+        }
+        this._updateTopBarLabels();
       } else if (e.code === 'Escape' && this.settingsOpen && this.state.phase !== 'play') {
         this.toggleSettings(false);
       }
@@ -455,7 +465,14 @@ export class HUDController {
       const btn = e.target.closest('[data-action]');
       if (!btn) return;
       const act = btn.dataset.action;
-      if (act === 'speed') {
+      if (act === 'slowmo') {
+        if (typeof this.callbacks.onToggleSlowMo === 'function') {
+          this.callbacks.onToggleSlowMo();
+        } else {
+          this.state.slowMo = !this.state.slowMo;
+        }
+        this._updateTopBarLabels();
+      } else if (act === 'speed') {
         this.state.speed = this.state.speed >= 2 ? 1 : 2;
         btn.textContent = `${this.state.speed}x`;
         btn.classList.toggle('active', this.state.speed > 1);
@@ -1384,11 +1401,12 @@ export class HUDController {
     this.els.titleScreen.innerHTML = `
       <div class="tw-title-topbar">
         <div class="tw-title-brand">
-          <div class="tw-title-kicker">COMMAND &amp; CONQUER // TACTICAL THEATER</div>
-          <h1 class="tw-title-logo">${escapeHtml(t('title'))}<span class="tw-v2-tag">V2</span></h1>
+          <div class="tw-title-kicker">COMMAND &amp; CONQUER // NEXT-GEN WEBGL2 RTS</div>
+          <h1 class="tw-title-logo">${escapeHtml(t('title').replace(/\s*2\s*$/, ''))}<span class="tw-v2-tag">II</span></h1>
           <div class="tw-title-sub">${escapeHtml(t('subtitle'))}</div>
         </div>
         <div class="tw-title-links">
+          <span class="tw-showcase-badge">✦ BUILT WITH ANTIGRAVITY × NEON</span>
           <button class="tw-pill-btn" data-title-action="lang">${getLang() === 'en' ? 'عربي' : 'ENGLISH'}</button>
           <a class="tw-pill-btn" href="./v1-diorama/">${escapeHtml(t('archiveV1'))} ↗</a>
         </div>
@@ -1445,11 +1463,11 @@ export class HUDController {
 
         <div class="tw-title-actions">
           <div class="tw-cta-row">
-            <button class="tw-cta-primary" data-launch="classic">${escapeHtml(t('playSkirmish'))}</button>
-            <button class="tw-cta-secondary" data-launch="epic">${escapeHtml(t('quickEpic'))}</button>
+            <button class="tw-cta-primary" data-launch="epic">⚡ ${escapeHtml(t('quickEpic'))}</button>
+            <button class="tw-cta-secondary" data-launch="classic">⚔ ${escapeHtml(t('playSkirmish'))}</button>
           </div>
           <div class="tw-map-subtitle">
-            WASD/Arrows: Pan · Q/E: Orbit · Drag-Move: Formation Facing · 1-9: Groups
+            WASD: Pan · Q/E: Orbit · T: Tactical Slow-Mo · Drag-Move: Battle Line · 1-9: Groups
           </div>
         </div>
       </div>
@@ -1549,6 +1567,14 @@ export class HUDController {
     if (langBtn) {
       langBtn.textContent = getLang() === 'en' ? 'عربي' : 'EN';
     }
+    const slowBtn = this.els.topBar.querySelector('[data-action="slowmo"]');
+    if (slowBtn) {
+      slowBtn.classList.toggle('active', !!this.state.slowMo);
+      slowBtn.textContent = this.state.slowMo ? '⚡ 0.35x' : '⚡ SLOW';
+    }
+    if (this.els.stormPill) {
+      this.els.stormPill.classList.toggle('tw-hidden', !this.state.ionStorm?.active);
+    }
     const spdBtn = this.els.topBar.querySelector('[data-action="speed"]');
     if (spdBtn) {
       spdBtn.textContent = `${this.state.speed || 1}x`;
@@ -1631,6 +1657,9 @@ export class HUDController {
 
   _syncClockAndModeBanner() {
     this.els.clock.textContent = formatTime(this.state.time);
+    if (this.els.stormPill) {
+      this.els.stormPill.classList.toggle('tw-hidden', !this.state.ionStorm?.active);
+    }
 
     let banner = '';
     const isTouchUi = this.rootEl?.classList?.contains('is-touch');

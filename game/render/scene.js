@@ -5,26 +5,27 @@ import * as THREE from '../../vendor/three.module.min.js';
 import { MAP_HALF } from '../core/constants.js';
 import { MAPS } from '../core/factions.js';
 import { clamp, damp, lerp, TAU } from '../core/math.js';
+import { PostFXPipeline } from './postfx.js';
 
-const MIN_CAM_DIST = 22;
+const MIN_CAM_DIST = 20;
 const MAX_CAM_DIST = 115;
 const POINT_LIGHT_POOL_SIZE = 3;
-const QUALITY_STORAGE_KEY = 'tw2_quality_v1';
+const QUALITY_STORAGE_KEY = 'tw2_quality_v3';
 const IS_TOUCH_DEVICE =
   typeof window !== 'undefined' &&
   ((typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1) ||
     (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
     /iPad|iPhone|iPod|Android/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || ''));
 const QUALITY_PRESETS = {
-  low: { pixelRatioCap: 1.0, shadowMapSize: 512, shadowExtent: 54, shadowInterval: 2, maxPointLights: 0 },
-  medium: { pixelRatioCap: 1.25, shadowMapSize: 1024, shadowExtent: 64, shadowInterval: 1, maxPointLights: 3 },
-  high: { pixelRatioCap: 1.6, shadowMapSize: 2048, shadowExtent: 72, shadowInterval: 1, maxPointLights: 3 },
+  low: { pixelRatioCap: 1.2, shadowMapSize: 1024, shadowExtent: 60, shadowInterval: 2, maxPointLights: 3, bloom: 0.36, samples: 0 },
+  medium: { pixelRatioCap: 1.55, shadowMapSize: 1024, shadowExtent: 68, shadowInterval: 1, maxPointLights: 3, bloom: 0.48, samples: 2 },
+  high: { pixelRatioCap: 2.0, shadowMapSize: 2048, shadowExtent: 76, shadowInterval: 1, maxPointLights: 3, bloom: 0.56, samples: 4 },
 };
-const ADAPTIVE_MIN_PIXEL_RATIO = 0.75;
-const ADAPTIVE_DT_THRESHOLD = 0.023; // 23ms EMA frame time
-const ADAPTIVE_TRIGGER_SECONDS = 1.8;
+const ADAPTIVE_MIN_PIXEL_RATIO = 1.15;
+const ADAPTIVE_DT_THRESHOLD = 0.028; // Only gently step down if sustained <35 FPS
+const ADAPTIVE_TRIGGER_SECONDS = 2.6;
 
-function readSavedQuality(isMobile = IS_TOUCH_DEVICE) {
+function readSavedQuality() {
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem(QUALITY_STORAGE_KEY);
@@ -35,7 +36,7 @@ function readSavedQuality(isMobile = IS_TOUCH_DEVICE) {
   } catch {
     // Ignore restricted storage environments
   }
-  return isMobile ? 'low' : 'medium';
+  return 'medium';
 }
 
 // Dramatic War-Sky Dome GLSL Shaders (Drifting Storm Clouds + Solar Scattering)
@@ -148,13 +149,13 @@ export class SceneRenderer {
     this.isMobile = IS_TOUCH_DEVICE;
 
     // Graphics quality preset & auto-adaptive resolution scaler state
-    this._quality = readSavedQuality(this.isMobile);
+    this._quality = readSavedQuality();
     const initPreset = QUALITY_PRESETS[this._quality] || QUALITY_PRESETS.medium;
     this._pixelRatioCap = initPreset.pixelRatioCap;
     this._shadowMapSize = initPreset.shadowMapSize;
     this._shadowExtent = initPreset.shadowExtent;
     this._shadowInterval = initPreset.shadowInterval || 1;
-    this._maxPointLights = this.isMobile ? 0 : (initPreset.maxPointLights ?? POINT_LIGHT_POOL_SIZE);
+    this._maxPointLights = initPreset.maxPointLights ?? POINT_LIGHT_POOL_SIZE;
     this._frameIdx = 0;
     this._forceShadowUpdate = true;
     this._adaptivePixelRatio = Math.min(
@@ -164,33 +165,37 @@ export class SceneRenderer {
     this._avgDt = 1 / 60;
     this._slowTimeAccum = 0;
 
-    // 1. WebGLRenderer (disable 4x MSAA + stencil on iPad/mobile tile GPUs for massive fill-rate boost)
-    this.renderer = new THREE.WebGLRenderer(
-      this.isMobile
-        ? {
-            canvas,
-            antialias: false,
-            powerPreference: 'high-performance',
-            stencil: false,
-            alpha: false,
-          }
-        : {
-            canvas,
-            antialias: true,
-            powerPreference: 'high-performance',
-            alpha: false,
-          }
-    );
+    // Dynamic Ion Storm & Tactical Slow-Mo visual states
+    this._stormTarget = 0;
+    this._stormBlend = 0;
+    this._lightningFlash = 0;
+    this._slowMoTarget = 0;
+    this._slowMoBlend = 0;
+    this._baseSunIntensity = 3.05;
+    this._baseHemiIntensity = 1.08;
+
+    // 1. WebGLRenderer (crisp MSAA + soft shadows on both iPad Retina and Desktop)
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+      alpha: false,
+    });
     this.renderer.setPixelRatio(this._adaptivePixelRatio);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.18;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = this.isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
     this._baseExposure = 1.18;
     this._exposureKick = 0;
+
+    // Cinema WebGL2 HDR Selective Bloom + Shockwave + Filmic Grading Pipeline
+    this.postfx = new PostFXPipeline(this.renderer);
+    this.postfx.bloomStrength = initPreset.bloom ?? 0.48;
+    this.postfx.setSamples(this.isMobile ? Math.min(2, initPreset.samples ?? 2) : (initPreset.samples ?? 2));
 
     // 2. Scene & Perspective RTS Camera
     this.scene = new THREE.Scene();
@@ -282,11 +287,10 @@ export class SceneRenderer {
     this.skyDome.frustumCulled = false;
     this.scene.add(this.skyDome);
 
-    // 7. Dynamic Point Light Pool (0 on iPad/mobile -> zero PBR point-light shader loop overhead; 3 on desktop)
+    // 7. Dynamic Point Light Pool (3 constant-count zero-recompile lights for dramatic combat lighting on all devices)
     this._lightPool = [];
-    const poolCount = IS_TOUCH_DEVICE ? 0 : POINT_LIGHT_POOL_SIZE;
-    for (let i = 0; i < poolCount; i++) {
-      const light = new THREE.PointLight(0xffffff, 0, 24, 1.6);
+    for (let i = 0; i < POINT_LIGHT_POOL_SIZE; i++) {
+      const light = new THREE.PointLight(0xffffff, 0, 26, 1.5);
       light.visible = true; // Keep constant NUM_POINT_LIGHTS to prevent mid-combat PBR shader recompiles
       this.scene.add(light);
       this._lightPool.push({
@@ -298,7 +302,7 @@ export class SceneRenderer {
       });
     }
 
-    // 8. EventBus VFX Shake & Flash Subscriptions
+    // 8. EventBus VFX Shake, Shockwave & Flash Subscriptions
     this._unsubs = [];
     if (this.bus) {
       this._unsubs.push(
@@ -307,27 +311,38 @@ export class SceneRenderer {
           if (!strike) return;
           const isIon = strike.kind === 'ion' || strike.faction === 'gdi';
           const col = isIon ? 0x5ce6ff : 0xaaff52;
-          this.addShake(2.8);
-          this._exposureKick = Math.max(this._exposureKick, 0.55);
-          this.flashLight(strike.x || 0, (strike.y || 0) + 8, strike.z || 0, col, 22, 1.5, 85);
+          this.addShake(3.0);
+          this._exposureKick = Math.max(this._exposureKick, 0.62);
+          this.flashLight(strike.x || 0, (strike.y || 0) + 8, strike.z || 0, col, 24, 1.6, 90);
+          this.triggerShockwave(strike.x || 0, (strike.y || 0) + 2, strike.z || 0, 1.45);
         }),
         this.bus.on('tib:exploded', (payload) => {
           if (!payload) return;
-          this.addShake(0.95);
-          this.flashLight(payload.x || 0, (payload.y || 0) + 2.6, payload.z || 0, 0x30ffaa, 13, 0.65, 38);
+          this.addShake(1.0);
+          this.flashLight(payload.x || 0, (payload.y || 0) + 2.6, payload.z || 0, 0x30ffaa, 14, 0.7, 40);
+          this.triggerShockwave(payload.x || 0, (payload.y || 0) + 1.2, payload.z || 0, 0.85);
         }),
         this.bus.on('building:destroyed', (payload) => {
           const b = payload?.building;
           if (!b || payload.sold) return;
-          this.addShake(0.45);
-          this.flashLight(b.x, (b.y || 0) + 3.0, b.z, 0xff8c30, 10, 0.55, 30);
+          this.addShake(0.65);
+          this.flashLight(b.x, (b.y || 0) + 3.0, b.z, 0xff8c30, 12, 0.6, 34);
+          this.triggerShockwave(b.x, (b.y || 0) + 1.8, b.z, 0.75);
+        }),
+        this.bus.on('unit:destroyed', (payload) => {
+          const u = payload?.unit;
+          if (!u || !u.spec || u.spec.armor === 'inf') return;
+          if (u.spec.epic || u.spec.cost >= 1800) {
+            this.addShake(u.spec.epic ? 1.4 : 0.42);
+            this.triggerShockwave(u.x, (u.y || 0) + 1.2, u.z, u.spec.epic ? 1.15 : 0.55);
+          }
         }),
         this.bus.on('projectile:impact', (payload) => {
           if (!payload) return;
           if (payload.splash && payload.splash >= 3.8) {
-            this.addShake(Math.min(0.45, payload.splash * 0.065));
+            this.addShake(Math.min(0.5, payload.splash * 0.075));
             const col = payload.blueTib ? 0x38d8ff : 0xff9a40;
-            this.flashLight(payload.x, (payload.y || 0) + 1.4, payload.z, col, 7.5, 0.32, 22);
+            this.flashLight(payload.x, (payload.y || 0) + 1.4, payload.z, col, 8.5, 0.36, 26);
           }
         })
       );
@@ -352,30 +367,32 @@ export class SceneRenderer {
     const spec = mapSpec?.spec || mapSpec || {
       zoneType: 'yellow',
       sunColor: 0xffe4b8,
-      sunIntensity: 2.75,
-      sunPos: [95, 115, 70],
-      hemiSky: 0x89a8c9,
-      hemiGround: 0x6b4e35,
-      fogColor: 0x262018,
-      skyTop: 0x162436,
-      skyHorizon: 0x8a6948,
+      sunIntensity: 3.05,
+      sunPos: [108, 86, 68],
+      hemiSky: 0x7aa4d4,
+      hemiGround: 0x644730,
+      fogColor: 0x2c231a,
+      skyTop: 0x152740,
+      skyHorizon: 0xa67c52,
     };
 
-    const sunPos = spec.sunPos || [95, 115, 70];
+    const sunPos = spec.sunPos || [108, 86, 68];
     this._sunDir.set(sunPos[0], sunPos[1], sunPos[2]).normalize();
     this._sunColor.setHex(spec.sunColor ?? 0xffe4b8);
 
+    this._baseSunIntensity = spec.sunIntensity ?? 3.05;
     this.sunLight.color.copy(this._sunColor);
-    this.sunLight.intensity = spec.sunIntensity ?? 2.75;
+    this.sunLight.intensity = this._baseSunIntensity;
 
-    this.hemiLight.color.setHex(spec.hemiSky ?? 0x89a8c9);
-    this.hemiLight.groundColor.setHex(spec.hemiGround ?? 0x6b4e35);
-    this.hemiLight.intensity = spec.zoneType === 'red' ? 0.92 : 1.08;
+    this._baseHemiIntensity = spec.zoneType === 'red' ? 0.96 : 1.12;
+    this.hemiLight.color.setHex(spec.hemiSky ?? 0x7aa4d4);
+    this.hemiLight.groundColor.setHex(spec.hemiGround ?? 0x644730);
+    this.hemiLight.intensity = this._baseHemiIntensity;
 
     // Opposite-side cool fill light keeps shadowed armor faces & bridge trusses legible
-    this.rimLight.color.setHex(spec.hemiSky ?? 0x89a8c9);
+    this.rimLight.color.setHex(spec.hemiSky ?? 0x7aa4d4);
     this.rimLight.position.set(-this._sunDir.x * 110, 60, -this._sunDir.z * 110);
-    this.rimLight.intensity = spec.zoneType === 'red' ? 0.64 : 0.54;
+    this.rimLight.intensity = spec.zoneType === 'red' ? 0.68 : 0.58;
 
     const fogHex = spec.fogColor ?? 0x262018;
     const fogDensity = spec.zoneType === 'red' ? 0.0029 : spec.zoneType === 'blue' ? 0.0019 : 0.0022;
@@ -660,7 +677,11 @@ export class SceneRenderer {
     this._pixelRatioCap = preset.pixelRatioCap;
     this._shadowExtent = preset.shadowExtent;
     this._shadowInterval = preset.shadowInterval || 1;
-    this._maxPointLights = this.isMobile ? 0 : (preset.maxPointLights ?? POINT_LIGHT_POOL_SIZE);
+    this._maxPointLights = preset.maxPointLights ?? POINT_LIGHT_POOL_SIZE;
+    if (this.postfx) {
+      this.postfx.bloomStrength = preset.bloom ?? 0.48;
+      this.postfx.setSamples(this.isMobile ? Math.min(2, preset.samples ?? 2) : (preset.samples ?? 2));
+    }
 
     // Zero any pooled lights above the new preset cap (keep visible=true to avoid shader churn)
     for (let i = this._maxPointLights; i < this._lightPool.length; i++) {
@@ -711,6 +732,30 @@ export class SceneRenderer {
     return this._quality;
   }
 
+  /**
+   * Project a world-space blast into screen UV space and trigger a radial heat-refraction shockwave.
+   */
+  triggerShockwave(x, y, z, strength = 0.8) {
+    if (!this.postfx || !Number.isFinite(x) || !Number.isFinite(z)) return;
+    this._projVec.set(x, Number.isFinite(y) ? y : 1.0, z).project(this.camera);
+    if (this._projVec.z > 1.0 || this._projVec.z < -1.0) return;
+    const u = this._projVec.x * 0.5 + 0.5;
+    const v = this._projVec.y * 0.5 + 0.5;
+    if (u < -0.25 || u > 1.25 || v < -0.25 || v > 1.25) return;
+    this.postfx.triggerShockwave(u, v, strength);
+  }
+
+  setSlowMoVisual(active) {
+    this._slowMoTarget = active ? 1 : 0;
+  }
+
+  setIonStorm(intensity = 0, lightningFlash = 0) {
+    this._stormTarget = clamp(intensity, 0, 1);
+    if (lightningFlash > this._lightningFlash) {
+      this._lightningFlash = clamp(lightningFlash, 0, 1.4);
+    }
+  }
+
   _applyPixelRatio(pixelRatio) {
     const w = this.canvas.clientWidth || (typeof window !== 'undefined' && window.innerWidth) || this.viewportWidth || 1280;
     const h = this.canvas.clientHeight || (typeof window !== 'undefined' && window.innerHeight) || this.viewportHeight || 720;
@@ -735,9 +780,9 @@ export class SceneRenderer {
 
   _syncCameraTransform() {
     const cs = this.camState;
-    // Dynamic zoom-pitch curve: close-up ~0.62 rad cinematic, zoomed-out ~1.05 rad tactical top-down
+    // Dynamic zoom-pitch curve: close-up ~0.58 rad cinematic, zoomed-out ~1.05 rad tactical top-down
     const zoomNorm = clamp((cs.dist - MIN_CAM_DIST) / (MAX_CAM_DIST - MIN_CAM_DIST), 0, 1);
-    cs.pitch = lerp(0.62, 1.05, Math.pow(zoomNorm, 0.85));
+    cs.pitch = lerp(0.58, 1.05, Math.pow(zoomNorm, 0.85));
 
     const groundY = this._heightFn ? clamp(this._heightFn(cs.x, cs.z), -1, 10) * 0.6 : 0;
 
@@ -786,14 +831,13 @@ export class SceneRenderer {
     const step = Math.min(dt, 0.1);
     this.clockTime += step;
 
-    // Auto-Adaptive Resolution & Shadow Interval Scaler: keeps heavy combat smooth on iPad/mobile & iGPUs
+    // Gentle Auto-Adaptive Resolution Scaler (keeps sharp Retina floor >= 1.15)
     if (dt > 0.0005 && dt < 0.15) {
-      this._avgDt = lerp(this._avgDt, dt, 0.08);
+      this._avgDt = lerp(this._avgDt, dt, 0.07);
       if (this._avgDt > ADAPTIVE_DT_THRESHOLD) {
         this._slowTimeAccum += step;
         if (this._slowTimeAccum >= ADAPTIVE_TRIGGER_SECONDS) {
           this._slowTimeAccum = 0;
-          let scaled = false;
           if (this._adaptivePixelRatio > ADAPTIVE_MIN_PIXEL_RATIO + 0.005) {
             const nextPR = Math.max(
               ADAPTIVE_MIN_PIXEL_RATIO,
@@ -801,13 +845,6 @@ export class SceneRenderer {
             );
             this._adaptivePixelRatio = nextPR;
             this._applyPixelRatio(nextPR);
-            scaled = true;
-          }
-          if (this._shadowInterval < 3) {
-            this._shadowInterval = 3;
-            scaled = true;
-          }
-          if (scaled) {
             this._avgDt = 0.018;
           }
         }
@@ -823,13 +860,24 @@ export class SceneRenderer {
     cs.dist = damp(cs.dist, cs.tdist, 9.5, step);
     cs.shake = Math.max(0, cs.shake - step * (2.6 + cs.shake * 2.2));
 
+    // Smooth Ion Storm & Tactical Slow-Mo visual transitions
+    this._stormBlend = damp(this._stormBlend, this._stormTarget, 1.4, step);
+    this._slowMoBlend = damp(this._slowMoBlend, this._slowMoTarget, 7.5, step);
+    if (this._lightningFlash > 0.001) {
+      this._lightningFlash = Math.max(0, this._lightningFlash - step * 3.8);
+    }
+
+    // Dynamic Ion Storm sunlight dimming + emerald-cyan lightning illumination
+    const stormDim = 1 - this._stormBlend * 0.34;
+    const boltLift = this._lightningFlash * 1.65;
+    this.sunLight.intensity = this._baseSunIntensity * stormDim + boltLift;
+    this.hemiLight.intensity = this._baseHemiIntensity * (1 - this._stormBlend * 0.18) + boltLift * 0.4;
+
     // Brief exposure bloom kick on superweapon detonation
     if (this._exposureKick > 0.001) {
       this._exposureKick = damp(this._exposureKick, 0, 3.2, step);
-      this.renderer.toneMappingExposure = this._baseExposure + this._exposureKick;
-    } else if (this.renderer.toneMappingExposure !== this._baseExposure) {
-      this.renderer.toneMappingExposure = this._baseExposure;
     }
+    this.renderer.toneMappingExposure = this._baseExposure + this._exposureKick;
 
     this._syncCameraTransform();
     this._updateShadowCamera();
@@ -851,6 +899,13 @@ export class SceneRenderer {
         slot.light.intensity = slot.peakIntensity * Math.pow(1 - t, 1.75);
       }
     }
+
+    if (this.postfx) {
+      this.postfx.slowMoBlend = this._slowMoBlend;
+      this.postfx.stormBlend = this._stormBlend;
+      this.postfx.lightningFlash = this._lightningFlash;
+      this.postfx.update(step);
+    }
   }
 
   render() {
@@ -862,12 +917,20 @@ export class SceneRenderer {
       this.renderer.shadowMap.needsUpdate = false;
     }
     this._frameIdx++;
-    this.renderer.render(this.scene, this.camera);
+    if (this.postfx && this.postfx.enabled) {
+      this.postfx.render(this.scene, this.camera, this._baseExposure + this._exposureKick);
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 
   dispose() {
     for (const unsub of this._unsubs) unsub();
     this._unsubs.length = 0;
+    if (this.postfx) {
+      this.postfx.dispose();
+      this.postfx = null;
+    }
     if (this._envRT) {
       this._envRT.dispose();
       this._envRT = null;
