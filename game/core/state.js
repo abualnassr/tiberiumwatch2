@@ -65,7 +65,7 @@ export function createBuildingEntity(id, teamId, faction, type, x, y, z, yaw = 0
   const spec = getBuildingSpec(type, faction);
   const queues = {};
   if (spec.queueGrants) {
-    for (const q of spec.queueGrants) queues[q] = null; // Single active construction slot per ConYard/Crane
+    for (const q of spec.queueGrants) queues[q] = []; // Multi-slot simultaneous construction array!
   }
   if (spec.produces) {
     queues[spec.produces] = []; // Array of queued unit items per Barracks/Factory/Airfield

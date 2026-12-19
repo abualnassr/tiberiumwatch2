@@ -186,9 +186,9 @@ function nowSec() {
 // ============================================================================
 // PERSISTED AUDIO SETTINGS (tw2_audio_v1)
 // ============================================================================
-const AUDIO_STORAGE_KEY = 'tw2_audio_v1';
-const DEFAULT_VOLUMES = { music: 0.72, sfx: 0.85, voice: 0.85 };
-const DEFAULT_EVA_SPEECH = false;
+const AUDIO_STORAGE_KEY = 'tw2_audio_v2';
+const DEFAULT_VOLUMES = { music: 0.72, sfx: 0.85, voice: 0.88 };
+const DEFAULT_EVA_SPEECH = true;
 const BARK_COOLDOWN_SEC = 0.24; // Crisp responsive tactical radio feedback without spam
 
 let _activeAudioEngine = null;
@@ -2944,9 +2944,12 @@ export class AudioEngine {
         this.play('ready', null, null, 0.82);
       }
 
-      // Optional strategic browser speech (only when user explicitly toggles EVA Voice Speech ON)
+      // Strategic EVA/CABAL tactical voice announcements (on by default; toggleable in Settings)
       if (e.voice !== false && this.evaSpeech) {
-        const line = typeof e.voice === 'string' && e.voice.length > 0 ? e.voice : e.text;
+        const rawVoice = typeof e.voice === 'string' && e.voice.length > 0 && !/_/.test(e.voice) ? e.voice : '';
+        const line = (typeof e.text === 'string' && e.text.length > 0)
+          ? e.text
+          : rawVoice || (typeof e.voice === 'string' ? e.voice.replace(/_/g, ' ') : '');
         if (line) {
           this.speak(line, this.faction, e.key || line);
         }

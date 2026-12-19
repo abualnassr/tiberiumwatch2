@@ -228,20 +228,33 @@ export class Simulation {
         }
       };
 
-      // Mixed-arms Tier 3 strike force in 3 crisp staging ranks
+      // Mixed-arms strike force in crisp staging ranks (lighter T1/T2 opposing force on Easy!)
+      const isEasyAi = !team.isHuman && team.difficulty === 'easy';
       if (faction === 'gdi') {
-        spawnStageLine(['gdi_predator', 'gdi_mammoth', 'gdi_predator', 'gdi_mammoth', 'gdi_predator'], 31.5, 5.8);
-        spawnStageLine(['gdi_pitbull', 'gdi_jugg', 'gdi_pitbull'], 26.2, 6.0);
-        spawnStageLine(['gdi_sniper', 'gdi_zone', 'gdi_rifle', 'gdi_zone', 'gdi_missile'], 21.5, 4.4);
-        spawnInitUnit('gdi_orca', -12, 11, frontYaw, airfield);
-        spawnInitUnit('gdi_orca', -14, 13, frontYaw, airfield);
+        if (isEasyAi) {
+          spawnStageLine(['gdi_predator', 'gdi_predator'], 31.5, 6.2);
+          spawnStageLine(['gdi_pitbull', 'gdi_pitbull'], 26.2, 6.0);
+          spawnStageLine(['gdi_rifle', 'gdi_missile'], 21.5, 5.0);
+        } else {
+          spawnStageLine(['gdi_predator', 'gdi_mammoth', 'gdi_predator', 'gdi_mammoth', 'gdi_predator'], 31.5, 5.8);
+          spawnStageLine(['gdi_pitbull', 'gdi_jugg', 'gdi_pitbull'], 26.2, 6.0);
+          spawnStageLine(['gdi_sniper', 'gdi_zone', 'gdi_rifle', 'gdi_zone', 'gdi_missile'], 21.5, 4.4);
+          spawnInitUnit('gdi_orca', -12, 11, frontYaw, airfield);
+          spawnInitUnit('gdi_orca', -14, 13, frontYaw, airfield);
+        }
       } else {
-        spawnStageLine(['nod_scorpion', 'nod_avatar', 'nod_scorpion', 'nod_scorpion', 'nod_avatar', 'nod_scorpion'], 31.5, 5.4);
-        spawnStageLine(['nod_bike', 'nod_flame', 'nod_stealth', 'nod_bike'], 26.2, 5.4);
-        spawnStageLine(['nod_rocket', 'nod_blackhand', 'nod_militant', 'nod_blackhand'], 21.5, 4.6);
-        spawnInitUnit('nod_venom', -12, 11, frontYaw, airfield);
-        spawnInitUnit('nod_venom', -14, 13, frontYaw, airfield);
-        spawnInitUnit('nod_vertigo', -11, 14, frontYaw, airfield);
+        if (isEasyAi) {
+          spawnStageLine(['nod_scorpion', 'nod_scorpion'], 31.5, 6.2);
+          spawnStageLine(['nod_bike', 'nod_bike'], 26.2, 6.0);
+          spawnStageLine(['nod_militant', 'nod_rocket'], 21.5, 5.0);
+        } else {
+          spawnStageLine(['nod_scorpion', 'nod_avatar', 'nod_scorpion', 'nod_scorpion', 'nod_avatar', 'nod_scorpion'], 31.5, 5.4);
+          spawnStageLine(['nod_bike', 'nod_flame', 'nod_stealth', 'nod_bike'], 26.2, 5.4);
+          spawnStageLine(['nod_rocket', 'nod_blackhand', 'nod_militant', 'nod_blackhand'], 21.5, 4.6);
+          spawnInitUnit('nod_venom', -12, 11, frontYaw, airfield);
+          spawnInitUnit('nod_venom', -14, 13, frontYaw, airfield);
+          spawnInitUnit('nod_vertigo', -11, 14, frontYaw, airfield);
+        }
       }
     } else {
       // Classic Skirmish start: crisp action right away!
@@ -820,30 +833,37 @@ export class Simulation {
         continue;
       }
 
-      const prodSpeed = team.lowPower ? ECON.LOW_POWER_PROD_MULT : 1.0;
+      const aiProdMult = !team.isHuman
+        ? (team.difficulty === 'easy' ? 0.52 : team.difficulty === 'normal' ? 0.84 : team.difficulty === 'brutal' ? 1.12 : 1.0)
+        : 1.0;
+      const prodSpeed = (team.lowPower ? ECON.LOW_POWER_PROD_MULT : 1.0) * aiProdMult;
 
-      // 3) Multi-queue Structure & Defense construction (ConYard & Crane)
+      // 3) Multi-slot Parallel Structure & Defense construction (ConYard & Crane build multiple simultaneously!)
       if (b.spec.queueGrants) {
         for (const tab of b.spec.queueGrants) {
-          const slot = b.queues[tab];
-          if (!slot || slot.ready) continue;
-          const stepFrac = (dt * prodSpeed) / slot.time;
-          const stepCost = slot.cost * stepFrac;
-          const remCost = Math.max(0, slot.cost - slot.paid);
-          const pay = Math.min(remCost, stepCost);
-          if (pay <= 0.001 || team.credits >= pay) {
-            team.credits = Math.max(0, team.credits - pay);
-            slot.paid += pay;
-            slot.progress = Math.min(1, slot.progress + stepFrac);
-            if (slot.progress >= 1) {
-              slot.progress = 1;
-              slot.ready = true;
-              this._emitEva(b.team, 'constructionComplete', {
-                text: t('constructionComplete', 'Construction complete.'),
-                sound: 'eva_build_done',
-                voice: 'construction_complete',
-                color: FACTION_THEME[team.faction].primary,
-              });
+          const rawQ = b.queues[tab];
+          const slots = Array.isArray(rawQ) ? rawQ : rawQ ? [rawQ] : [];
+          for (let si = 0; si < slots.length; si++) {
+            const slot = slots[si];
+            if (!slot || slot.ready) continue;
+            const stepFrac = (dt * prodSpeed) / slot.time;
+            const stepCost = slot.cost * stepFrac;
+            const remCost = Math.max(0, slot.cost - slot.paid);
+            const pay = Math.min(remCost, stepCost);
+            if (pay <= 0.001 || team.credits >= pay) {
+              team.credits = Math.max(0, team.credits - pay);
+              slot.paid += pay;
+              slot.progress = Math.min(1, slot.progress + stepFrac);
+              if (slot.progress >= 0.9999) {
+                slot.progress = 1;
+                slot.ready = true;
+                this._emitEva(b.team, 'constructionComplete', {
+                  text: t('constructionComplete', 'Construction complete.'),
+                  sound: 'eva_build_done',
+                  voice: 'construction_complete',
+                  color: FACTION_THEME[team.faction].primary,
+                });
+              }
             }
           }
         }
@@ -990,7 +1010,10 @@ export class Simulation {
 
     const railUpg = !!(b.spec.railUpgrade && team.upgrades.gdi_railgun);
     const wpn = railUpg ? 'railgun' : b.spec.wpn;
-    const dmg = b.spec.dmg * (railUpg ? 1.38 : 1.0);
+    const aiDmgMult = !team.isHuman
+      ? (team.difficulty === 'easy' ? 0.68 : team.difficulty === 'normal' ? 0.90 : 1.0)
+      : 1.0;
+    const dmg = b.spec.dmg * (railUpg ? 1.38 : 1.0) * aiDmgMult;
     const sy = b.y + (b.type === 'def_heavy' ? 6.2 : 3.2);
 
     this._fireWeapon({
@@ -2608,7 +2631,10 @@ export class Simulation {
     const vetBonus = VET_BONUSES[u.vet] || VET_BONUSES[0];
 
     let wpn = spec.wpn;
-    let dmg = spec.dmg * vetBonus.dmg;
+    const aiDmgMult = !team.isHuman
+      ? (team.difficulty === 'easy' ? 0.68 : team.difficulty === 'normal' ? 0.90 : 1.0)
+      : 1.0;
+    let dmg = spec.dmg * vetBonus.dmg * aiDmgMult;
     let splash = spec.splash || 0;
     let upgraded = false;
 
@@ -3906,6 +3932,29 @@ export class Simulation {
     return list;
   }
 
+  _getBuildQueueSlots(prod, tab) {
+    if (!prod || !prod.queues) return [];
+    const q = prod.queues[tab];
+    if (Array.isArray(q)) return q;
+    if (q && typeof q === 'object') {
+      prod.queues[tab] = [q];
+      return prod.queues[tab];
+    }
+    prod.queues[tab] = [];
+    return prod.queues[tab];
+  }
+
+  getMaxParallelBuildSlots(prod, tab) {
+    if (!prod) return 0;
+    if (tab === QUEUE_TAB.STRUCTURES) {
+      return prod.type === 'cyard' ? 3 : 2;
+    }
+    if (tab === QUEUE_TAB.DEFENSES) {
+      return 2;
+    }
+    return 12;
+  }
+
   canBuildStructure(teamId, type) {
     const team = this.state.teams[teamId];
     const spec = getBuildingSpec(type, team.faction);
@@ -3919,7 +3968,12 @@ export class Simulation {
       let count = 0;
       for (const b of this.state.buildings) {
         if (!b.dead && b.team === teamId && b.type === type) count++;
-        if (!b.dead && b.team === teamId && b.queues?.[spec.tab]?.type === type) count++;
+        if (!b.dead && b.team === teamId && b.queues?.[spec.tab]) {
+          const slots = this._getBuildQueueSlots(b, spec.tab);
+          for (const slot of slots) {
+            if (slot.type === type) count++;
+          }
+        }
       }
       if (count >= spec.limit) return { ok: false, reason: 'limit_reached' };
     }
@@ -3992,46 +4046,107 @@ export class Simulation {
     const producers = this.getProducersForTab(teamId, spec.tab).filter((p) => !p.poweredDown);
     if (producers.length === 0) return false;
 
+    const hasRoom = (p) => this._getBuildQueueSlots(p, spec.tab).length < this.getMaxParallelBuildSlots(p, spec.tab);
     let prod = null;
+
     if (producerId != null) {
-      prod = producers.find((p) => p.id === producerId && p.queues[spec.tab] === null);
-    } else {
-      const activeId = team.activeQueueProducer[spec.tab];
-      prod =
-        producers.find((p) => p.id === activeId && p.queues[spec.tab] === null) ||
-        producers.find((p) => p.queues[spec.tab] === null);
+      const explicit = producers.find((p) => p.id === producerId);
+      if (explicit && hasRoom(explicit)) {
+        prod = explicit;
+      }
+    }
+
+    if (!prod) {
+      // Load-balance across all producers with free parallel build bays (ConYard + Cranes)
+      const candidates = producers.filter(hasRoom);
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => {
+          const la = this._getBuildQueueSlots(a, spec.tab).length;
+          const lb = this._getBuildQueueSlots(b, spec.tab).length;
+          if (la !== lb) return la - lb;
+          const activeId = team.activeQueueProducer[spec.tab];
+          if (a.id === activeId) return -1;
+          if (b.id === activeId) return 1;
+          return 0;
+        });
+        prod = candidates[0];
+      }
     }
     if (!prod) return false;
 
-    prod.queues[spec.tab] = {
+    const slots = this._getBuildQueueSlots(prod, spec.tab);
+    slots.push({
       type,
       cost: spec.cost,
       paid: 0,
       time: spec.time,
       progress: 0,
       ready: false,
-    };
+    });
     return true;
   }
 
-  cancelBuildingQueue(teamId, tab, producerId = null) {
+  cancelBuildingQueue(teamId, tab, producerId = null, type = null) {
     const team = this.state.teams[teamId];
     const producers = this.getProducersForTab(teamId, tab);
+    const ordered = [];
     const targetId = producerId ?? team.activeQueueProducer[tab];
-    const prod =
-      producers.find((p) => p.id === targetId && p.queues[tab]) ||
-      producers.find((p) => p.queues[tab]);
-    if (!prod || !prod.queues[tab]) return false;
-    const slot = prod.queues[tab];
-    team.credits += slot.paid;
-    prod.queues[tab] = null;
+    const primary = producers.find((p) => p.id === targetId);
+    if (primary) ordered.push(primary);
+    for (const p of producers) {
+      if (p !== primary) ordered.push(p);
+    }
+
+    let prod = null;
+    let slotIdx = -1;
+    for (const p of ordered) {
+      const slots = this._getBuildQueueSlots(p, tab);
+      if (slots.length === 0) continue;
+      if (type) {
+        // Cancel the most recently queued matching building (prefer in-progress over ready)
+        let idx = -1;
+        for (let i = slots.length - 1; i >= 0; i--) {
+          if (slots[i].type === type && !slots[i].ready) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx < 0) {
+          for (let i = slots.length - 1; i >= 0; i--) {
+            if (slots[i].type === type) {
+              idx = i;
+              break;
+            }
+          }
+        }
+        if (idx >= 0) {
+          prod = p;
+          slotIdx = idx;
+          break;
+        }
+      } else {
+        prod = p;
+        slotIdx = slots.length - 1;
+        break;
+      }
+    }
+
+    if (!prod || slotIdx < 0) return false;
+    const slots = this._getBuildQueueSlots(prod, tab);
+    const [slot] = slots.splice(slotIdx, 1);
+    if (!slot) return false;
+    team.credits += slot.paid || 0;
+
     if (
       teamId === this.state.playerTeam &&
       this.state.placingBuilding &&
       this.state.placingBuilding.producerId === prod.id &&
       this.state.placingBuilding.type === slot.type
     ) {
-      this.state.placingBuilding = null;
+      const stillReady = slots.some((sl) => sl.type === slot.type && sl.ready);
+      if (!stillReady) {
+        this.state.placingBuilding = null;
+      }
     }
     return true;
   }
@@ -4043,17 +4158,39 @@ export class Simulation {
     if (!spec) return false;
 
     const producers = this.getProducersForTab(teamId, spec.tab);
-    const prod =
-      (producerId != null && producers.find((p) => p.id === producerId && p.queues[spec.tab]?.type === type && p.queues[spec.tab]?.ready)) ||
-      producers.find((p) => p.queues[spec.tab]?.type === type && p.queues[spec.tab]?.ready);
-    if (!prod) return false;
+    const findReadyIdx = (p) =>
+      this._getBuildQueueSlots(p, spec.tab).findIndex((sl) => sl.type === type && sl.ready);
+
+    let prod = null;
+    let slotIdx = -1;
+    if (producerId != null) {
+      const explicit = producers.find((p) => p.id === producerId);
+      if (explicit) {
+        const idx = findReadyIdx(explicit);
+        if (idx >= 0) {
+          prod = explicit;
+          slotIdx = idx;
+        }
+      }
+    }
+    if (!prod) {
+      for (const p of producers) {
+        const idx = findReadyIdx(p);
+        if (idx >= 0) {
+          prod = p;
+          slotIdx = idx;
+          break;
+        }
+      }
+    }
+    if (!prod || slotIdx < 0) return false;
 
     const valid = s.map.canPlaceBuilding(s, teamId, type, x, z);
     if (!valid.valid) return false;
 
     const yaw = teamId === 0 ? -Math.PI * 0.75 : Math.PI * 0.25;
     this._spawnBuildingDirect(teamId, type, x, z, yaw, false);
-    prod.queues[spec.tab] = null;
+    this._getBuildQueueSlots(prod, spec.tab).splice(slotIdx, 1);
     if (teamId === s.playerTeam) {
       s.placingBuilding = null;
     }
@@ -4071,14 +4208,25 @@ export class Simulation {
 
     let prod = null;
     if (producerId != null) {
-      prod = producers.find((p) => p.id === producerId);
-    } else {
-      const activeId = team.activeQueueProducer[spec.tab];
-      prod = producers.find((p) => p.id === activeId);
-      if (!prod) {
-        prod = producers.reduce((best, p) =>
-          (p.queues[spec.tab]?.length || 0) < (best.queues[spec.tab]?.length || 0) ? p : best
-        );
+      const explicit = producers.find((p) => p.id === producerId);
+      if (explicit && (explicit.queues[spec.tab]?.length || 0) < 12) {
+        prod = explicit;
+      }
+    }
+    if (!prod) {
+      // Smart parallel load-balancing across all active factories/barracks/airfields
+      const eligible = producers.filter((p) => (p.queues[spec.tab]?.length || 0) < 12);
+      if (eligible.length > 0) {
+        const activeId = team.activeQueueProducer[spec.tab];
+        eligible.sort((a, b) => {
+          const la = a.queues[spec.tab]?.length || 0;
+          const lb = b.queues[spec.tab]?.length || 0;
+          if (la !== lb) return la - lb;
+          if (a.id === activeId) return -1;
+          if (b.id === activeId) return 1;
+          return 0;
+        });
+        prod = eligible[0];
       }
     }
     if (!prod) return false;
@@ -4095,17 +4243,43 @@ export class Simulation {
     return true;
   }
 
-  cancelUnitQueue(teamId, tab, index = -1, producerId = null) {
+  cancelUnitQueue(teamId, tab, index = -1, producerId = null, type = null) {
     const team = this.state.teams[teamId];
     const producers = this.getProducersForTab(teamId, tab);
     const targetId = producerId ?? team.activeQueueProducer[tab];
-    const prod =
-      producers.find((p) => p.id === targetId && p.queues[tab]?.length > 0) ||
-      producers.find((p) => p.queues[tab]?.length > 0);
-    if (!prod) return false;
+    const ordered = [];
+    const primary = producers.find((p) => p.id === targetId);
+    if (primary) ordered.push(primary);
+    for (const p of producers) {
+      if (p !== primary) ordered.push(p);
+    }
+
+    let prod = null;
+    let idx = -1;
+    if (type) {
+      // Cancel most recently queued matching unit across producers (prefer non-head queued items first)
+      for (const p of ordered) {
+        const q = p.queues[tab];
+        if (!Array.isArray(q) || q.length === 0) continue;
+        for (let i = q.length - 1; i >= 0; i--) {
+          if (q[i].type === type) {
+            prod = p;
+            idx = i;
+            break;
+          }
+        }
+        if (prod) break;
+      }
+    } else {
+      prod = ordered.find((p) => p.queues[tab]?.length > 0) || null;
+      if (prod) {
+        const q = prod.queues[tab];
+        idx = index < 0 || index >= q.length ? q.length - 1 : index;
+      }
+    }
+    if (!prod || idx < 0) return false;
     const q = prod.queues[tab];
     if (!q || q.length === 0) return false;
-    const idx = index < 0 || index >= q.length ? q.length - 1 : index;
     const removed = q.splice(idx, 1)[0];
     if (removed && removed.paid > 0) {
       team.credits += removed.paid;
@@ -4191,7 +4365,12 @@ export class Simulation {
     const team = this.state.teams[b.team];
     // Refund in-progress construction slots
     for (const k in b.queues) {
-      if (b.queues[k]?.paid) team.credits += b.queues[k].paid;
+      const q = b.queues[k];
+      if (Array.isArray(q)) {
+        for (const it of q) team.credits += it.paid || 0;
+      } else if (q && q.paid) {
+        team.credits += q.paid;
+      }
     }
     const hpRatio = b.hp / b.maxHp;
     const bx = b.x;

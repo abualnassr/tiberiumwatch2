@@ -182,6 +182,9 @@ export class HUDController {
     this._displayCredits = state.teams?.[state.playerTeam]?.credits ?? 10000;
     this.settingsOpen = false;
     this.sidebarCollapsed = false;
+    this._deckBuildTab = QUEUE_TAB.STRUCTURES;
+    this._deckProdMap = new Map();
+    this._deckProdSig = '';
 
     // Setup choices on title screen
     this.setup = {
@@ -330,14 +333,20 @@ export class HUDController {
 
         <!-- Bottom Selected Unit / Building Command Deck -->
         <section class="tw-command-deck tw-panel tw-brackets tw-hidden" data-el="commandDeck">
-          <div class="tw-sel-summary" data-el="selSummary">
-            <div class="tw-sel-title" data-el="selTitle"></div>
-            <div class="tw-sel-sub" data-el="selSub"></div>
+          <div class="tw-deck-top">
+            <div class="tw-sel-summary" data-el="selSummary">
+              <div class="tw-sel-title" data-el="selTitle"></div>
+              <div class="tw-sel-sub" data-el="selSub"></div>
+            </div>
+            <div class="tw-sel-strip" data-el="selStrip"></div>
+            <div class="tw-deck-controls" data-el="deckControls">
+              <div class="tw-stance-row" data-el="stanceRow"></div>
+              <div class="tw-action-row" data-el="actionRow"></div>
+            </div>
           </div>
-          <div class="tw-sel-strip" data-el="selStrip"></div>
-          <div class="tw-deck-controls" data-el="deckControls">
-            <div class="tw-stance-row" data-el="stanceRow"></div>
-            <div class="tw-action-row" data-el="actionRow"></div>
+          <div class="tw-deck-prod-wrap tw-hidden" data-el="deckProdWrap">
+            <div class="tw-deck-prod-hdr" data-el="deckProdHdr"></div>
+            <div class="tw-deck-prod-row" data-el="deckProdRow"></div>
           </div>
         </section>
 
@@ -637,6 +646,27 @@ export class HUDController {
       this._handleDeckAction(btn.dataset.cmd);
     });
 
+    // Contextual asset production / upgrades / powers shelf inside Command Deck
+    this.els.deckProdWrap.addEventListener('click', (e) => {
+      const tabBtn = e.target.closest('[data-deck-tab]');
+      if (tabBtn) {
+        this._deckBuildTab = tabBtn.dataset.deckTab;
+        this._deckProdSig = '';
+        this._syncCommandDeck();
+        return;
+      }
+      const tile = e.target.closest('[data-deck-kind]');
+      if (!tile) return;
+      this._handleDeckProdClick(tile.dataset.deckKind, tile.dataset.deckId, tile.dataset.deckProdId, e.shiftKey);
+    });
+
+    this.els.deckProdWrap.addEventListener('contextmenu', (e) => {
+      const tile = e.target.closest('[data-deck-kind]');
+      if (!tile) return;
+      e.preventDefault();
+      this._handleDeckProdCancel(tile.dataset.deckKind, tile.dataset.deckId, tile.dataset.deckProdId);
+    });
+
     // Selection card click (focus single or shift-remove)
     this.els.selStrip.addEventListener('click', (e) => {
       const card = e.target.closest('[data-ent-id]');
@@ -767,6 +797,29 @@ export class HUDController {
     });
 
     this.bus.on('ui:selectionChanged', () => {
+      const teamId = this.state.playerTeam;
+      const team = this._playerTeam();
+      if (team && this.state.selection.length === 1) {
+        const ent = this._findEntityById(this.state.selection[0]);
+        if (ent && !ent.dead && ent.kind === 'building' && ent.team === teamId && ent.constructProg >= 1) {
+          if (ent.spec?.produces) {
+            this.activeTab = ent.spec.produces;
+            team.activeQueueProducer[ent.spec.produces] = ent.id;
+            this._tileGridSignature = '';
+            this._syncSidebar(true);
+          } else if (Array.isArray(ent.spec?.queueGrants) && ent.spec.queueGrants.length > 0) {
+            const targetTab = (this.activeTab === QUEUE_TAB.STRUCTURES || this.activeTab === QUEUE_TAB.DEFENSES)
+              ? this.activeTab
+              : QUEUE_TAB.STRUCTURES;
+            this.activeTab = targetTab;
+            this._deckBuildTab = targetTab;
+            team.activeQueueProducer[targetTab] = ent.id;
+            this._tileGridSignature = '';
+            this._syncSidebar(true);
+          }
+        }
+      }
+      this._deckProdSig = '';
       this._syncCommandDeck();
     });
 
@@ -950,7 +1003,7 @@ export class HUDController {
   }
 
   _readVolumes() {
-    const defaults = { music: 0.72, sfx: 0.85, voice: 0.85 };
+    const defaults = { music: 0.72, sfx: 0.85, voice: 0.88 };
     if (typeof this.callbacks.getVolumes === 'function') {
       try {
         const res = this.callbacks.getVolumes();
@@ -964,7 +1017,7 @@ export class HUDController {
       } catch (_err) {}
     }
     try {
-      const raw = localStorage.getItem('tw2_audio_v1');
+      const raw = localStorage.getItem('tw2_audio_v2');
       if (raw) {
         const parsed = JSON.parse(raw);
         return {
@@ -986,7 +1039,7 @@ export class HUDController {
     } else {
       try {
         const evaSpeech = this._readEvaSpeech();
-        localStorage.setItem('tw2_audio_v1', JSON.stringify({ ...next, evaSpeech }));
+        localStorage.setItem('tw2_audio_v2', JSON.stringify({ ...next, evaSpeech }));
       } catch (_err) {}
     }
     return next;
@@ -999,13 +1052,13 @@ export class HUDController {
       } catch (_err) {}
     }
     try {
-      const raw = localStorage.getItem('tw2_audio_v1');
+      const raw = localStorage.getItem('tw2_audio_v2');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed.evaSpeech === 'boolean') return parsed.evaSpeech;
       }
     } catch (_err) {}
-    return false;
+    return true;
   }
 
   _writeEvaSpeech(enabled) {
@@ -1018,7 +1071,7 @@ export class HUDController {
     } else {
       try {
         const vols = this._readVolumes();
-        localStorage.setItem('tw2_audio_v1', JSON.stringify({ ...vols, evaSpeech: next }));
+        localStorage.setItem('tw2_audio_v2', JSON.stringify({ ...vols, evaSpeech: next }));
       } catch (_err) {}
     }
     return next;
@@ -1739,6 +1792,21 @@ export class HUDController {
     return producers[0];
   }
 
+  _getBuildSlots(prod, tab) {
+    const q = prod?.queues?.[tab];
+    if (Array.isArray(q)) return q;
+    return q ? [q] : [];
+  }
+
+  _getMaxBuildSlots(prod, tab) {
+    if (this.sim?.getMaxParallelBuildSlots) {
+      return this.sim.getMaxParallelBuildSlots(prod, tab);
+    }
+    if (tab === QUEUE_TAB.STRUCTURES) return prod?.type === 'cyard' ? 3 : 2;
+    if (tab === QUEUE_TAB.DEFENSES) return 2;
+    return 12;
+  }
+
   _syncSidebar(forceRebuild) {
     const team = this._playerTeam();
     if (!team) return;
@@ -1755,12 +1823,17 @@ export class HUDController {
       let anyBuilding = false;
       let anyReady = false;
       for (const p of prods) {
-        const q = p.queues?.[tab.id];
-        if (tab.isStructure && q) {
+        const slots = this._getBuildSlots(p, tab.id);
+        if (slots.length > 0) {
           anyBuilding = true;
-          if (q.ready || (q.progress >= q.time && q.time > 0)) anyReady = true;
-        } else if (!tab.isStructure && Array.isArray(q) && q.length > 0) {
-          anyBuilding = true;
+          if (tab.isStructure) {
+            for (const sl of slots) {
+              if (sl.ready || sl.progress >= 0.999) {
+                anyReady = true;
+                break;
+              }
+            }
+          }
         }
       }
       const dot = btn.querySelector('.tw-tab-dot');
@@ -1788,7 +1861,7 @@ export class HUDController {
           const lbl = p.type === 'cyard' && typeCounts[p.type] === 1 ? 'CY' : `${prefix}${typeCounts[p.type]}`;
           const isActive = activeProd && p.id === activeProd.id;
           return `<button class="tw-subtab ${isActive ? 'active' : ''}" data-producer-id="${p.id}" title="Click to select queue · Double-click to focus">
-            <span>${lbl}</span>
+            <span data-sublbl="${p.id}">${lbl}</span>
             <span class="tw-subtab-prog" data-subprog="${p.id}" style="width:0%"></span>
           </button>`;
         }).join('');
@@ -1796,20 +1869,40 @@ export class HUDController {
       }
     }
 
-    // Update live progress bars on producer sub-tabs
+    // Update live synced progress bars & parallel slot counts on producer sub-tabs
+    const subTypeCounts = {};
     for (const p of activeProducers) {
+      subTypeCounts[p.type] = (subTypeCounts[p.type] || 0) + 1;
       const btn = this.els.subTabs.querySelector(`[data-producer-id="${p.id}"]`);
       const progEl = this.els.subTabs.querySelector(`[data-subprog="${p.id}"]`);
+      const lblEl = this.els.subTabs.querySelector(`[data-sublbl="${p.id}"]`);
       if (!btn || !progEl) continue;
       let pct = 0;
       let ready = false;
-      const q = p.queues?.[this.activeTab];
-      if (isStructTab && q) {
-        pct = q.time > 0 ? clamp((q.progress / q.time) * 100, 0, 100) : 0;
-        ready = !!q.ready || pct >= 100;
-      } else if (!isStructTab && Array.isArray(q) && q.length > 0) {
-        const head = q[0];
-        pct = head.time > 0 ? clamp((head.progress / head.time) * 100, 0, 100) : 0;
+      const slots = this._getBuildSlots(p, this.activeTab);
+      if (isStructTab && slots.length > 0) {
+        for (const sl of slots) {
+          const sp = sl.ready ? 100 : clamp((sl.progress || 0) * 100, 0, 100);
+          if (sp > pct) pct = sp;
+          if (sl.ready || sp >= 99.9) ready = true;
+        }
+        if (lblEl) {
+          const prefix = getProducerPrefix(p.type);
+          const base = p.type === 'cyard' && subTypeCounts[p.type] === 1 ? 'CY' : `${prefix}${subTypeCounts[p.type]}`;
+          lblEl.textContent = `${base} ${slots.length}/${this._getMaxBuildSlots(p, this.activeTab)}`;
+        }
+      } else if (!isStructTab && slots.length > 0) {
+        const head = slots[0];
+        pct = clamp((head.progress || 0) * 100, 0, 100);
+        if (lblEl) {
+          const prefix = getProducerPrefix(p.type);
+          const base = p.type === 'cyard' && subTypeCounts[p.type] === 1 ? 'CY' : `${prefix}${subTypeCounts[p.type]}`;
+          lblEl.textContent = `${base} (${slots.length})`;
+        }
+      } else if (lblEl) {
+        const prefix = getProducerPrefix(p.type);
+        const base = p.type === 'cyard' && subTypeCounts[p.type] === 1 ? 'CY' : `${prefix}${subTypeCounts[p.type]}`;
+        lblEl.textContent = base;
       }
       progEl.style.width = `${pct.toFixed(0)}%`;
       btn.classList.toggle('ready-sub', ready);
@@ -1846,6 +1939,7 @@ export class HUDController {
           <span class="tw-tile-tier">T${item.tier || 1}</span>
           <span class="tw-tile-cost">$${item.cost}</span>
           <span class="tw-tile-count tw-hidden"></span>
+          <span class="tw-tile-timer tw-hidden"></span>
           <span class="tw-tile-ready-badge tw-hidden">READY — PLACE</span>
           <span class="tw-tile-name">${escapeHtml(item.name)}</span>
         `;
@@ -1856,6 +1950,7 @@ export class HUDController {
           sweep: tile.querySelector('.tw-radial-sweep'),
           cost: tile.querySelector('.tw-tile-cost'),
           count: tile.querySelector('.tw-tile-count'),
+          timer: tile.querySelector('.tw-tile-timer'),
           ready: tile.querySelector('.tw-tile-ready-badge'),
           item,
           modelKey: item.modelKey,
@@ -1864,8 +1959,8 @@ export class HUDController {
       this.els.buildGrid.appendChild(frag);
     }
 
-    // 4. Reconcile tile states in-place
-    const activeQueue = activeProd?.queues?.[this.activeTab];
+    // 4. Reconcile tile states in-place across ALL parallel producers
+    const prodSpeedMult = team.lowPower ? 0.5 : 1.0;
     for (const [id, ref] of this._tileMap.entries()) {
       const item = ref.item;
       // Upgrade portrait lazily once GLB snapshot finishes baking
@@ -1883,23 +1978,55 @@ export class HUDController {
       let isBuilding = false;
       let isReady = false;
       let progPct = 0;
+      let remSec = 0;
       let count = 0;
 
-      if (isStructTab && activeQueue && activeQueue.type === id) {
-        isBuilding = true;
-        progPct = activeQueue.time > 0 ? clamp((activeQueue.progress / activeQueue.time) * 100, 0, 100) : 0;
-        isReady = !!activeQueue.ready || progPct >= 100;
-      } else if (!isStructTab && Array.isArray(activeQueue)) {
-        for (let i = 0; i < activeQueue.length; i++) {
-          if (activeQueue[i].type === id) {
+      if (isStructTab) {
+        let bestProg = -1;
+        let bestSlot = null;
+        for (const p of activeProducers) {
+          const slots = this._getBuildSlots(p, this.activeTab);
+          for (const sl of slots) {
+            if (sl.type !== id) continue;
             count++;
-            if (i === 0) {
+            if (sl.ready || sl.progress >= 0.999) {
+              isReady = true;
+            } else {
               isBuilding = true;
-              progPct = activeQueue[0].time > 0
-                ? clamp((activeQueue[0].progress / activeQueue[0].time) * 100, 0, 100)
-                : 0;
+              const pVal = clamp(sl.progress || 0, 0, 1);
+              if (pVal > bestProg) {
+                bestProg = pVal;
+                bestSlot = sl;
+              }
             }
           }
+        }
+        if (bestSlot) {
+          progPct = clamp((bestSlot.progress || 0) * 100, 0, 100);
+          remSec = Math.max(1, Math.ceil(((1 - clamp(bestSlot.progress || 0, 0, 1)) * (bestSlot.time || 1)) / prodSpeedMult));
+        }
+      } else {
+        let bestProg = -1;
+        let bestHead = null;
+        for (const p of activeProducers) {
+          const q = this._getBuildSlots(p, this.activeTab);
+          for (let i = 0; i < q.length; i++) {
+            if (q[i].type === id) {
+              count++;
+              if (i === 0) {
+                isBuilding = true;
+                const pVal = clamp(q[0].progress || 0, 0, 1);
+                if (pVal > bestProg) {
+                  bestProg = pVal;
+                  bestHead = q[0];
+                }
+              }
+            }
+          }
+        }
+        if (bestHead) {
+          progPct = clamp((bestHead.progress || 0) * 100, 0, 100);
+          remSec = Math.max(1, Math.ceil(((1 - clamp(bestHead.progress || 0, 0, 1)) * (bestHead.time || 1)) / prodSpeedMult));
         }
       }
 
@@ -1912,13 +2039,18 @@ export class HUDController {
       if (isBuilding && !isReady) {
         ref.sweep.classList.remove('tw-hidden');
         ref.sweep.style.setProperty('--prog', progPct.toFixed(1));
+        if (ref.timer) {
+          ref.timer.textContent = `${remSec}s`;
+          ref.timer.classList.remove('tw-hidden');
+        }
       } else {
         ref.sweep.classList.add('tw-hidden');
+        if (ref.timer) ref.timer.classList.add('tw-hidden');
       }
 
       ref.ready.classList.toggle('tw-hidden', !isReady);
 
-      if (count > 0) {
+      if (count > 1 || (!isStructTab && count > 0)) {
         ref.count.textContent = `x${count}`;
         ref.count.classList.remove('tw-hidden');
       } else {
@@ -1934,22 +2066,33 @@ export class HUDController {
     if (!activeProd) return;
 
     if (isStruct) {
-      const q = activeProd.queues?.[this.activeTab];
-      if (q && q.type === itemId && (q.ready || (q.time > 0 && q.progress >= q.time))) {
-        // Enter building placement mode!
+      // If any producer has a READY instance of this building, immediately enter placement mode!
+      let readyProd = null;
+      const ordered = [activeProd, ...prods.filter((p) => p !== activeProd)];
+      for (const p of ordered) {
+        const slots = this._getBuildSlots(p, this.activeTab);
+        if (slots.some((sl) => sl.type === itemId && (sl.ready || sl.progress >= 0.999))) {
+          readyProd = p;
+          break;
+        }
+      }
+      if (readyProd) {
         this.state.commandMode = null;
-        this.state.placingBuilding = { type: itemId, producerId: activeProd.id };
+        this.state.placingBuilding = { type: itemId, producerId: readyProd.id };
         this._syncModeButtons();
         return;
       }
+      // Otherwise start building in parallel (auto-load-balances across ConYard + Cranes!)
       this.sim?.queueBuilding?.(teamId, itemId, activeProd.id);
     } else {
       const n = shiftKey ? 5 : 1;
       for (let i = 0; i < n; i++) {
-        this.sim?.queueUnit?.(teamId, itemId, activeProd.id);
+        // Pass null producerId so multiple War Factories / Barracks / Airfields build IN PARALLEL!
+        this.sim?.queueUnit?.(teamId, itemId, null);
       }
     }
     this._syncSidebar(false);
+    this._syncCommandDeck();
   }
 
   _handleBuildTileCancel(itemId, isStruct) {
@@ -1959,29 +2102,12 @@ export class HUDController {
     if (!activeProd) return;
 
     if (isStruct) {
-      const q = activeProd.queues?.[this.activeTab];
-      if (q && q.type === itemId) {
-        if (this.state.placingBuilding?.producerId === activeProd.id && this.state.placingBuilding?.type === itemId) {
-          this.state.placingBuilding = null;
-        }
-        this.sim?.cancelBuildingQueue?.(teamId, this.activeTab, activeProd.id);
-      }
+      this.sim?.cancelBuildingQueue?.(teamId, this.activeTab, activeProd.id, itemId);
     } else {
-      const q = activeProd.queues?.[this.activeTab];
-      let idx = -1;
-      if (Array.isArray(q)) {
-        for (let i = q.length - 1; i >= 0; i--) {
-          if (q[i].type === itemId) {
-            idx = i;
-            break;
-          }
-        }
-      }
-      if (idx >= 0) {
-        this.sim?.cancelUnitQueue?.(teamId, this.activeTab, idx, activeProd.id);
-      }
+      this.sim?.cancelUnitQueue?.(teamId, this.activeTab, -1, null, itemId);
     }
     this._syncSidebar(false);
+    this._syncCommandDeck();
   }
 
   // --------------------------------------------------------------------------
@@ -2004,6 +2130,7 @@ export class HUDController {
       `).join('');
     }
 
+    const prodSpeedMult = team.lowPower ? 0.5 : 1.0;
     for (const u of upgrades) {
       const btn = this.els.upgradesRow.querySelector(`[data-upg-id="${u.id}"]`);
       if (!btn) continue;
@@ -2022,10 +2149,10 @@ export class HUDController {
         meta.textContent = '✓ DONE';
         sweep.classList.add('tw-hidden');
       } else if (researching) {
-        const pct = team.researchQueue.time > 0
-          ? clamp((team.researchQueue.progress / team.researchQueue.time) * 100, 0, 100)
-          : 0;
-        meta.textContent = `${Math.round(pct)}%`;
+        const prog = clamp(team.researchQueue.progress || 0, 0, 1);
+        const pct = prog * 100;
+        const remSec = Math.max(1, Math.ceil(((1 - prog) * (team.researchQueue.time || 1)) / prodSpeedMult));
+        meta.textContent = `${remSec}s · ${Math.round(pct)}%`;
         sweep.classList.remove('tw-hidden');
         sweep.style.setProperty('--prog', pct.toFixed(1));
       } else {
@@ -2305,6 +2432,470 @@ export class HUDController {
       this._lastActionRowHtml = actionHtml;
       this.els.actionRow.innerHTML = actionHtml;
     }
+
+    // Contextual production / upgrade / support power shelf for any selected friendly building
+    this._syncDeckProduction(buildings, units);
+  }
+
+  _syncDeckProduction(buildings, units) {
+    const wrap = this.els.deckProdWrap;
+    if (!wrap) return;
+
+    // Show contextual build/research/power shelf whenever a friendly completed building is selected (and no units mixed in)
+    if (units.length > 0 || buildings.length === 0) {
+      wrap.classList.add('tw-hidden');
+      this._deckProdSig = '';
+      return;
+    }
+
+    const b = buildings[0];
+    const team = this._playerTeam();
+    if (!team || b.constructProg < 1) {
+      wrap.classList.add('tw-hidden');
+      this._deckProdSig = '';
+      return;
+    }
+
+    const faction = team.faction;
+    const isConBuilder = Array.isArray(b.spec?.queueGrants) && b.spec.queueGrants.length > 0;
+    const entries = [];
+    let hdrTitle = '';
+    let showBuildTabs = false;
+
+    if (isConBuilder) {
+      showBuildTabs = true;
+      const tab = (this._deckBuildTab === QUEUE_TAB.DEFENSES) ? QUEUE_TAB.DEFENSES : QUEUE_TAB.STRUCTURES;
+      const slots = this._getBuildSlots(b, tab);
+      const maxSlots = this._getMaxBuildSlots(b, tab);
+      hdrTitle = `${tab === QUEUE_TAB.DEFENSES ? 'DEFENSES' : 'STRUCTURES'} · ${slots.length}/${maxSlots} PARALLEL`;
+      const structs = Object.values(BUILDINGS)
+        .filter((x) => x.tab === tab)
+        .map((x) => getBuildingSpec(x.id, faction));
+      for (const spec of structs) {
+        entries.push({
+          kind: 'building',
+          id: spec.id,
+          name: spec.name,
+          cost: spec.cost,
+          tier: spec.tier || 1,
+          modelKey: spec.modelKey,
+          prodId: b.id,
+          tab,
+          ttKind: 'building',
+          ttId: spec.id,
+        });
+      }
+    } else if (b.spec?.produces) {
+      const tab = b.spec.produces;
+      const tabLabel = tab === QUEUE_TAB.VEHICLES ? 'VEHICLE ASSEMBLY'
+        : tab === QUEUE_TAB.INFANTRY ? 'INFANTRY TRAINING'
+        : 'AIRCRAFT BAY';
+      hdrTitle = `${tabLabel} · CLICK TO BUILD · RIGHT-CLICK CANCEL`;
+      const unitList = getFactionUnits(faction).filter((u) => u.tab === tab);
+      for (const u of unitList) {
+        entries.push({
+          kind: 'unit',
+          id: u.id,
+          name: u.name,
+          cost: u.cost,
+          tier: u.tier || 1,
+          modelKey: u.modelKey,
+          prodId: b.id,
+          tab,
+          ttKind: 'unit',
+          ttId: u.id,
+        });
+      }
+    }
+
+    // Add any Upgrades whose tech requirement includes this building (e.g. Tech Center, Armory, Radar, Nod War Factory)
+    const linkedUpgrades = getFactionUpgrades(faction).filter((u) => Array.isArray(u.req) && u.req.includes(b.type));
+    for (const u of linkedUpgrades) {
+      entries.push({
+        kind: 'upgrade',
+        id: u.id,
+        name: u.name,
+        cost: u.cost,
+        ttKind: 'upgrade',
+        ttId: u.id,
+      });
+    }
+
+    // Add any Support Powers whose tech requirement includes this building (e.g. Radar, Airfield, Tech Center)
+    const linkedPowers = getFactionPowers(faction).filter((p) => Array.isArray(p.req) && p.req.includes(b.type));
+    for (const p of linkedPowers) {
+      entries.push({
+        kind: 'power',
+        id: p.id,
+        name: p.short || p.name,
+        cost: p.cost,
+        color: p.color,
+        ttKind: 'power',
+        ttId: p.id,
+      });
+    }
+
+    // Helpful shortcuts on Economy buildings (Refinery -> Harvester / Silo, Power Plant -> Power Plant)
+    if (b.type === 'refinery') {
+      const harvId = faction === 'nod' ? 'nod_harv' : 'gdi_harv';
+      const harvSpec = UNITS[harvId];
+      if (harvSpec) {
+        entries.push({
+          kind: 'unit',
+          id: harvSpec.id,
+          name: harvSpec.name,
+          cost: harvSpec.cost,
+          tier: harvSpec.tier || 1,
+          modelKey: harvSpec.modelKey,
+          prodId: null,
+          tab: harvSpec.tab,
+          ttKind: 'unit',
+          ttId: harvSpec.id,
+        });
+      }
+      const siloSpec = getBuildingSpec('silo', faction);
+      if (siloSpec) {
+        entries.push({
+          kind: 'building',
+          id: siloSpec.id,
+          name: siloSpec.name,
+          cost: siloSpec.cost,
+          tier: siloSpec.tier || 1,
+          modelKey: siloSpec.modelKey,
+          prodId: null,
+          tab: siloSpec.tab,
+          ttKind: 'building',
+          ttId: siloSpec.id,
+        });
+      }
+      if (!hdrTitle) hdrTitle = 'ECONOMY ACTIONS';
+    } else if (b.type === 'power') {
+      const pwrSpec = getBuildingSpec('power', faction);
+      if (pwrSpec) {
+        entries.push({
+          kind: 'building',
+          id: pwrSpec.id,
+          name: pwrSpec.name,
+          cost: pwrSpec.cost,
+          tier: pwrSpec.tier || 1,
+          modelKey: pwrSpec.modelKey,
+          prodId: null,
+          tab: pwrSpec.tab,
+          ttKind: 'building',
+          ttId: pwrSpec.id,
+        });
+      }
+      if (!hdrTitle) hdrTitle = 'POWER GRID EXPANSION';
+    } else if (b.type === 'superweapon') {
+      entries.push({
+        kind: 'superweapon',
+        id: faction === 'nod' ? 'nuke' : 'ion',
+        name: faction === 'nod' ? 'LAUNCH NUKE' : 'FIRE ION CANNON',
+        cost: 0,
+        ttKind: 'super',
+        ttId: faction,
+      });
+      if (!hdrTitle) hdrTitle = 'STRATEGIC SUPERWEAPON CONTROL';
+    } else if (!hdrTitle && (linkedUpgrades.length > 0 || linkedPowers.length > 0)) {
+      hdrTitle = 'RESEARCH UPGRADES & TACTICAL POWERS';
+    }
+
+    if (entries.length === 0) {
+      wrap.classList.add('tw-hidden');
+      this._deckProdSig = '';
+      return;
+    }
+
+    wrap.classList.remove('tw-hidden');
+
+    // Header (with optional Structures/Defenses mini toggle for ConYard & Crane)
+    const hdrHtml = showBuildTabs
+      ? `<span class="tw-deck-prod-title">${escapeHtml(hdrTitle)}</span>
+         <span class="tw-deck-tab-group">
+           <button class="tw-deck-mini-tab ${this._deckBuildTab !== QUEUE_TAB.DEFENSES ? 'active' : ''}" data-deck-tab="${QUEUE_TAB.STRUCTURES}">STRUCTURES</button>
+           <button class="tw-deck-mini-tab ${this._deckBuildTab === QUEUE_TAB.DEFENSES ? 'active' : ''}" data-deck-tab="${QUEUE_TAB.DEFENSES}">DEFENSES</button>
+         </span>`
+      : `<span class="tw-deck-prod-title">${escapeHtml(hdrTitle)}</span>`;
+    if (this.els.deckProdHdr.innerHTML !== hdrHtml) {
+      this.els.deckProdHdr.innerHTML = hdrHtml;
+    }
+
+    // Build / cache cards only when selection or tab changes
+    const sig = `${faction}:${b.id}:${b.type}:${showBuildTabs ? this._deckBuildTab : ''}:${entries.map((e) => `${e.kind}:${e.id}`).join(',')}`;
+    if (sig !== this._deckProdSig) {
+      this._deckProdSig = sig;
+      this._deckProdMap.clear();
+      this.els.deckProdRow.innerHTML = '';
+
+      const frag = document.createDocumentFragment();
+      for (const entry of entries) {
+        const card = document.createElement('div');
+        card.className = `tw-deck-tile tw-deck-kind-${entry.kind}`;
+        card.dataset.deckKind = entry.kind;
+        card.dataset.deckId = entry.id;
+        card.dataset.deckProdId = entry.prodId != null ? String(entry.prodId) : '';
+        card.dataset.ttKind = entry.ttKind;
+        card.dataset.ttId = entry.ttId;
+
+        let visualHtml = '';
+        if (entry.kind === 'building' || entry.kind === 'unit') {
+          const portraitUrl = this._getPortraitUrl(entry.modelKey, entry.name, faction);
+          visualHtml = `<img class="tw-deck-tile-img" src="${portraitUrl}" alt="" /><div class="tw-tile-vignette"></div>`;
+        } else if (entry.kind === 'power') {
+          visualHtml = `<div class="tw-deck-tile-icon">${getPowerIconSvg(entry.id, entry.color)}</div>`;
+        } else if (entry.kind === 'superweapon') {
+          visualHtml = `<div class="tw-deck-tile-icon">${getPowerIconSvg(entry.id)}</div>`;
+        } else {
+          visualHtml = `<div class="tw-deck-tile-icon tw-deck-upg-ico">▲</div>`;
+        }
+
+        const costLabel = entry.cost > 0 ? `$${entry.cost}` : (entry.kind === 'superweapon' ? 'SUPER' : 'FREE');
+
+        card.innerHTML = `
+          ${visualHtml}
+          <div class="tw-radial-sweep tw-hidden"></div>
+          <span class="tw-deck-tile-cost">${costLabel}</span>
+          <span class="tw-deck-tile-count tw-hidden"></span>
+          <span class="tw-deck-tile-timer tw-hidden"></span>
+          <span class="tw-deck-tile-ready tw-hidden">READY</span>
+          <span class="tw-deck-tile-name">${escapeHtml(entry.name)}</span>
+        `;
+        frag.appendChild(card);
+        this._deckProdMap.set(`${entry.kind}:${entry.id}`, {
+          el: card,
+          img: card.querySelector('.tw-deck-tile-img'),
+          sweep: card.querySelector('.tw-radial-sweep'),
+          cost: card.querySelector('.tw-deck-tile-cost'),
+          count: card.querySelector('.tw-deck-tile-count'),
+          timer: card.querySelector('.tw-deck-tile-timer'),
+          ready: card.querySelector('.tw-deck-tile-ready'),
+          entry,
+        });
+      }
+      this.els.deckProdRow.appendChild(frag);
+    }
+
+    // Reconcile live synced progress, countdown, ready badges & locks in-place
+    const prodSpeedMult = team.lowPower ? 0.5 : 1.0;
+    for (const ref of this._deckProdMap.values()) {
+      const entry = ref.entry;
+      if (ref.img && entry.modelKey) {
+        const freshPortrait = this._getPortraitUrl(entry.modelKey, entry.name, faction);
+        if (freshPortrait && ref.img.src !== freshPortrait) ref.img.src = freshPortrait;
+      }
+
+      let locked = false;
+      let isBuilding = false;
+      let isReady = false;
+      let isDone = false;
+      let isActiveMode = false;
+      let progPct = 0;
+      let timerText = '';
+      let count = 0;
+      const canAfford = team.credits >= (entry.cost || 0);
+
+      if (entry.kind === 'building') {
+        const prods = this._getProducers(entry.tab);
+        const canCheck = this._canBuildStructure(entry.id);
+        let bestProg = -1;
+        let bestSlot = null;
+        for (const p of prods) {
+          for (const sl of this._getBuildSlots(p, entry.tab)) {
+            if (sl.type !== entry.id) continue;
+            count++;
+            if (sl.ready || sl.progress >= 0.999) {
+              isReady = true;
+            } else {
+              isBuilding = true;
+              const pv = clamp(sl.progress || 0, 0, 1);
+              if (pv > bestProg) {
+                bestProg = pv;
+                bestSlot = sl;
+              }
+            }
+          }
+        }
+        if (bestSlot) {
+          progPct = clamp((bestSlot.progress || 0) * 100, 0, 100);
+          timerText = `${Math.max(1, Math.ceil(((1 - clamp(bestSlot.progress || 0, 0, 1)) * (bestSlot.time || 1)) / prodSpeedMult))}s`;
+        }
+        locked = prods.length === 0 || (!canCheck.techOk && !isBuilding && !isReady && count === 0);
+      } else if (entry.kind === 'unit') {
+        const targetProds = entry.prodId != null ? [b] : this._getProducers(entry.tab);
+        const canCheck = this._canTrainUnit(entry.id);
+        let bestProg = -1;
+        let bestHead = null;
+        for (const p of targetProds) {
+          const q = this._getBuildSlots(p, entry.tab);
+          for (let i = 0; i < q.length; i++) {
+            if (q[i].type === entry.id) {
+              count++;
+              if (i === 0) {
+                isBuilding = true;
+                const pv = clamp(q[0].progress || 0, 0, 1);
+                if (pv > bestProg) {
+                  bestProg = pv;
+                  bestHead = q[0];
+                }
+              }
+            }
+          }
+        }
+        if (bestHead) {
+          progPct = clamp((bestHead.progress || 0) * 100, 0, 100);
+          timerText = `${Math.max(1, Math.ceil(((1 - clamp(bestHead.progress || 0, 0, 1)) * (bestHead.time || 1)) / prodSpeedMult))}s`;
+        }
+        locked = targetProds.length === 0 || b.poweredDown || (!canCheck.techOk && !isBuilding && count === 0);
+      } else if (entry.kind === 'upgrade') {
+        const upg = UPGRADES[entry.id];
+        isDone = !!team.upgrades?.[entry.id];
+        const researching = team.researchQueue?.id === entry.id;
+        const reqOk = this._hasAllReqs(upg?.req);
+        locked = !isDone && !researching && !reqOk;
+        if (researching) {
+          isBuilding = true;
+          const prog = clamp(team.researchQueue.progress || 0, 0, 1);
+          progPct = prog * 100;
+          timerText = `${Math.max(1, Math.ceil(((1 - prog) * (team.researchQueue.time || 1)) / prodSpeedMult))}s`;
+        }
+      } else if (entry.kind === 'power') {
+        const p = POWERS[entry.id];
+        const reqOk = this._hasAllReqs(p?.req);
+        const cd = Math.max(0, team.powerCooldowns?.[entry.id] || 0);
+        locked = !reqOk;
+        isActiveMode = this.state.commandMode === `power:${entry.id}`;
+        if (reqOk && cd > 0) {
+          isBuilding = true;
+          progPct = clamp((1 - cd / Math.max(1, p?.cd || 1)) * 100, 0, 100);
+          timerText = `${Math.ceil(cd)}s`;
+        } else if (reqOk && canAfford) {
+          isReady = true;
+        }
+      } else if (entry.kind === 'superweapon') {
+        const sw = team.superweapon;
+        const ready = !!sw?.ready;
+        const maxC = Math.max(1, sw?.maxCharge || 180);
+        const curC = clamp(sw?.charge || 0, 0, maxC);
+        const rem = Math.max(0, maxC - curC);
+        isActiveMode = this.state.commandMode === 'superweapon';
+        if (ready) {
+          isReady = true;
+        } else {
+          isBuilding = true;
+          progPct = clamp((curC / maxC) * 100, 0, 100);
+          timerText = formatTime(rem);
+        }
+      }
+
+      ref.el.classList.toggle('locked', locked);
+      ref.el.classList.toggle('building', isBuilding && !isReady);
+      ref.el.classList.toggle('ready-place', isReady);
+      ref.el.classList.toggle('done', isDone);
+      ref.el.classList.toggle('active-mode', isActiveMode);
+      if (ref.cost) {
+        ref.cost.classList.toggle('unaffordable', !canAfford && !isReady && !isDone && entry.cost > 0);
+        if (isDone) ref.cost.textContent = '✓ DONE';
+        else if (entry.kind === 'superweapon') ref.cost.textContent = isReady ? 'READY' : 'CHARGING';
+        else ref.cost.textContent = entry.cost > 0 ? `$${entry.cost}` : 'FREE';
+      }
+
+      if (isBuilding && !isReady && !isDone) {
+        ref.sweep.classList.remove('tw-hidden');
+        ref.sweep.style.setProperty('--prog', progPct.toFixed(1));
+        ref.timer.textContent = timerText;
+        ref.timer.classList.remove('tw-hidden');
+      } else {
+        ref.sweep.classList.add('tw-hidden');
+        ref.timer.classList.add('tw-hidden');
+      }
+
+      if (ref.ready) {
+        const showReadyBadge = isReady && (entry.kind === 'building' || entry.kind === 'superweapon');
+        ref.ready.textContent = entry.kind === 'superweapon' ? 'FIRE!' : 'PLACE';
+        ref.ready.classList.toggle('tw-hidden', !showReadyBadge);
+      }
+
+      if (ref.count) {
+        if (count > 1 || (entry.kind === 'unit' && count > 0)) {
+          ref.count.textContent = `x${count}`;
+          ref.count.classList.remove('tw-hidden');
+        } else {
+          ref.count.classList.add('tw-hidden');
+        }
+      }
+    }
+  }
+
+  _handleDeckProdClick(kind, id, prodIdStr, shiftKey) {
+    const teamId = this.state.playerTeam;
+    const prodId = prodIdStr ? Number(prodIdStr) : null;
+
+    if (kind === 'building') {
+      const spec = getBuildingSpec(id, this._playerTeam()?.faction || 'gdi');
+      if (!spec) return;
+      const prods = this._getProducers(spec.tab);
+      let readyProd = null;
+      for (const p of prods) {
+        const slots = this._getBuildSlots(p, spec.tab);
+        if (slots.some((sl) => sl.type === id && (sl.ready || sl.progress >= 0.999))) {
+          readyProd = p;
+          break;
+        }
+      }
+      if (readyProd) {
+        this.state.commandMode = null;
+        this.state.placingBuilding = { type: id, producerId: readyProd.id };
+        this._syncModeButtons();
+        return;
+      }
+      this.sim?.queueBuilding?.(teamId, id, prodId);
+    } else if (kind === 'unit') {
+      const n = shiftKey ? 5 : 1;
+      for (let i = 0; i < n; i++) {
+        this.sim?.queueUnit?.(teamId, id, prodId);
+      }
+    } else if (kind === 'upgrade') {
+      this.sim?.queueUpgrade?.(teamId, id);
+      this._syncUpgrades();
+    } else if (kind === 'power') {
+      const p = POWERS[id];
+      const team = this._playerTeam();
+      if (!p || !team || !this._hasAllReqs(p.req) || (team.powerCooldowns?.[id] || 0) > 0) return;
+      const mode = `power:${id}`;
+      this.state.placingBuilding = null;
+      this.state.commandMode = this.state.commandMode === mode ? null : mode;
+      this._syncModeButtons();
+    } else if (kind === 'superweapon') {
+      const team = this._playerTeam();
+      if (team?.superweapon?.ready) {
+        this.state.placingBuilding = null;
+        this.state.commandMode = this.state.commandMode === 'superweapon' ? null : 'superweapon';
+        this._syncModeButtons();
+      }
+    }
+    this._syncSidebar(false);
+    this._syncCommandDeck();
+  }
+
+  _handleDeckProdCancel(kind, id, prodIdStr) {
+    const teamId = this.state.playerTeam;
+    const prodId = prodIdStr ? Number(prodIdStr) : null;
+
+    if (kind === 'building') {
+      const spec = getBuildingSpec(id, this._playerTeam()?.faction || 'gdi');
+      if (spec) this.sim?.cancelBuildingQueue?.(teamId, spec.tab, prodId, id);
+    } else if (kind === 'unit') {
+      const spec = UNITS[id];
+      if (spec) this.sim?.cancelUnitQueue?.(teamId, spec.tab, -1, prodId, id);
+    } else if (kind === 'upgrade') {
+      const team = this._playerTeam();
+      if (team?.researchQueue?.id === id) {
+        this.sim?.cancelUpgrade?.(teamId);
+        this._syncUpgrades();
+      }
+    }
+    this._syncSidebar(false);
+    this._syncCommandDeck();
   }
 
   _handleDeckAction(cmd) {

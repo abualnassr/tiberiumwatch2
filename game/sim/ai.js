@@ -7,50 +7,53 @@ import { dist, dist2 } from '../core/math.js';
 
 const DIFF_PROFILES = {
   easy: {
-    thinkInterval: 2.2,
+    thinkInterval: 4.4,
     bonusIncome: 0,
-    waveBase: 54,
-    waveMin: 34,
-    waveTarget: 4,
-    maxTier: 2,
-    armyCap: 14,
+    waveBase: 92,
+    waveMin: 68,
+    waveTarget: 3,
+    maxTier: 1,
+    armyCap: 8,
     buildCrane: false,
     expandAt: 9999,
     useSuper: false,
     usePowers: false,
-    defCount: 2,
+    defCount: 1,
+    autoRepair: false,
   },
   normal: {
-    thinkInterval: 1.25,
-    bonusIncome: 12,
-    waveBase: 40,
-    waveMin: 24,
-    waveTarget: 6,
+    thinkInterval: 1.85,
+    bonusIncome: 0,
+    waveBase: 56,
+    waveMin: 36,
+    waveTarget: 5,
     maxTier: 3,
-    armyCap: 24,
-    buildCrane: true,
-    expandAt: 75,
-    useSuper: true,
+    armyCap: 18,
+    buildCrane: false,
+    expandAt: 95,
+    useSuper: false,
     usePowers: true,
-    defCount: 4,
+    defCount: 3,
+    autoRepair: true,
   },
   hard: {
-    thinkInterval: 0.8,
-    bonusIncome: 45,
-    waveBase: 30,
-    waveMin: 18,
+    thinkInterval: 0.9,
+    bonusIncome: 38,
+    waveBase: 32,
+    waveMin: 20,
     waveTarget: 9,
     maxTier: 4,
-    armyCap: 34,
+    armyCap: 32,
     buildCrane: true,
-    expandAt: 52,
+    expandAt: 55,
     useSuper: true,
     usePowers: true,
     defCount: 6,
+    autoRepair: true,
   },
   brutal: {
     thinkInterval: 0.55,
-    bonusIncome: 105,
+    bonusIncome: 95,
     waveBase: 22,
     waveMin: 15,
     waveTarget: 12,
@@ -61,8 +64,15 @@ const DIFF_PROFILES = {
     useSuper: true,
     usePowers: true,
     defCount: 8,
+    autoRepair: true,
   },
 };
+
+function getBuildSlots(prod, tab) {
+  const q = prod?.queues?.[tab];
+  if (!q) return [];
+  return Array.isArray(q) ? q : [q];
+}
 
 export function updateAI(sim, team, dt) {
   const s = sim.state;
@@ -79,6 +89,7 @@ export function updateAI(sim, team, dt) {
 
   // Wake immediately on a brand-new threat so defense scrambles are crisp & responsive
   const freshThreat =
+    team.difficulty !== 'easy' &&
     !!ai.lastThreat &&
     s.time - ai.lastThreat.time < 2.0 &&
     ai.lastThreat.time !== ai._lastScrambleThreatTime;
@@ -126,11 +137,13 @@ export function updateAI(sim, team, dt) {
     }
   }
 
-  // 1) Auto-repair damaged structures
-  for (let i = 0; i < myBuildings.length; i++) {
-    const b = myBuildings[i];
-    if (b.constructProg >= 0.99 && b.hp < b.maxHp * 0.82 && !b.repairing && team.credits > 400) {
-      sim.toggleRepair(b.id);
+  // 1) Auto-repair damaged structures (disabled on Easy for forgiving play)
+  if (prof.autoRepair !== false) {
+    for (let i = 0; i < myBuildings.length; i++) {
+      const b = myBuildings[i];
+      if (b.constructProg >= 0.99 && b.hp < b.maxHp * 0.82 && !b.repairing && team.credits > 400) {
+        sim.toggleRepair(b.id);
+      }
     }
   }
 
@@ -139,11 +152,13 @@ export function updateAI(sim, team, dt) {
   let placedAny = false;
   for (const prod of structProducers) {
     for (const tab of [QUEUE_TAB.STRUCTURES, QUEUE_TAB.DEFENSES]) {
-      const slot = prod.queues[tab];
-      if (slot && slot.ready) {
-        const pos = findBuildSpot(s, teamId, slot.type, homeBase, enemyBase, myBuildings);
-        if (pos && sim.placeReadyBuilding(teamId, slot.type, pos.x, pos.z, prod.id)) {
-          placedAny = true;
+      const slots = getBuildSlots(prod, tab).slice();
+      for (const slot of slots) {
+        if (slot && slot.ready) {
+          const pos = findBuildSpot(s, teamId, slot.type, homeBase, enemyBase, myBuildings);
+          if (pos && sim.placeReadyBuilding(teamId, slot.type, pos.x, pos.z, prod.id)) {
+            placedAny = true;
+          }
         }
       }
     }
@@ -380,8 +395,7 @@ function getProjectedNetPower(team, myBuildings, producers) {
   for (let i = 0; i < producers.length; i++) {
     const p = producers[i];
     for (const tab of [QUEUE_TAB.STRUCTURES, QUEUE_TAB.DEFENSES]) {
-      const slot = p.queues[tab];
-      if (slot) {
+      for (const slot of getBuildSlots(p, tab)) {
         const sp = BUILDINGS[slot.type];
         if (sp && sp.power) net += sp.power;
       }
@@ -406,7 +420,7 @@ function countBldg(buildings, type) {
 
 function isQueued(producers, tab, type) {
   for (let i = 0; i < producers.length; i++) {
-    if (producers[i].queues[tab]?.type === type) return true;
+    if (getBuildSlots(producers[i], tab).some((s) => s.type === type)) return true;
   }
   return false;
 }
@@ -414,14 +428,20 @@ function isQueued(producers, tab, type) {
 function countQueued(producers, tab, type) {
   let n = 0;
   for (let i = 0; i < producers.length; i++) {
-    if (producers[i].queues[tab]?.type === type) n++;
+    for (const s of getBuildSlots(producers[i], tab)) {
+      if (s.type === type) n++;
+    }
   }
   return n;
 }
 
 function queueNextStructures(sim, team, prof, myBuildings, producers, projectedPower, needExpansionRef) {
   const teamId = team.id;
-  const idleProd = producers.find((p) => !p.poweredDown && p.queues[QUEUE_TAB.STRUCTURES] === null);
+  // AI builds 1 structure at a time per producer on Easy/Normal so it stays fair & readable
+  const aiMaxConcurrent = team.difficulty === 'brutal' ? 2 : 1;
+  const idleProd = producers.find(
+    (p) => !p.poweredDown && getBuildSlots(p, QUEUE_TAB.STRUCTURES).length < aiMaxConcurrent
+  );
   if (!idleProd) return;
 
   const has = (t) => countBldg(myBuildings, t) + countQueued(producers, QUEUE_TAB.STRUCTURES, t);
@@ -503,7 +523,9 @@ function queueNextStructures(sim, team, prof, myBuildings, producers, projectedP
 
 function queueNextDefenses(sim, team, prof, myBuildings, producers, projectedPower) {
   const teamId = team.id;
-  const idleProd = producers.find((p) => !p.poweredDown && p.queues[QUEUE_TAB.DEFENSES] === null);
+  const idleProd = producers.find(
+    (p) => !p.poweredDown && getBuildSlots(p, QUEUE_TAB.DEFENSES).length < 1
+  );
   if (!idleProd) return;
   if (team.credits < 900) return;
 
