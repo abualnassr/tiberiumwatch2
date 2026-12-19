@@ -55,15 +55,16 @@ export class Simulation {
   // --------------------------------------------------------------------------
   initMatch(opts = {}) {
     const s = this.state;
-    const mission = opts.campaignId ? getCampaignMission(opts.campaignId) : null;
-    const mapId = mission?.mapId ?? opts.mapId ?? s.mapId ?? 'dustbowl';
-    const playerFaction = mission?.faction ?? opts.playerFaction ?? s.teams[0]?.faction ?? 'gdi';
-    const enemyFaction = mission?.enemyFaction ?? opts.enemyFaction ?? (playerFaction === 'gdi' ? 'nod' : 'gdi');
-    const difficulty = mission?.difficulty ?? opts.difficulty ?? s.teams[1]?.difficulty ?? 'normal';
+    const isTutorial = !!opts.tutorial;
+    const mission = !isTutorial && opts.campaignId ? getCampaignMission(opts.campaignId) : null;
+    const mapId = isTutorial ? 'dustbowl' : (mission?.mapId ?? opts.mapId ?? s.mapId ?? 'dustbowl');
+    const playerFaction = isTutorial ? 'gdi' : (mission?.faction ?? opts.playerFaction ?? s.teams[0]?.faction ?? 'gdi');
+    const enemyFaction = isTutorial ? 'nod' : (mission?.enemyFaction ?? opts.enemyFaction ?? (playerFaction === 'gdi' ? 'nod' : 'gdi'));
+    const difficulty = isTutorial ? 'easy' : (mission?.difficulty ?? opts.difficulty ?? s.teams[1]?.difficulty ?? 'normal');
     const aiStyle = opts.aiStyle ?? s.teams[1]?.aiStyle ?? 'balanced';
     const seed = opts.seed ?? s.seed ?? 1337;
-    const fogEnabled = opts.fogEnabled ?? s.fogEnabled ?? true;
-    const preset = mission?.preset ?? opts.preset ?? s.preset ?? 'classic';
+    const fogEnabled = isTutorial ? false : (opts.fogEnabled ?? s.fogEnabled ?? true);
+    const preset = isTutorial ? 'classic' : (mission?.preset ?? opts.preset ?? s.preset ?? 'classic');
 
     s.tick = 0;
     s.time = 0;
@@ -96,9 +97,10 @@ export class Simulation {
     s.placingBuilding = null;
     s.commandMode = null;
     s.alerts = [];
-    s.meteorTimer = mission?.firstMeteorTime ?? 82;
+    s.meteorTimer = isTutorial ? 9999 : (mission?.firstMeteorTime ?? 82);
     s.meteorCount = 0;
     s.telemetry = { nextSample: 0, samples: [] };
+    s.tutorial = isTutorial ? { active: true, stepIndex: 0 } : null;
     s.campaign = mission
       ? {
           id: mission.id,
@@ -160,9 +162,42 @@ export class Simulation {
     s.fog = new Uint8Array(GRID_RES * GRID_RES);
     s.fog.fill(fogEnabled ? 0 : 2);
 
-    // Spawn starting bases for both teams
-    for (let teamId = 0; teamId < 2; teamId++) {
-      this._spawnStartingBase(teamId, preset);
+    if (isTutorial) {
+      // Safe, welcoming beginner Bootcamp layout!
+      this._spawnStartingBase(0, 'classic');
+      s.teams[0].credits = 14000;
+      s.teams[0].creditsDisplay = 14000;
+      const pStart = map.spec.starts[0];
+      const baseYaw = -Math.PI * 0.75;
+      // Live Command Post (radar) on Step 1 so the Mini-Map is online & clickable immediately,
+      // plus a backup Power Plant so base power stays green even if the player skips Step 3.
+      const pwrSpot = map.findFreeSpot(pStart.x - 14, pStart.z - 1, (BUILDINGS.power?.radius || 3) + 0.5);
+      this._spawnBuildingDirect(0, 'power', pwrSpot.x, pwrSpot.z, baseYaw, true);
+      const radSpot = map.findFreeSpot(pStart.x - 3, pStart.z + 10, (BUILDINGS.radar?.radius || 3.4) + 0.5);
+      this._spawnBuildingDirect(0, 'radar', radSpot.x, radSpot.z, baseYaw, true);
+
+      const starterArmy = ['gdi_predator', 'gdi_predator', 'gdi_pitbull', 'gdi_pitbull', 'gdi_rifle', 'gdi_rifle'];
+      for (let i = 0; i < starterArmy.length; i++) {
+        const ang = -0.9 + i * 0.35;
+        const spot = map.findFreeSpot(pStart.x + 14 + Math.cos(ang) * 7, pStart.z - 12 + Math.sin(ang) * 7, 1.8, s.units);
+        this._spawnUnitDirect(0, starterArmy[i], spot.x, spot.z, baseYaw);
+      }
+
+      // Compact, accessible Nod Training Outpost right across the central bridge!
+      const ox = 24;
+      const oz = -22;
+      this._spawnBuildingDirect(1, 'power', ox - 7, oz - 5, Math.PI * 0.25, true);
+      this._spawnBuildingDirect(1, 'barracks', ox + 4, oz + 2, Math.PI * 0.25, true);
+      const outpostGuards = ['nod_scorpion', 'nod_militant', 'nod_militant'];
+      for (let i = 0; i < outpostGuards.length; i++) {
+        const spot = map.findFreeSpot(ox - 6 + i * 4.5, oz + 8, 1.8, s.units);
+        this._spawnUnitDirect(1, outpostGuards[i], spot.x, spot.z, Math.PI * 0.25);
+      }
+    } else {
+      // Spawn starting bases for both teams
+      for (let teamId = 0; teamId < 2; teamId++) {
+        this._spawnStartingBase(teamId, preset);
+      }
     }
 
     // Apply scripted Campaign mission starting forces, credits & weather
@@ -207,7 +242,11 @@ export class Simulation {
 
     this.bus.emit('match:start', { state: s });
     this._emitEva(s.playerTeam, 'evaOnline', {
-      text: mission ? mission.evaIntro : t('evaOnline', 'Battlefield control established.'),
+      text: isTutorial
+        ? 'Welcome to Commander Bootcamp! Follow the guide at the top of the screen.'
+        : mission
+        ? mission.evaIntro
+        : t('evaOnline', 'Battlefield control established.'),
       sound: 'eva_online',
       voice: 'online',
       color: FACTION_THEME[playerFaction].primary,
@@ -518,10 +557,10 @@ export class Simulation {
       this._updateFogAndStealth();
     }
 
-    // 11) Skirmish AI (both teams run AI during live Title Screen showcase!)
+    // 11) Skirmish AI (both teams run AI during live Title Screen showcase; paused during Bootcamp Tutorial!)
     for (let i = 0; i < s.teams.length; i++) {
       const team = s.teams[i];
-      if ((!team.isHuman || isTitleDemo) && !team.eliminated) {
+      if ((!team.isHuman || isTitleDemo) && !team.eliminated && !(s.tutorial?.active && !isTitleDemo)) {
         updateAI(this, team, dt);
       }
     }
@@ -1126,7 +1165,7 @@ export class Simulation {
 
       const aiProdMult = !team.isHuman
         ? (team.difficulty === 'easy' ? 0.52 : team.difficulty === 'normal' ? 0.84 : team.difficulty === 'brutal' ? 1.12 : 1.0)
-        : 1.0;
+        : (s.tutorial?.active ? 2.2 : 1.0);
       const prodSpeed = (team.lowPower ? ECON.LOW_POWER_PROD_MULT : 1.0) * aiProdMult * (team.doctrineMods?.prodMult || 1.0);
 
       // 3) Multi-slot Parallel Structure & Defense construction (ConYard & Crane build multiple simultaneously!)

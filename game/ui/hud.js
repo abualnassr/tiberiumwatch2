@@ -23,6 +23,7 @@ import {
   getFactionUpgrades,
 } from '../core/factions.js';
 import { CAMPAIGN_MISSIONS, loadCampaignProgress } from '../core/campaign.js';
+import { TUTORIAL_STEPS, isTutorialCompleted, markTutorialCompleted } from '../core/tutorial.js';
 import { getLang, isRtl, setLang, t } from '../core/i18n.js';
 import { clamp } from '../core/math.js';
 
@@ -190,6 +191,8 @@ export class HUDController {
     this._deckProdMap = new Map();
     this._deckProdSig = '';
     this._lastCampaignHtml = '';
+    this._tutTracker = null;
+    this._tutSpotlights = [];
 
     // Setup choices on title screen
     this.setup = {
@@ -247,6 +250,9 @@ export class HUDController {
 
         <!-- Active Command / Placement Banner -->
         <div class="tw-mode-banner tw-hidden" data-el="modeBanner"></div>
+
+        <!-- Interactive Beginner Tutorial Coach Card -->
+        <section class="tw-tut-card tw-panel tw-brackets tw-hidden" data-el="tutCard"></section>
 
         <!-- Top-Left EVA / CABAL Live Comms Feed + Campaign Mission Objectives -->
         <aside class="tw-comms" data-el="commsBox">
@@ -857,6 +863,18 @@ export class HUDController {
       this._refreshPortraits();
     });
 
+    this.bus.on('ui:commandMarker', (payload) => {
+      if (this._tutTracker && payload && (payload.kind === 'move' || payload.kind === 'attackMove' || payload.kind === 'attack')) {
+        this._tutTracker.moveCommands++;
+      }
+    });
+
+    this.bus.on('power:activated', () => {
+      if (this._tutTracker) {
+        this._tutTracker.powersUsed++;
+      }
+    });
+
     this.bus.on('match:start', () => {
       this._alerts = [];
       this._pings = [];
@@ -873,9 +891,18 @@ export class HUDController {
       this._syncPowers();
       this._syncUpgrades();
       this._syncCommandDeck();
+      if (this.state.tutorial?.active) {
+        this._initTutorialRun();
+      } else {
+        this._stopTutorialUi();
+      }
     });
 
     this.bus.on('match:end', () => {
+      if (this.state.tutorial?.active && this.state.phase === 'victory') {
+        markTutorialCompleted();
+      }
+      this._stopTutorialUi();
       this._clearModes();
       this._renderDebrief();
       this._syncVisibility();
@@ -1473,6 +1500,7 @@ export class HUDController {
       this._syncCommandDeck();
       this._syncCampaignBox();
       this._syncDoctrineButton();
+      this._syncTutorial(safeDt);
     }
   }
 
@@ -1483,6 +1511,7 @@ export class HUDController {
     const s = this.setup;
     const mapSpec = MAPS.find((m) => m.id === s.mapId) || MAPS[0];
     const campProg = loadCampaignProgress();
+    const tutDone = isTutorialCompleted();
 
     this.els.titleScreen.innerHTML = `
       <div class="tw-title-topbar">
@@ -1568,6 +1597,10 @@ export class HUDController {
 
         <div class="tw-title-actions">
           <div class="tw-cta-row">
+            <button class="tw-cta-tutorial" data-start-tutorial="1">
+              🎓 PLAY INTERACTIVE TUTORIAL
+              <span class="tw-tut-pill-tag">${tutDone ? '✓ COMPLETED' : 'NEW PLAYERS'}</span>
+            </button>
             <button class="tw-cta-primary" data-launch="epic">⚡ ${escapeHtml(t('quickEpic'))}</button>
             <button class="tw-cta-secondary" data-launch="classic">⚔ ${escapeHtml(t('playSkirmish'))}</button>
           </div>
@@ -1580,6 +1613,32 @@ export class HUDController {
 
     // Wire title screen clicks cleanly once per render
     this.els.titleScreen.onclick = (e) => {
+      const tutBtn = e.target.closest('[data-start-tutorial]');
+      if (tutBtn) {
+        this.setup.playerFaction = 'gdi';
+        this.setup.mapId = 'dustbowl';
+        this.setup.difficulty = 'easy';
+        this.state.controlScheme = this.setup.controlScheme;
+        const opts = {
+          tutorial: true,
+          mapId: 'dustbowl',
+          playerFaction: 'gdi',
+          enemyFaction: 'nod',
+          difficulty: 'easy',
+          controlScheme: this.setup.controlScheme,
+          preset: 'classic',
+          fogEnabled: false,
+        };
+        if (typeof this.callbacks.onStartMatch === 'function') {
+          this.callbacks.onStartMatch(opts);
+        } else {
+          this.sim?.initMatch?.(opts);
+          this.state.phase = 'play';
+        }
+        this._syncTheme();
+        this._syncVisibility();
+        return;
+      }
       const campBtn = e.target.closest('[data-campaign-id]');
       if (campBtn) {
         const campaignId = campBtn.dataset.campaignId;
@@ -3611,6 +3670,205 @@ export class HUDController {
     if (html !== this._lastCampaignHtml) {
       this._lastCampaignHtml = html;
       box.innerHTML = html;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // INTERACTIVE GUIDED TUTORIAL COACH ("COMMANDER BOOTCAMP")
+  // --------------------------------------------------------------------------
+  _initTutorialRun() {
+    const cs = this.sceneRenderer?.camState || { x: 0, z: 0, dist: 56 };
+    this._tutTracker = {
+      stepIdx: 0,
+      celebrating: 0,
+      warmup: 0.65,
+      lastCamX: cs.x || 0,
+      lastCamZ: cs.z || 0,
+      lastCamDist: cs.dist || 56,
+      cameraMoved: 0,
+      cameraZoomed: false,
+      startBuildingsBuilt: this.state.teams?.[0]?.stats?.buildingsBuilt || 0,
+      stepStartUnitsBuilt: this.state.teams?.[0]?.stats?.unitsBuilt || 0,
+      moveCommands: 0,
+      powersUsed: 0,
+    };
+    this._enterTutorialStep(0);
+  }
+
+  _stopTutorialUi() {
+    this._clearTutorialSpotlights();
+    this._tutTracker = null;
+    if (this.els.tutCard) {
+      this.els.tutCard.classList.add('tw-hidden');
+      this.els.tutCard.innerHTML = '';
+    }
+  }
+
+  _clearTutorialSpotlights() {
+    for (const el of this._tutSpotlights) {
+      el?.classList?.remove('tw-tut-spotlight');
+    }
+    this._tutSpotlights = [];
+  }
+
+  _applyTutorialSpotlights(selector) {
+    this._clearTutorialSpotlights();
+    if (!selector) return;
+    try {
+      const nodes = this.rootEl.querySelectorAll(selector);
+      for (const n of nodes) {
+        n.classList.add('tw-tut-spotlight');
+        this._tutSpotlights.push(n);
+      }
+    } catch (_err) {}
+  }
+
+  _enterTutorialStep(idx) {
+    if (!this._tutTracker || !this.state.tutorial?.active) return;
+    if (idx >= TUTORIAL_STEPS.length) {
+      // Graduated! Mark completed and celebrate!
+      markTutorialCompleted();
+      this._stopTutorialUi();
+      if (this.state.phase === 'play') {
+        this.state.phase = 'victory';
+        this.state.winnerTeam = 0;
+        this.bus?.emit?.('match:end', { winner: 0, tutorial: true });
+      }
+      return;
+    }
+
+    this._tutTracker.stepIdx = idx;
+    this._tutTracker.celebrating = 0;
+    this._tutTracker.moveCommands = 0;
+    this._tutTracker.powersUsed = 0;
+    this._tutTracker.startBuildingsBuilt = this.state.teams?.[0]?.stats?.buildingsBuilt || 0;
+    this._tutTracker.stepStartUnitsBuilt = this.state.teams?.[0]?.stats?.unitsBuilt || 0;
+    this.state.tutorial.stepIndex = idx;
+
+    const step = TUTORIAL_STEPS[idx];
+    if (typeof step.onEnter === 'function') {
+      try {
+        step.onEnter(this.sim, this.state);
+      } catch (_err) {}
+    }
+
+    if (step.evaVoice && this.bus) {
+      this.bus.emit('eva:alert', {
+        team: 0,
+        text: step.evaVoice,
+        color: '#38e882',
+        sound: idx === 0 ? 'eva_online' : 'upgrade_complete',
+      });
+    }
+
+    this._renderTutorialCard(step, false);
+    this._applyTutorialSpotlights(step.highlightSelector);
+  }
+
+  _renderTutorialCard(step, doneFlash = false) {
+    const card = this.els.tutCard;
+    if (!card || !step) return;
+    card.classList.remove('tw-hidden');
+    card.classList.toggle('step-done', doneFlash);
+    const total = TUTORIAL_STEPS.length;
+    const isTouch = this.rootEl.classList.contains('is-touch') || IS_TOUCH_DEVICE;
+    const bodyText = isTouch ? (step.bodyTouch || step.bodyDesktop) : step.bodyDesktop;
+    const dotsHtml = TUTORIAL_STEPS.map((s, i) => {
+      const cls = i < step.num - 1 ? 'done' : i === step.num - 1 ? 'active' : '';
+      return `<span class="tw-tut-dot ${cls}"></span>`;
+    }).join('');
+
+    card.innerHTML = `
+      <div class="tw-tut-top">
+        <span class="tw-tut-step-pill">🎓 STEP ${step.num} / ${total} · ${escapeHtml(step.badge)}</span>
+        <div class="tw-tut-dots">${dotsHtml}</div>
+        <button class="tw-tut-mini-btn exit" data-tut-act="exit" title="Exit Tutorial">✕</button>
+      </div>
+      <div class="tw-tut-title">${doneFlash ? '✓ STEP COMPLETE! GREAT JOB, COMMANDER!' : escapeHtml(step.title)}</div>
+      <div class="tw-tut-body">${escapeHtml(bodyText)}</div>
+      ${step.tip ? `<div class="tw-tut-tip">💡 ${escapeHtml(step.tip)}</div>` : ''}
+      <div class="tw-tut-actions">
+        <button class="tw-tut-btn focus" data-tut-act="focus">🎯 SHOW ME</button>
+        <button class="tw-tut-btn next" data-tut-act="next">${step.manualNextAllowed ? 'GOT IT — NEXT ›' : 'SKIP STEP ›'}</button>
+      </div>
+    `;
+
+    card.onclick = (e) => {
+      const btn = e.target.closest('[data-tut-act]');
+      if (!btn) return;
+      const act = btn.dataset.tutAct;
+      if (act === 'focus') {
+        const pt = typeof step.focusTarget === 'function' ? step.focusTarget(this.state) : null;
+        if (pt && this.sceneRenderer?.focusOn) {
+          this.sceneRenderer.focusOn(pt.x, pt.z, false);
+          this.bus?.emit?.('ui:ping', { team: 0, x: pt.x, z: pt.z, color: '#ffd84d' });
+        }
+      } else if (act === 'next') {
+        this._enterTutorialStep((this._tutTracker?.stepIdx ?? 0) + 1);
+      } else if (act === 'exit') {
+        if (this.state.tutorial) this.state.tutorial.active = false;
+        this._stopTutorialUi();
+      }
+    };
+  }
+
+  _syncTutorial(dt) {
+    if (!this.state.tutorial?.active || !this._tutTracker || this.state.phase !== 'play') {
+      if (this._tutTracker) this._stopTutorialUi();
+      return;
+    }
+
+    const tr = this._tutTracker;
+    const step = TUTORIAL_STEPS[tr.stepIdx];
+    if (!step) return;
+
+    // Track camera movement & zoom for Step 1 (after initial 0.65s focus-to-base settle)
+    const cs = this.sceneRenderer?.camState;
+    if (cs) {
+      if (tr.warmup > 0) {
+        tr.warmup = Math.max(0, tr.warmup - dt);
+        tr.lastCamX = cs.x || 0;
+        tr.lastCamZ = cs.z || 0;
+        tr.lastCamDist = cs.dist || 56;
+      } else {
+        const moved = Math.hypot((cs.x || 0) - tr.lastCamX, (cs.z || 0) - tr.lastCamZ);
+        if (moved > 0.05) {
+          tr.cameraMoved += moved;
+          tr.lastCamX = cs.x || 0;
+          tr.lastCamZ = cs.z || 0;
+        }
+        if (Math.abs((cs.dist || 56) - tr.lastCamDist) > 3.5) {
+          tr.cameraZoomed = true;
+        }
+      }
+    }
+
+    // Keep spotlights synced if Command Deck or Sidebar tiles appear dynamically
+    if (step.highlightSelector && this._tutSpotlights.every((el) => !el.isConnected)) {
+      this._applyTutorialSpotlights(step.highlightSelector);
+    }
+
+    if (tr.celebrating > 0) {
+      tr.celebrating -= dt;
+      if (tr.celebrating <= 0) {
+        this._enterTutorialStep(tr.stepIdx + 1);
+      }
+      return;
+    }
+
+    if (typeof step.check === 'function' && step.check(this.state, tr)) {
+      tr.celebrating = 0.95;
+      this._renderTutorialCard(step, true);
+      this._clearTutorialSpotlights();
+      if (this.bus) {
+        this.bus.emit('eva:alert', {
+          team: 0,
+          text: `Step ${step.num} complete!`,
+          voice: false,
+          sound: 'ready',
+          color: '#38e882',
+        });
+      }
     }
   }
 

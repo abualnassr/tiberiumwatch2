@@ -278,6 +278,7 @@ export function createWorldState({
     meteorTimer: 92,    // Dynamic Blue Tiberium Meteor Strike countdown
     meteorCount: 0,
     campaign: null,     // { id, number, code, title, briefing, objectives: [{ id, label, done }] }
+    tutorial: null,     // { active: true, stepIndex: 0 } during Interactive Commander Bootcamp
     telemetry: {
       nextSample: 0,
       samples: [],      // [{ t, pCred, eCred, pArmy, eArmy, pKills, eKills }]

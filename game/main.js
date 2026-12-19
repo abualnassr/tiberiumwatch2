@@ -108,8 +108,9 @@ function boot() {
       difficulty: opts.difficulty || state.teams[1]?.difficulty || 'normal',
       preset: opts.preset || 'classic',
       campaignId: opts.campaignId || null,
+      tutorial: !!opts.tutorial,
       seed: opts.seed || Math.floor(Date.now() % 100000),
-      fogEnabled: opts.fogEnabled ?? state.fogEnabled,
+      fogEnabled: opts.tutorial ? false : (opts.fogEnabled ?? state.fogEnabled),
     });
     state.phase = 'play';
     buildWorldVisuals(false);
