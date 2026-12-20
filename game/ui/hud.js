@@ -198,7 +198,7 @@ export class HUDController {
     this.setup = {
       playerFaction: state.teams?.[0]?.faction || 'gdi',
       mapId: state.mapId || 'dustbowl',
-      difficulty: state.teams?.[1]?.difficulty || 'normal',
+      difficulty: state.teams?.[1]?.difficulty || 'easy',
       controlScheme: state.controlScheme || 'modern',
     };
 

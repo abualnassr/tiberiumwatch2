@@ -65,10 +65,10 @@ export function createTeamState(id, faction, isHuman, difficulty = 'normal', aiS
       buildingsDestroyed: 0,
       tiberiumHarvested: 0,
     },
-    // AI memory
+    // AI memory (generous peaceful base-building window on Easy & Normal!)
     ai: {
-      thinkT: 0.8,
-      waveT: 32,
+      thinkT: difficulty === 'easy' ? 3.5 : 0.8,
+      waveT: difficulty === 'easy' ? 135 : difficulty === 'normal' ? 62 : difficulty === 'hard' ? 36 : 22,
       waveNum: 0,
       scoutSent: false,
       expanded: false,

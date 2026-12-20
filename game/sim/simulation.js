@@ -283,27 +283,40 @@ export class Simulation {
       return u;
     };
 
+    const isEasyAi = !team.isHuman && team.difficulty === 'easy';
     if (preset === 'epic') {
-      team.credits = 14000;
-      team.creditsDisplay = 14000;
+      if (isEasyAi) {
+        // Easy AI starts with a compact, approachable Tier-1 forward base (NO turrets, NO Tech Center, NO Crane)
+        team.credits = 4500;
+        team.creditsDisplay = 4500;
+        placeInit('cyard', 0, 0);
+        placeInit('power', -9, -6);
+        placeInit('power', -14, -1);
+        placeInit('refinery', 6, -15);
+        placeInit('barracks', 11, -3);
+        placeInit('factory', 11, -11);
+      } else {
+        team.credits = 14000;
+        team.creditsDisplay = 14000;
 
-      // Full Tier 3 base with healthy power surplus (115/96) & live Radar
-      placeInit('cyard', 0, 0);
-      placeInit('crane', -10, 5);
-      placeInit('power', -9, -6);
-      placeInit('power', -14, -1);
-      placeInit('power', -15, -7);
-      placeInit('power', -19, -2);
-      placeInit('refinery', 6, -15);
-      placeInit('silo', 1, -18);
-      placeInit('barracks', 11, -3);
-      placeInit('factory', 11, -11);
-      placeInit('radar', -3, 10);
-      const airfield = placeInit('airfield', -13, 12);
-      placeInit('armory', 5, 10);
-      placeInit('techcenter', -5, -14);
-      placeInit('def_antiinf', 17, -14);
-      placeInit('def_antiveh', 16, -21);
+        // Full Tier 3 base with healthy power surplus (115/96) & live Radar
+        placeInit('cyard', 0, 0);
+        placeInit('crane', -10, 5);
+        placeInit('power', -9, -6);
+        placeInit('power', -14, -1);
+        placeInit('power', -15, -7);
+        placeInit('power', -19, -2);
+        placeInit('refinery', 6, -15);
+        placeInit('silo', 1, -18);
+        placeInit('barracks', 11, -3);
+        placeInit('factory', 11, -11);
+        placeInit('radar', -3, 10);
+        var airfield = placeInit('airfield', -13, 12);
+        placeInit('armory', 5, 10);
+        placeInit('techcenter', -5, -14);
+        placeInit('def_antiinf', 17, -14);
+        placeInit('def_antiveh', 16, -21);
+      }
 
       // Neat forward staging lines facing the enemy (zero overlapping units on frame 1!)
       const toCenterLen = Math.hypot(-start.x, -start.z) || 1;
@@ -326,13 +339,11 @@ export class Simulation {
         }
       };
 
-      // Mixed-arms strike force in crisp staging ranks (lighter T1/T2 opposing force on Easy!)
-      const isEasyAi = !team.isHuman && team.difficulty === 'easy';
+      // Mixed-arms strike force in crisp staging ranks (light, welcoming guard on Easy!)
       if (faction === 'gdi') {
         if (isEasyAi) {
-          spawnStageLine(['gdi_predator', 'gdi_predator'], 31.5, 6.2);
-          spawnStageLine(['gdi_pitbull', 'gdi_pitbull'], 26.2, 6.0);
-          spawnStageLine(['gdi_rifle', 'gdi_missile'], 21.5, 5.0);
+          spawnStageLine(['gdi_predator', 'gdi_pitbull'], 28.5, 6.4);
+          spawnStageLine(['gdi_rifle', 'gdi_rifle'], 22.0, 5.2);
         } else {
           spawnStageLine(['gdi_predator', 'gdi_mammoth', 'gdi_predator', 'gdi_mammoth', 'gdi_predator'], 31.5, 5.8);
           spawnStageLine(['gdi_pitbull', 'gdi_jugg', 'gdi_pitbull'], 26.2, 6.0);
@@ -342,9 +353,8 @@ export class Simulation {
         }
       } else {
         if (isEasyAi) {
-          spawnStageLine(['nod_scorpion', 'nod_scorpion'], 31.5, 6.2);
-          spawnStageLine(['nod_bike', 'nod_bike'], 26.2, 6.0);
-          spawnStageLine(['nod_militant', 'nod_rocket'], 21.5, 5.0);
+          spawnStageLine(['nod_scorpion', 'nod_bike'], 28.5, 6.4);
+          spawnStageLine(['nod_militant', 'nod_militant'], 22.0, 5.2);
         } else {
           spawnStageLine(['nod_scorpion', 'nod_avatar', 'nod_scorpion', 'nod_scorpion', 'nod_avatar', 'nod_scorpion'], 31.5, 5.4);
           spawnStageLine(['nod_bike', 'nod_flame', 'nod_stealth', 'nod_bike'], 26.2, 5.4);
@@ -355,9 +365,12 @@ export class Simulation {
         }
       }
     } else {
-      // Classic Skirmish start: crisp action right away!
-      team.credits = ECON.START_CREDITS;
-      team.creditsDisplay = ECON.START_CREDITS;
+      // Classic Skirmish start (forgiving economy buffer for Human on Easy!)
+      const startCreds = isEasyAi
+        ? 6000
+        : (team.isHuman && team.difficulty === 'easy' ? 12500 : ECON.START_CREDITS);
+      team.credits = startCreds;
+      team.creditsDisplay = startCreds;
 
       placeInit('cyard', 0, 0);
       placeInit('power', -9, -5);
@@ -371,6 +384,10 @@ export class Simulation {
     const team = s.teams[teamId];
     const y = s.map.rawHeightAt(x, z);
     const b = createBuildingEntity(this.allocId(), teamId, team.faction, type, x, y, z, yaw, instant);
+    if (!team.isHuman && team.difficulty === 'easy') {
+      b.maxHp = Math.max(200, Math.round(b.maxHp * 0.70));
+      b.hp = Math.max(100, Math.round(b.hp * 0.70));
+    }
     s.buildings.push(b);
     s.map.markFootprint(x, z, b.radius * 0.92, true);
     team.stats.buildingsBuilt++;
@@ -456,7 +473,7 @@ export class Simulation {
 
   _applyTeamUpgradesToUnit(u, team) {
     const spec = u.spec;
-    let hpMult = 1.0;
+    let hpMult = !team.isHuman && team.difficulty === 'easy' ? 0.72 : 1.0;
     if (
       team.upgrades.gdi_armor &&
       (u.type === 'gdi_rifle' || u.type === 'gdi_missile' || u.type === 'gdi_grenadier' || u.type === 'gdi_zone')
@@ -1164,8 +1181,8 @@ export class Simulation {
       }
 
       const aiProdMult = !team.isHuman
-        ? (team.difficulty === 'easy' ? 0.52 : team.difficulty === 'normal' ? 0.84 : team.difficulty === 'brutal' ? 1.12 : 1.0)
-        : (s.tutorial?.active ? 2.2 : 1.0);
+        ? (team.difficulty === 'easy' ? 0.35 : team.difficulty === 'normal' ? 0.80 : team.difficulty === 'brutal' ? 1.12 : 1.0)
+        : (s.tutorial?.active ? 2.2 : (team.difficulty === 'easy' ? 1.20 : 1.0));
       const prodSpeed = (team.lowPower ? ECON.LOW_POWER_PROD_MULT : 1.0) * aiProdMult * (team.doctrineMods?.prodMult || 1.0);
 
       // 3) Multi-slot Parallel Structure & Defense construction (ConYard & Crane build multiple simultaneously!)
@@ -1341,7 +1358,7 @@ export class Simulation {
     const railUpg = !!(b.spec.railUpgrade && team.upgrades.gdi_railgun);
     const wpn = railUpg ? 'railgun' : b.spec.wpn;
     const aiDmgMult = !team.isHuman
-      ? (team.difficulty === 'easy' ? 0.68 : team.difficulty === 'normal' ? 0.90 : 1.0)
+      ? (team.difficulty === 'easy' ? 0.45 : team.difficulty === 'normal' ? 0.85 : 1.0)
       : 1.0;
     const dmg = b.spec.dmg * (railUpg ? 1.38 : 1.0) * aiDmgMult * (team.doctrineMods?.dmgMult || 1.0);
     const sy = b.y + (b.type === 'def_heavy' ? 6.2 : 3.2);
@@ -2966,7 +2983,7 @@ export class Simulation {
 
     let wpn = spec.wpn;
     const aiDmgMult = !team.isHuman
-      ? (team.difficulty === 'easy' ? 0.68 : team.difficulty === 'normal' ? 0.90 : 1.0)
+      ? (team.difficulty === 'easy' ? 0.45 : team.difficulty === 'normal' ? 0.85 : 1.0)
       : 1.0;
     let dmg = spec.dmg * vetBonus.dmg * aiDmgMult * (team.doctrineMods?.dmgMult || 1.0);
     let splash = spec.splash || 0;

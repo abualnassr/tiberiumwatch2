@@ -7,30 +7,40 @@ import { dist, dist2 } from '../core/math.js';
 
 const DIFF_PROFILES = {
   easy: {
-    thinkInterval: 4.4,
+    thinkInterval: 6.5,
     bonusIncome: 0,
-    waveBase: 92,
-    waveMin: 68,
+    waveBase: 120,
+    waveMin: 95,
     waveTarget: 3,
     maxTier: 1,
-    armyCap: 8,
+    armyCap: 6,
+    maxHarvs: 1,
     buildCrane: false,
+    allowExpand: false,
+    allowSpikes: false,
+    allowUpgrades: false,
+    allowAir: false,
     expandAt: 9999,
     useSuper: false,
     usePowers: false,
-    defCount: 1,
+    defCount: 0,
     autoRepair: false,
   },
   normal: {
-    thinkInterval: 1.85,
+    thinkInterval: 2.1,
     bonusIncome: 0,
-    waveBase: 56,
-    waveMin: 36,
+    waveBase: 62,
+    waveMin: 42,
     waveTarget: 5,
     maxTier: 3,
-    armyCap: 18,
+    armyCap: 16,
+    maxHarvs: 2,
     buildCrane: false,
-    expandAt: 95,
+    allowExpand: true,
+    allowSpikes: true,
+    allowUpgrades: true,
+    allowAir: true,
+    expandAt: 110,
     useSuper: false,
     usePowers: true,
     defCount: 3,
@@ -44,7 +54,12 @@ const DIFF_PROFILES = {
     waveTarget: 9,
     maxTier: 4,
     armyCap: 32,
+    maxHarvs: 4,
     buildCrane: true,
+    allowExpand: true,
+    allowSpikes: true,
+    allowUpgrades: true,
+    allowAir: true,
     expandAt: 55,
     useSuper: true,
     usePowers: true,
@@ -59,7 +74,12 @@ const DIFF_PROFILES = {
     waveTarget: 12,
     maxTier: 4,
     armyCap: 46,
+    maxHarvs: 4,
     buildCrane: true,
+    allowExpand: true,
+    allowSpikes: true,
+    allowUpgrades: true,
+    allowAir: true,
     expandAt: 36,
     useSuper: true,
     usePowers: true,
@@ -217,7 +237,8 @@ export function updateAI(sim, team, dt) {
           .sort((a, b) => dist2(a.x, a.z, threatX, threatZ) - dist2(b.x, b.z, threatX, threatZ));
 
         if (defenders.length > 0) {
-          const scrambleCount = Math.min(defenders.length, Math.max(6, Math.ceil(prof.waveTarget * 1.2)));
+          const scrambleCap = team.difficulty === 'easy' ? 3 : Math.max(6, Math.ceil(prof.waveTarget * 1.2));
+          const scrambleCount = Math.min(defenders.length, scrambleCap);
           sim.commandMove(
             defenders.slice(0, scrambleCount).map((u) => u.id),
             threatX,
@@ -254,7 +275,7 @@ export function updateAI(sim, team, dt) {
     }
   }
 
-  // 9) Cohesive Combined-Arms Attack Waves (scaled by difficulty: Easy=4, Normal=6, Hard=9, Brutal=12)
+  // 9) Cohesive Combined-Arms Attack Waves (Easy strictly respects timer & sends small 3-unit probes!)
   if (!underAttack && enemyBase) {
     const readyArmy = myUnits.filter((u) => {
       if (u.spec.harvester || u.spec.engineer || u.spec.deployTo) return false;
@@ -272,33 +293,39 @@ export function updateAI(sim, team, dt) {
       );
     });
 
-    const targetWaveSize = Math.min(
-      Math.max(prof.waveTarget, prof.armyCap - 2),
-      prof.waveTarget + Math.min(4, Math.floor(ai.waveNum / 2))
-    );
+    const isEasy = team.difficulty === 'easy';
+    const targetWaveSize = isEasy
+      ? prof.waveTarget
+      : Math.min(
+          Math.max(prof.waveTarget, prof.armyCap - 2),
+          prof.waveTarget + Math.min(4, Math.floor(ai.waveNum / 2))
+        );
 
     const waveReadyToLaunch =
       readyArmy.length >= targetWaveSize &&
-      (ai.waveT <= 0 || readyArmy.length >= targetWaveSize + 4);
+      (ai.waveT <= 0 || (!isEasy && readyArmy.length >= targetWaveSize + 4));
 
     if (waveReadyToLaunch) {
       ai.waveNum++;
-      const nextInterval = Math.max(prof.waveMin, prof.waveBase - ai.waveNum * 2.0);
+      const nextInterval = Math.max(prof.waveMin, prof.waveBase - ai.waveNum * (isEasy ? 1.0 : 2.0));
       ai.waveT = nextInterval;
 
-      // Pick high-value attack target (enemy refinery, densest cluster, or main base)
+      // Pick attack target (Easy marches straightforwardly to front perimeter — never snipes Refinery!)
       let targetPos = { x: enemyBase.x, z: enemyBase.z };
-      const enemyRef = enemyBuildings.find((b) => b.type === 'refinery');
-      if (ai.waveNum % 3 === 1 && enemyRef) {
-        targetPos = { x: enemyRef.x, z: enemyRef.z };
-      } else if (ai.waveNum % 3 === 2 && enemyBuildings.length > 0) {
-        const dense = findDensestTarget(enemyBuildings);
-        if (dense) targetPos = { x: dense.x, z: dense.z };
+      if (!isEasy) {
+        const enemyRef = enemyBuildings.find((b) => b.type === 'refinery');
+        if (ai.waveNum % 3 === 1 && enemyRef) {
+          targetPos = { x: enemyRef.x, z: enemyRef.z };
+        } else if (ai.waveNum % 3 === 2 && enemyBuildings.length > 0) {
+          const dense = findDensestTarget(enemyBuildings);
+          if (dense) targetPos = { x: dense.x, z: dense.z };
+        }
       }
 
-      // Launch cohesive combined-arms strike force (keep small home guard if we have surplus)
-      const sendCount =
-        readyArmy.length > targetWaveSize + 2
+      // On Easy, cap wave strictly to 3 units so player always has breathing room!
+      const sendCount = isEasy
+        ? Math.min(readyArmy.length, 3)
+        : readyArmy.length > targetWaveSize + 2
           ? Math.max(targetWaveSize, Math.floor(readyArmy.length * 0.82))
           : readyArmy.length;
 
@@ -320,7 +347,7 @@ export function updateAI(sim, team, dt) {
       );
     } else if (ai.waveT <= 0) {
       // Wait cleanly at staging line until wave reaches target strength
-      ai.waveT = 4.5;
+      ai.waveT = isEasy ? 12.0 : 4.5;
     }
   }
 
@@ -572,9 +599,9 @@ function manageExpansionAndUtility(sim, team, prof, myBuildings, myUnits, homeBa
   const isGdi = team.faction === 'gdi';
   const expPos = s.map.expansions[teamId];
 
-  // 1) Smart Expansion: send Surveyor / Emissary when main field drops below 55% remaining OR at expandAt timing!
+  // 1) Smart Expansion (disabled on Easy so beginner never gets out-macro'd!)
   const fieldDepleted = mainFieldRatio < 0.55;
-  const shouldExpand = !team.ai.expanded && expPos && (fieldDepleted || s.time >= prof.expandAt);
+  const shouldExpand = prof.allowExpand !== false && !team.ai.expanded && expPos && (fieldDepleted || s.time >= prof.expandAt);
 
   if (shouldExpand) {
     const expUnitType = isGdi ? 'gdi_surveyor' : 'nod_emissary';
@@ -598,32 +625,34 @@ function manageExpansionAndUtility(sim, team, prof, myBuildings, myUnits, homeBa
     }
   }
 
-  // 2) Capture nearest neutral Tiberium Spike with an Engineer!
-  const neutralSpike = s.spikes
-    .filter((sp) => sp.owner !== teamId)
-    .sort((a, b) => dist2(homeBase.x, homeBase.z, a.x, a.z) - dist2(homeBase.x, homeBase.z, b.x, b.z))[0];
+  // 2) Capture nearest neutral Tiberium Spike with an Engineer (disabled on Easy!)
+  if (prof.allowSpikes !== false) {
+    const neutralSpike = s.spikes
+      .filter((sp) => sp.owner !== teamId)
+      .sort((a, b) => dist2(homeBase.x, homeBase.z, a.x, a.z) - dist2(homeBase.x, homeBase.z, b.x, b.z))[0];
 
-  if (neutralSpike && s.time > 25 && dist(homeBase.x, homeBase.z, neutralSpike.x, neutralSpike.z) < 95) {
-    const engType = isGdi ? 'gdi_eng' : 'nod_eng';
-    const eng = myUnits.find((u) => u.type === engType);
-    if (eng) {
-      if (eng.order === 'idle') {
-        sim.commandAttack([eng.id], { id: neutralSpike.id, kind: 'spike' });
-      }
-    } else if (team.credits >= 800 && sim.canTrainUnit(teamId, engType).ok) {
-      const racks = sim.getProducersForTab(teamId, QUEUE_TAB.INFANTRY);
-      const queued = racks.some((r) => r.queues[QUEUE_TAB.INFANTRY]?.some((it) => it.type === engType));
-      if (!queued && racks.length > 0 && racks[0].queues[QUEUE_TAB.INFANTRY].length < 2) {
-        sim.queueUnit(teamId, engType);
+    if (neutralSpike && s.time > 25 && dist(homeBase.x, homeBase.z, neutralSpike.x, neutralSpike.z) < 95) {
+      const engType = isGdi ? 'gdi_eng' : 'nod_eng';
+      const eng = myUnits.find((u) => u.type === engType);
+      if (eng) {
+        if (eng.order === 'idle') {
+          sim.commandAttack([eng.id], { id: neutralSpike.id, kind: 'spike' });
+        }
+      } else if (team.credits >= 800 && sim.canTrainUnit(teamId, engType).ok) {
+        const racks = sim.getProducersForTab(teamId, QUEUE_TAB.INFANTRY);
+        const queued = racks.some((r) => r.queues[QUEUE_TAB.INFANTRY]?.some((it) => it.type === engType));
+        if (!queued && racks.length > 0 && racks[0].queues[QUEUE_TAB.INFANTRY].length < 2) {
+          sim.queueUnit(teamId, engType);
+        }
       }
     }
-  }
 
-  // 3) Revive any nearby Walker Husks with an idle Engineer!
-  if (s.husks.length > 0) {
-    const eng = myUnits.find((u) => u.spec.engineer && u.order === 'idle');
-    if (eng) {
-      sim.commandAttack([eng.id], { id: s.husks[0].id, kind: 'husk' });
+    // 3) Revive any nearby Walker Husks with an idle Engineer!
+    if (s.husks.length > 0) {
+      const eng = myUnits.find((u) => u.spec.engineer && u.order === 'idle');
+      if (eng) {
+        sim.commandAttack([eng.id], { id: s.husks[0].id, kind: 'husk' });
+      }
     }
   }
 }
@@ -631,15 +660,16 @@ function manageExpansionAndUtility(sim, team, prof, myBuildings, myUnits, homeBa
 function queueUnits(sim, team, prof, myBuildings, myUnits, enemyUnits) {
   const teamId = team.id;
   const isGdi = team.faction === 'gdi';
+  const isEasy = team.difficulty === 'easy';
   const combatUnits = myUnits.filter((u) => !u.spec.harvester && !u.spec.engineer && !u.spec.deployTo);
   const combatCount = combatUnits.length;
 
-  // 1) Keep Harvester economy healthy (prioritize 2nd Harvester right after War Factory!)
+  // 1) Keep Harvester economy healthy (capped strictly to 1 on Easy!)
   const refCount = countBldg(myBuildings, 'refinery');
   const harvType = isGdi ? 'gdi_harv' : 'nod_harv';
   const harvCount = myUnits.filter((u) => u.spec.harvester).length;
   const facs = sim.getProducersForTab(teamId, QUEUE_TAB.VEHICLES);
-  const desiredHarvs = Math.min(4, Math.max(2, refCount + 1));
+  const desiredHarvs = Math.min(prof.maxHarvs ?? 4, Math.max(1, refCount + (isEasy ? 0 : 1)));
 
   if (refCount > 0 && harvCount < desiredHarvs && facs.length > 0) {
     const harvQueued = facs.some((f) => f.queues[QUEUE_TAB.VEHICLES]?.some((it) => it.type === harvType));
@@ -653,29 +683,33 @@ function queueUnits(sim, team, prof, myBuildings, myUnits, enemyUnits) {
   const enemyHasAir = enemyUnits.some((u) => u.spec.air);
   const aaCount = combatUnits.filter((u) => u.spec.vsAir).length;
   const needAA = enemyHasAir || aaCount < Math.max(2, Math.floor(combatCount * 0.25));
+  const maxQueue = isEasy ? 1 : 2;
 
   // 2) Infantry production (mix anti-infantry, anti-armor/AA missile squads, and Tier 2/3 elites)
   const racks = sim.getProducersForTab(teamId, QUEUE_TAB.INFANTRY);
   for (const r of racks) {
-    if (r.poweredDown || r.queues[QUEUE_TAB.INFANTRY].length >= 2) continue;
+    if (r.poweredDown || r.queues[QUEUE_TAB.INFANTRY].length >= maxQueue) continue;
     const pool = isGdi
       ? ['gdi_zone', 'gdi_grenadier', 'gdi_sniper', 'gdi_missile', 'gdi_rifle']
       : ['nod_blackhand', 'nod_shadow', 'nod_rocket', 'nod_militant'];
     const choice = pickTrainable(sim, teamId, pool, prof.maxTier, needAA);
     if (choice) sim.queueUnit(teamId, choice, r.id);
+    if (isEasy) return; // Train only one unit at a time on Easy
   }
 
   // 3) Vehicle production (tanks, anti-air recon, heavy armor, artillery & epics)
   for (const f of facs) {
-    if (f.poweredDown || f.queues[QUEUE_TAB.VEHICLES].length >= 2) continue;
+    if (f.poweredDown || f.queues[QUEUE_TAB.VEHICLES].length >= maxQueue) continue;
     const pool = isGdi
       ? ['gdi_marv', 'gdi_mammoth', 'gdi_jugg', 'gdi_predator', 'gdi_pitbull', 'gdi_apc']
       : ['nod_redeemer', 'nod_avatar', 'nod_stealth', 'nod_flame', 'nod_scorpion', 'nod_bike'];
     const choice = pickTrainable(sim, teamId, pool, prof.maxTier, needAA);
     if (choice) sim.queueUnit(teamId, choice, f.id);
+    if (isEasy) return;
   }
 
-  // 4) Aircraft production (Orcas/Firehawks or Venoms/Vertigos)
+  // 4) Aircraft production (disabled on Easy!)
+  if (prof.allowAir === false) return;
   const airfields = sim.getProducersForTab(teamId, QUEUE_TAB.AIRCRAFT);
   for (const af of airfields) {
     if (af.poweredDown || af.queues[QUEUE_TAB.AIRCRAFT].length >= 1) continue;
@@ -715,6 +749,7 @@ function pickTrainable(sim, teamId, candidates, maxTier, needAA) {
 }
 
 function queueUpgrades(sim, team, prof) {
+  if (prof.allowUpgrades === false) return;
   if (team.researchQueue || team.credits < 1600) return;
   const ids =
     team.faction === 'gdi'
